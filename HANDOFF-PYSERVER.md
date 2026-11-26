@@ -1419,3 +1419,42 @@ corpse=False，即站立），证明用例有效。`test_corpse_fx.py` 8 PASS �
   重复幂等 / 手动 move 中断维护 —— 7 PASS；
 - 回归 `test_autopilot` 40、`test_autopilot_hosted_opt` 39、
   `test_afk_offline` 57 全绿（离线补给 `_supply_maintain_equipped` 不受影响）。
+
+## §176 整文件预取分段压缩化（公网 HAR 问题 1 修复）（2026-11-26）
+
+依据 `docs/NET_PERF_ANALYSIS_2026-11-26.md`：冷启动 265MB 总流量里 247.8MB 是
+`opfsPrefetch` 的 12 个 `.wil` 整文件裸 GET（200 无压缩；同字节走 206 能压 2.6x），
+且整文件流把浏览器 6 条连接占死，BGM 挤到 104s、Mon3 排队到 234s。问题 2
+（线上 Audio mp3 全 404）用户明确暂不处理。
+
+实现（纯客户端，服务端零改动）：
+- 新增 `frontend/gfx/gzipRange.mjs`：`inflateRange`（应用层 gzip 解压）从
+  scheduler.mjs 提出来成共用模块，避免 scheduler ↔ opfsStore 循环 import 加深。
+- `gfx/scheduler.mjs`：改 import；`opfsPrefetch(item.url, total)` 现在把
+  Content-Range 解析出的**文件总大小**传给预取（旧版没有这个信息，只能整拉）；
+  文件末尾导出单例后 `opfsSetBusyProbe(() => active+queue 长度)` 注入忙探测，
+  避开循环依赖求值顺序问题。
+- `gfx/opfsStore.mjs` `opfsPrefetch` 重写为**分段压缩预取**：
+  ① 按 1MB 段（≤ 服务端 RANGE_GZIP_MAX=2MB，超出服务端不压）逐段
+     Range+`X-Jootm2-Gzip:1` fetch，206+gzip 解压后攒 Blob；
+  ② 段间让路：busyProbe>0 时每 400ms 轮询等待，最多 60s（超时仍走一段，
+     防持续游玩把预取永久饿死）；
+  ③ 完整性三重校验后才入缓存：Content-Range 起点/总大小与 fileSize 一致、
+     合并 Blob.size === fileSize、非 206（Range 被忽略）弃本轮——宁缺勿错，
+     写进 OPFS 的字节必须与整文件语义一致，否则下次会话读到坏数据；
+  ④ 价值闸门 `PREFETCH_DENY`：`/mmap.wil$/` 永不整文件预取（17MB 只为
+     小地图几十格缩略图，按需 Range 足够）；
+  ⑤ 统计新增 `prefetchBytes`（入缓存逻辑字节）/`prefetchWire`（线上实收），
+     `__opfs()` 可见，压缩率一眼可比。
+- 单段失败/断网只弃本轮（下次分片未命中会重新触发，`prefetching` 集合去重
+  不变）；不再有「下到 56MB 断掉全白下」的浪费。
+
+实测（本地 8098 + Playwright 探针，登录页 warm 50s）：
+- `prefetches=3 prefetchBytes=81.2MB prefetchWire=36.7MB`（2.2x，与 206 路径
+  2.6x 同量级，1MB 段切得碎略亏属预期）；
+- `scripts/test_opfs_cache.py` 9/9 全绿（含 3b 二次打开整文件命中 OPFS 零网络、
+  4a/4b 瞬时失败重试/持续失败 reject——新预取路径未破坏 scheduler 重试语义）；
+- mmap.wil 探针里只见按需小段、无整文件流，闸门生效。
+
+预期（对 HAR 场景）：预取流量 247.8MB → ~95MB（分母里 mmap 17MB 直接剔除），
+总冷启动 ≈265MB → ~110MB；预取改分段后不再独占连接，BGM/怪物库不再排队到分钟级。
