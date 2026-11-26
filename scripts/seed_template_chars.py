@@ -8,17 +8,25 @@ MAX_CHARS_PER_ACCOUNT=2，一个账号塞多角色会撑爆选角界面），覆
 用法:
     D:/Python310/python.exe scripts/seed_template_chars.py            # 写入默认库
     D:/Python310/python.exe scripts/seed_template_chars.py --check   # 只检查不写
+    D:/Python310/python.exe scripts/seed_template_chars.py --rebuild  # 删旧重建
     D:/Python310/python.exe scripts/seed_template_chars.py --db PATH # 指定库
 
-说明：
-  - 幂等：已存在的同名账号/角色跳过（不覆盖玩家后续改动）。
-  - HP/MP 按 BASE+成长估算；实际属性在进入游戏时由 Player.recompute 按装备重算。
-  - 装备按等级给对应档位的武器/衣服/头盔 + 药水，名字从 StdItems.csv 动态查，
-    查不到的跳过（不同版本道具名可能不同）。
+配装/技能依据（2026-11-27 重建；用户指出旧版四问题：法/道穿战士衣、
+技能错发职业、手镯项链戒指不对、武器不对）：
+  - 装备按 1.76 攻略「新手装→沃玛→祖玛→赤月散件」四档，逐项与本项目
+    StdItems.csv 核对存在性与 needLevel，穿不上/没数据的不配。衣服按职业
+    外观分线：法=长袍系（魔法长袍/恶魔长袍），战=盔甲系（轻/中/重/战神），
+    道=本数据集无道袍（灵魂战衣/幽灵战衣/天尊道袍均缺），取通用盔甲/
+    中型盔甲过渡。
+  - 技能 = Magic.csv 里本职业 needL1 <= 角色等级的全量技能（本表 needL1
+    与 1.76 官方学习等级一致），等级 (lv-needL1)//8 封顶 2，演示"会用"。
+  - 幂等：已存在同名角色默认跳过；--rebuild 删模板角色重建。
+  - HP/MP 按 BASE+成长估算；实际属性进入游戏时由 Player.recompute 按装备重算。
 """
 from __future__ import annotations
 
 import argparse
+import json
 import sys
 import time
 from pathlib import Path
@@ -27,9 +35,10 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from pyserver.config import load as load_config  # noqa: E402
-from pyserver.db import Database  # noqa: E402
+from pyserver.db import Database, new_salt, hash_password  # noqa: E402
 from pyserver.templates import dumps  # noqa: E402
-from pyserver.util import U_DRESS, U_WEAPON, U_HELMET, U_NECKLACE, U_RINGL  # noqa: E402
+from pyserver.util import (U_DRESS, U_WEAPON, U_HELMET, U_NECKLACE,  # noqa: E402
+                           U_ARMRINGL, U_RINGL)
 from pyserver.world import BASE_HP, BASE_MP, HP_GROWTH, MP_GROWTH, GameWorld  # noqa: E402
 
 # 注意：登录窗密码框 maxLength=10（对齐原版 IntroScn.pas:270 EdPasswd
@@ -45,78 +54,137 @@ def account_of(index: int) -> str:
     """18 个角色按展平顺序每 2 个归一个账号：tpl1 … tpl9。"""
     return f"tpl{index // MAX_CHARS + 1}"
 
-# 各等级段的装备（名字按 StdItems.csv 实际存在与否动态过滤）
-GEAR_BY_TIER = {
-    "starter": ["木剑", "布衣(男)", "蜡烛"],
-    "mid": ["凌风", "战神盔甲(男)", "青铜头盔", "金创药(小量)"],
-    "high": ["裁决之杖", "重盔甲(男)", "铁头盔", "力量戒指", "金创药(中量)"],
+
+# ---------------------------------------------------------------- 配装表
+# 每项 (物品名, 部位)。名字查不到或 needLevel>角色等级会自动跳过。
+GEAR: dict[int, dict[int, list[tuple[str, int]]]] = {
+    # ---- 战士：木剑→铁剑→凝霜→裁决→井中月；布衣→轻盔→重盔；沃玛/祖玛首饰 ----
+    0: {
+        1:  [("木剑", U_WEAPON), ("布衣(男)", U_DRESS)],
+        7:  [("木剑", U_WEAPON), ("布衣(男)", U_DRESS),
+             ("金项链", U_NECKLACE), ("铁手镯", U_ARMRINGL), ("古铜戒指", U_RINGL)],
+        17: [("铁剑", U_WEAPON), ("轻型盔甲(男)", U_DRESS),
+             ("青铜头盔", U_HELMET), ("金项链", U_NECKLACE),
+             ("银手镯", U_ARMRINGL), ("牛角戒指", U_RINGL)],
+        25: [("凝霜", U_WEAPON), ("重盔甲(男)", U_DRESS),
+             ("魔法头盔", U_HELMET), ("幽灵项链", U_NECKLACE),
+             ("死神手套", U_ARMRINGL), ("蓝色水晶戒指", U_RINGL)],
+        35: [("裁决之杖", U_WEAPON), ("重盔甲(男)", U_DRESS),
+             ("魔法头盔", U_HELMET), ("幽灵项链", U_NECKLACE),
+             ("幽灵手套", U_ARMRINGL), ("蓝色水晶戒指", U_RINGL)],
+        40: [("井中月", U_WEAPON), ("重盔甲(男)", U_DRESS),
+             ("圣战头盔", U_HELMET), ("绿色项链", U_NECKLACE),
+             ("骑士手镯", U_ARMRINGL), ("龙之戒指", U_RINGL)],
+    },
+    # ---- 法师：乌木剑→海魂→偃月→骨玉→血饮；长袍系衣服；沃玛/恶魔首饰 ----
+    1: {
+        1:  [("乌木剑", U_WEAPON), ("布衣(男)", U_DRESS)],
+        7:  [("乌木剑", U_WEAPON), ("布衣(男)", U_DRESS),
+             ("金项链", U_NECKLACE), ("铁手镯", U_ARMRINGL), ("古铜戒指", U_RINGL)],
+        17: [("海魂", U_WEAPON), ("轻型盔甲(男)", U_DRESS),
+             ("青铜头盔", U_HELMET), ("金项链", U_NECKLACE),
+             ("银手镯", U_ARMRINGL), ("玻璃戒指", U_RINGL)],
+        25: [("偃月", U_WEAPON), ("魔法长袍(男)", U_DRESS),
+             ("魔法头盔", U_HELMET), ("生命项链", U_NECKLACE),
+             ("黑檀手镯", U_ARMRINGL), ("红宝石戒指", U_RINGL)],
+        35: [("骨玉权杖", U_WEAPON), ("恶魔长袍(男)", U_DRESS),
+             ("法神头盔", U_HELMET), ("恶魔铃铛", U_NECKLACE),
+             ("思贝儿手镯", U_ARMRINGL), ("紫碧螺", U_RINGL)],
+        40: [("血饮", U_WEAPON), ("恶魔长袍(男)", U_DRESS),
+             ("法神头盔", U_HELMET), ("恶魔铃铛", U_NECKLACE),
+             ("龙之手镯", U_ARMRINGL), ("红宝石戒指", U_RINGL)],
+    },
+    # ---- 道士：降魔→银蛇→无极棍→龙纹剑；本库无道袍数据，衣服走通用盔甲线
+    #      （不发给法师长袍/也不强穿 need46 战神）；道术首饰按灵魂套方向 ----
+    2: {
+        1:  [("木剑", U_WEAPON), ("布衣(男)", U_DRESS)],
+        7:  [("木剑", U_WEAPON), ("布衣(男)", U_DRESS),
+             ("金项链", U_NECKLACE), ("铁手镯", U_ARMRINGL), ("古铜戒指", U_RINGL)],
+        17: [("铁剑", U_WEAPON), ("轻型盔甲(男)", U_DRESS),
+             ("青铜头盔", U_HELMET), ("金项链", U_NECKLACE),
+             ("银手镯", U_ARMRINGL), ("玻璃戒指", U_RINGL)],
+        25: [("降魔", U_WEAPON), ("中型盔甲(男)", U_DRESS),
+             ("天尊头盔", U_HELMET), ("灵魂项链", U_NECKLACE),
+             ("心灵手镯", U_ARMRINGL), ("泰坦戒指", U_RINGL)],
+        35: [("无极棍", U_WEAPON), ("重盔甲(男)", U_DRESS),
+             ("天尊头盔", U_HELMET), ("灵魂项链", U_NECKLACE),
+             ("三眼手镯", U_ARMRINGL), ("泰坦戒指", U_RINGL)],
+        40: [("龙纹剑", U_WEAPON), ("重盔甲(男)", U_DRESS),
+             ("天尊头盔", U_HELMET), ("天珠项链", U_NECKLACE),
+             ("心灵手镯", U_ARMRINGL), ("珍珠戒指", U_RINGL)],
+    },
 }
 
-
-def tier(level: int) -> str:
-    if level <= 7:
-        return "starter"
-    if level <= 25:
-        return "mid"
-    return "high"
-
-
-def starter_magic(job: int) -> int:
-    return 3 if job == 0 else (1 if job == 1 else 2)
+# 背包药水按职业习惯：战只带红；法蓝耗大带足蓝；道红蓝各半
+DRUGS: dict[int, list[str]] = {
+    0: ["金创药(小量)"] * 4 + ["金创药(中量)"] * 4,
+    1: ["魔法药(小量)"] * 4 + ["魔法药(中量)"] * 4 + ["金创药(小量)"] * 2,
+    2: ["金创药(小量)"] * 4 + ["魔法药(小量)"] * 4,
+}
+DRUGS_HIGH = ["太阳水"] * 2   # 35 级起常备应急双回
 
 
-def extra_magics(job: int, level: int) -> list[int]:
-    """按等级追加几个代表技能（只给 id，train=0）。"""
-    if job == 0:
-        return [m for lim, m in ((7, 4), (25, 9), (35, 13)) if level >= lim]
-    if job == 1:
-        return [m for lim, m in ((7, 2), (17, 5), (29, 10), (35, 18)) if level >= lim]
-    return [m for lim, m in ((7, 8), (25, 11), (35, 14)) if level >= lim]
+def skills_for(world: GameWorld, job: int, level: int) -> dict:
+    """本职业 needL1 <= level 的全部技能；等级按超出年资给 0~2 封顶。"""
+    out: dict[str, dict] = {}
+    for mid, mt in world.magic_templates.items():
+        if mt.job != job:
+            continue
+        need = mt.needLevel[0] if mt.needLevel else 0
+        if need <= 0 or level < need:
+            continue
+        out[str(mid)] = {"level": min(2, (level - need) // 8), "train": 0, "key": 0}
+    return out
 
 
-def make_rec(world, account_id: int, name: str, sex: int, job: int, level: int) -> dict:
+def make_rec(world: GameWorld, account_id: int, name: str, sex: int,
+             job: int, level: int) -> dict:
     hp = min(65535, BASE_HP[job] + (level - 1) * HP_GROWTH)
     mp = min(65535, BASE_MP[job] + (level - 1) * MP_GROWTH)
     items = []
-    names = GEAR_BY_TIER[tier(level)]
-    for idx, item_name in enumerate(names):
+
+    def add(item_name: str, slot: int) -> bool:
         t = world.item_template_by_name(item_name)
-        if t is None:
-            continue
-        outfit = item_name.startswith("布衣") or "盔甲" in item_name
-        weapon = item_name in ("木剑", "凌风", "裁决之杖")
-        helmet = "头盔" in item_name
-        ring = "戒指" in item_name
-        slot = U_DRESS if outfit else U_WEAPON if weapon else U_HELMET if helmet else U_RINGL if ring else -1
+        if t is None or t.needLevel > level:
+            return False
         items.append({
             "makeIndex": world.next_item_make_index(), "index": t.index,
             "durability": t.duraMax, "durabilityMax": t.duraMax,
             "lucky": 0, "slot": slot,
         })
-    # 至少给几瓶药，方便直接打怪体验
-    drug = world.item_template_by_name("金创药(小量)")
-    if drug is not None and not any(i["index"] == drug.index for i in items):
-        for _ in range(6):
-            items.append({"makeIndex": world.next_item_make_index(), "index": drug.index,
-                          "durability": drug.duraMax, "durabilityMax": drug.duraMax,
-                          "lucky": 0, "slot": -1})
-    skills = {str(starter_magic(job)): {"level": 0, "train": 0}}
-    for m in extra_magics(job, level):
-        skills[str(m)] = {"level": 0, "train": 0}
-    return {
+        return True
+
+    missing = []
+    for item_name, slot in GEAR[job][level]:
+        if not add(item_name, slot):
+            missing.append(item_name)
+
+    for dn in list(DRUGS[job]) + (DRUGS_HIGH if level >= 35 else []):
+        t = world.item_template_by_name(dn)
+        if t is None:
+            continue
+        items.append({"makeIndex": world.next_item_make_index(), "index": t.index,
+                      "durability": t.duraMax, "durabilityMax": t.duraMax,
+                      "lucky": 0, "slot": -1})
+
+    rec = {
         "account_id": account_id, "name": name, "sex": sex, "hair": 1,
         "job": job, "level": level, "exp": 0,
         "map_name": world.default_map.name, "x": world.start_x, "y": world.start_y,
         "dir": 4, "hp": hp, "mp": mp, "gold": 5000 + level * 1000,
         "home_map": world.default_map.name, "home_x": world.start_x, "home_y": world.start_y,
         "items": items, "storage": [], "quick_slots": [0] * 6,
-        "skills": dumps(skills), "created_at": int(time.time() * 1000),
+        "skills": dumps(skills_for(world, job, level)),
+        "created_at": int(time.time() * 1000),
     }
+    return rec, missing
 
 
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--check", action="store_true", help="只检查，不写入")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="删除已存在的模板角色后按新配装/技能重建")
     ap.add_argument("--db", default="", help="指定 db 路径（默认 config 的 db）")
     args = ap.parse_args()
 
@@ -138,7 +206,15 @@ def main():
             print(f"注意：旧账号 template 下还有 {len(lc)} 个角色（超过 "
                   f"{MAX_CHARS} 个上限的旧方案残留），建议手工清理。")
 
-    # 展平 18 个 (level, job) 组合，两两分组到 tpl1..tpl9
+    # 重建模式：先删掉 18 个模板角色名（无论哪个账号下）
+    if args.rebuild and not args.check:
+        for level in LEVELS:
+            for job_name, _ in JOBS:
+                nm = f"模板{job_name}{level}"
+                c = db.find_character(nm)
+                if c is not None:
+                    db.conn.execute("DELETE FROM characters WHERE id = ?", (c["id"],))
+
     combos = [(level, job_name, job) for level in LEVELS for job_name, job in JOBS]
     acc_cache: dict[str, int] = {}
     existing_names: set[str] = set()
@@ -147,46 +223,44 @@ def main():
         acc_name = account_of(i)
         name = f"模板{job_name}{level}"
         if acc_name not in acc_cache:
-            if args.check:
-                acc = db.find_account(acc_name)
-                acc_cache[acc_name] = acc.id if acc else 0
-                existing_names = ({c["name"] for c in db.list_characters(acc.id)}
-                                  if acc else set())
-            else:
-                acc = db.find_account(acc_name)
-                if acc is None:
-                    acc = db.register(acc_name, PASSWORD)
-                else:
-                    # 幂等重置密码（模板账号是公用测试号；也覆盖旧密码
-                    # template123 超输入框 10 位上限的历史遗留）
-                    from pyserver.db import new_salt, hash_password
-                    salt, now = new_salt(), int(time.time() * 1000)
-                    with db.conn:
-                        db.conn.execute(
-                            "UPDATE accounts SET password_hash = ?, salt = ?, last_login = ?"
-                            " WHERE id = ?",
-                            (hash_password(salt, PASSWORD), salt, now, acc.id))
-                acc_cache[acc_name] = acc.id
-                existing_names = {c["name"] for c in db.list_characters(acc.id)}
-        if name in existing_names:
+            acc = db.find_account(acc_name)
+            if acc is None and not args.check:
+                acc = db.register(acc_name, PASSWORD)
+            if acc is not None and not args.check:
+                # 幂等重置密码（公用测试号；覆盖旧密码超输入框上限的历史遗留）
+                salt, now = new_salt(), int(time.time() * 1000)
+                with db.conn:
+                    db.conn.execute(
+                        "UPDATE accounts SET password_hash = ?, salt = ?, last_login = ?"
+                        " WHERE id = ?",
+                        (hash_password(salt, PASSWORD), salt, now, acc.id))
+            acc_cache[acc_name] = acc.id if acc else 0
+            existing_names = ({c["name"] for c in db.list_characters(acc.id)}
+                              if acc else set())
+        if name in existing_names and not args.rebuild:
             print(f"  跳过（已存在）: {acc_name}/{name}")
             skipped += 1
             continue
-        rec = make_rec(world, acc_cache[acc_name], name, 0, job, level)
+        rec, missing = make_rec(world, acc_cache[acc_name], name, 0, job, level)
         if not args.check:
             db.insert_character(rec)
             # 赠送离线修炼时长，方便直接试离线挂机
             db.ensure_afk_row(db.find_character(name)["id"], gift_minutes=240)
             existing_names.add(name)
-        print(f"  {'[check] ' if args.check else '✓ '}{acc_name}/{name}  Lv{level} {job_name}  "
-              f"HP{rec['hp']} MP{rec['mp']} 装备{len(rec['items'])}件")
+        nskill = len(json.loads(rec["skills"]))
+        worn = sum(1 for it in rec["items"] if it["slot"] >= 0)
+        tail = f"  缺:{','.join(missing)}" if missing else ""
+        print(f"  {'[check] ' if args.check else '✓ '}{acc_name}/{name}  "
+              f"Lv{level} {job_name}  HP{rec['hp']} MP{rec['mp']}  "
+              f"穿戴{worn}件  技能{nskill}门{tail}")
         made += 1
 
     db.conn.close()
-    print(f"\n完成: 新建 {made}，跳过 {skipped}"
+    print(f"\n完成: 处理 {made}，跳过 {skipped}"
           + ("（--check 未写入）" if args.check else ""))
     if not args.check:
-        print("生效：重启服务端后，登录 tpl1..tpl9 / tpl12345 即可看到对应角色。")
+        print("生效：角色不在线时下次登录即生效；已在线的需重新登录。"
+              "登录 tpl1..tpl9 / tpl12345 即可看到对应角色。")
 
 
 if __name__ == "__main__":
