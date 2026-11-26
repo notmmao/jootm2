@@ -1458,3 +1458,87 @@ corpse=False，即站立），证明用例有效。`test_corpse_fx.py` 8 PASS �
 
 预期（对 HAR 场景）：预取流量 247.8MB → ~95MB（分母里 mmap 17MB 直接剔除），
 总冷启动 ≈265MB → ~110MB；预取改分段后不再独占连接，BGM/怪物库不再排队到分钟级。
+
+## §177 丢金币/交易栏/查看装备悬停/女发型/法师负重 五问题（2026-11-27）
+
+用户实测反馈 5 项，逐一按原版源码定位并修复（全部自测后才提交）。
+
+### 1) 无法丢金币、点确定无效（前端 bug + 口径修正）
+- 根因 A：`_showDropGoldDialog` 遮罩层没写 `pointer-events:auto`——父容器
+  `#gui` 是 `pointer-events:none`（点击穿透给 canvas），整对话框输入框/确定
+  全点不动。修复：遮罩/面板逐层显式 `pointer-events:auto`（PlayScene.mjs）。
+- 根因 B：服务端 `drop_gold` 用 GameOfMir `ClientDropGold` 的 `nGold >= m_nGold`
+  拒绝分支，全量丢弃被拦。火炬口径为准（ObjBase.pas:6794-6804
+  `UserDropGold`：`0 < dropgold <= Gold`），改为 `amount > p.gold` 才拒。
+- 测试 `scripts/test_dropgold_ui.py` 14/14（登录→点金币→点画面→对话框→
+  输入 500→发 dropGold→金币减/系统消息/地面掉落物→超额拒绝）。
+
+### 2) 交易栏不对（布局 + 物品进不了栏 + 上限 + 距离口径）
+- **真 bug：前端从未发过 `tradeAddItem`**——背包点起的物品没有任何路径放进
+  交易栏，这就是「感觉不对」的主因。原版 DDGridGridSelect（FState.pas:5132-5160）
+  是「拿起背包物品 → 点自己侧空格」放入；本项目同款接入：空格 + scene
+  `pickedItem/pickedSource==='bag'` → 发 tradeAddItem（TradePartyUI._itemGrid）。
+- 布局对齐 `OpenDealDlg`（FState.pas:5017-5029）：两窗**竖排贴右**，
+  Left = 800-236-100 = **464**；DDealRemoteDlg(390, 220×175) Top=0，
+  DDealDlg(389, 236×175) Top = 175-15 = **160**（重叠 15px）；同时强制打开
+  DItemBag 并归位 (0,0)。旧实现是 456 宽横排贴中，已重画；gold/lock/close
+  热区按 :1592-1599 原坐标（DDGold(11,137)、DDealOk(155,128)、DDealClose(220,42)，
+  自己侧 +160）。背包打开经构造参数 `onTradeOpen` 回调 PlayScene。
+- 上限：原版 `MAXDEALITEM = 10`（ObjBase.pas:41，注释"原来是12"），服务端
+  `_trade_add_item` 的 `>= 14` 改 `>= 10`。
+- **距离口径**（用户问「交易是否有距离限制，是多少」）：原版不是「N 格」，
+  是 `ServerGetDealTry`（ObjBase.pas:13918）**对方必须在 `GetFrontCret` 命中
+  的正前方 1 格、且双方互相面对**（`cret.GetFrontCret = self`）。发起、接受、
+  每步操作（`_trade_pair_ok`）都按此校验（`_deal_facing_ok`）；另对齐 Run 循环
+  （:11799-11803）：交易进行中任意 move 导致「正前方不再是对方」立即 BrokeDeal
+  （service._move 里挂 `_trade_cancel_session`）。旧实现「切比雪夫 ≤2」作废。
+- 测试：`scripts/test_trade_party.py` 39/39（含新增 [12] 背对背拒、
+  [13] 走开即断、[14] 第 11 件进不去）；`scripts/test_trade_party_ui.py`
+  24/24（新布局 x=464、背包强制开、tradeAddItem 路径）。
+
+### 3) Ctrl+右键看对方信息，鼠标放装备上不显示信息
+- 原版 DUserState1DirectPaint（FState.pas:5336-5357）：悬停任意装备槽
+  → `DScreen.ShowHint(MouseX, MouseY, iname+d1\d2\d3, hcolor)` 跟随鼠标的
+  浮动提示（耐久 0 时名字红色）；本项目原来只有 `cell.title` 原生 tooltip。
+- 实现 `_showHint/_hideHint`：DOM 浮层 z-index:70，内容复用 `_itemDesc`
+  （与背包悬停同一 GetMouseItemInfo 口径），dura===0 名字红 #ff5544；
+  13 槽热区绑 mousemove/mouseleave。测试在 test_trade_party_ui.py [8b]
+  （悬停出「青魔手环 重量3 持久 魔法 2」+ 红色判定 + 离开隐藏）。
+
+### 4) 女法师头像是光头（资源修复, 已验证渲染）
+- 根因：1.80 `resources/Data/Prguse.wil` 帧 **481-488（女发型叠层）是空贴图**
+  （1×1 空白），原版 `480 + hair div 2` 取到空帧 → 光头；男 441+ 有内容所以
+  男号正常。1.76 客户端同名 WIL 这 8 帧完整（两版 palettes 字节一致）。
+- 修复：按帧记录（8B 头 + 底朝上索引像素）从 1.76 原样搬运 481-488 重建 WIX
+  （补丁脚本已删；备份 `Prguse.wil.bak_before_hairfix` 留本地不入 git）。
+  全量字节 diff 确认只有这 8 帧变化。asset_version 指纹含 size+mtime，
+  客户端 IndexedDB/OPFS 缓存自动失效，无需手工清。
+- 测试 `scripts/test_hair_render.py` 14/14：Prguse[481..488] 浏览器端不透明
+  像素>100（此前全 0）；男发型 441-443 回归；女法师 inspect 窗 figure 层
+  实际画入 20×24 画布，定位 (31+84, 96-1) = (115px, 95px) 与原版
+  bbx=38-7/bby=52+44+ax/ay 口径一致。
+- ⚠️ 该文件 gitignored：上线需 scp 到阿里云并重打包 `jootm2-resources_*.tar`
+  微云备份（配额明天恢复后重传）。
+
+### 5) 法师头盔「负重太高」= 原版设定；提高途径已实现
+- 回答：是原版设定。穿戴负重上限 `MaxWearWeight = 15 + Round((Level/100)*Level)`
+  （法师 div=100；战士 20/道士 50，ObjBase.pas:4117）。法师 14 级只有 **17**，
+  魔法头盔重 4 + 布衣等叠起来就顶格。提高途径（原版）：
+  ① 升级（二次方，30 级=24、40 级=31）；② **超负载戒指 shape=119**
+  （RING_SUPERSTRENGTH_ITEM，ObjBase.pas:57/4868-4871：MaxWeight/MaxWearWeight/
+  MaxHandWeight 三项 ×2，hand 封顶 255）；③ **记忆套装** 手镯+戒指（hset
+  shapes 157+158，:4739-4741：MaxWeight+20、MaxWearWeight+5；本项目 StdItems
+  无此 shape 数据，规则已实现备用）。
+- 实现：`world.py` recalc 置位 `super_strength_ring`/`hset_weight_pair`，
+  `max_weight`/`max_wear_weight`/`max_hand_weight` 按原版顺序**先套装加值后
+  戒指翻倍**；装备校验（handlers_items.py:399-402）走这三个方法自动生效。
+- 测试：`scripts/test_tick_systems.py` 新增 5 断言（法师 14 级基线 17、
+  戒指 ×2、套装 +20/+5、叠加 (17+5)*2=44、先加后乘）全绿；
+  test_pyserver 132/132、test_afk_supply 43/43、test_all_messages 92/95
+  （3 项为改动前既有失败，与本次无关）。
+
+### 其它
+- `test_trade_party.py` `nearby()` 助手改为置 dir=2/6 满足面对面；
+  `test_all_messages.py` mate 初始化同步补 dir。
+- 待办：部署需 scp `resources/Data/Prguse.wil|.WIX` 补丁文件；微云
+  resources 包重传（配额）；女发型修复建议用户线上 Ctrl+右键实测确认。
