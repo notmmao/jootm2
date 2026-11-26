@@ -92,6 +92,25 @@ node --check frontend/<file>.mjs
 - 标准流程：提交 → `python scripts/gen_version.py` → build/push ACR → 服务器 pull/tag/up → **只验证 `/api/version` version 字段 + `/api/status`**。详细坑见 HANDOFF-PYSERVER §21。
 - **涉及资源/配置文本等风格的改动必须额外给 scp 指令（用户约定 2026-11-23）**：只要本会话改动了不随镜像走的文件——`gamedata/`（MapInfo、MerChant、Npcs、Market_Def 脚本等，服务器上是卷挂载会覆盖镜像内同名文件）、`config/server.properties`（若服务器有独立挂载）、`data/` 数据文件、`resources/` 美术音频——交付部署时除了 `bash scripts/deploy_image.sh` 之外，**必须同时逐文件给出 `scp <本地路径> root@aliyun.notmmao.com:/root/jootm2/<对应路径>` 指令**，并提醒重启容器使 gamedata 生效，否则线上不更新。
 
+## 微云备份同步（游戏运行必备素材，用户约定 2026-11-26）
+
+**范围**：只备份「游戏能跑起来必需、但不在 git 里」的材料——`resources/`（前端美术/音频/地图，1.6G）、`gamedata/Mir200/{Notice,Envir}`（服务端配置文本）、`data/`（角色库 SQLite + afk-logs + 行会）。**不含**：`client_original/`（1.7G 外部客户端原版安装包，非本项目产物）、任何 `*_backup/`、`.bak` 副本。
+
+**微云路径**：`/游戏/传奇/jootm2/`（pdir_key `9592d200394fe0d0b3f056d2132179d9`；不确定时用 `weiyun.list` 逐层确认到该目录取顶层 `pdir_key`）。
+
+**备份（上传）**：`bash scripts/backup_to_weiyun.sh`（若不存在则按下列手工做）。三个包，文件名带 git 短 hash：
+1. `tar --exclude='*.map.bak' -cf ../jootm2-backup/jootm2-resources_<sha>.tar resources`（**不压缩**：WIL/PNG 已压缩，gzip 徒增耗时；注意 `resources/Map` 是服务端地图与前端素材的共同来源，随本包一起走，`gamedata/Mir200/Map` 是指向它的 junction，不入 gamedata 包）。
+2. `tar --exclude='gamedata/Mir200/Envir/GuildBase' -czf ../jootm2-backup/jootm2-gamedata_<sha>.tar.gz gamedata/Mir200/Notice gamedata/Mir200/Envir`（GuildBase 是 Java 时代运行时行会数据，行会现在走 `data/guilds`，不重复备份）。
+3. 角色库必须先 `D:/Python310/python.exe -c "import sqlite3; s=sqlite3.connect('data/jootm2.db'); d=sqlite3.connect('data/_backup_snapshot.db'); s.backup(d); d.close(); s.close()"`（**WAL 模式，直接拷 .db 会缺 -wal 内容**），再 `tar -czf ../jootm2-backup/jootm2-data-core_<sha>.tar.gz data/_backup_snapshot.db data/afk-logs data/guilds data/pyserver_guilds`，打完删快照。
+4. 上传：`D:/Python310/python.exe scripts/weiyun_backup.py <pdir_key> <包1> <包2> ...`（幂等：同名同大小跳过、内容相同秒传；1.6G 大包用后台跑）。分块 SHA1 走 ctypes+libcrypto 加速（~30MB/s），回退纯 Python。
+
+**恢复（解包）——同步到别的机器/重装时按此顺序，务必注意解包坑**：
+- 先停服、备份现有 `data/`，再解包，避免覆盖线上新数据。
+- `tar -xf jootm2-resources_<sha>.tar`（还原到仓库根，得 `resources/`）。Windows 需**管理员或开发者模式**，否则符号链接/junction 报错；若报链接错误，`resources/` 内是普通文件不受影响，只有 `gamedata/Mir200/Map` 那个 junction 要手工重建：`mklink /J gamedata\Mir200\Map resources\Map`（cmd 管理员）。
+- `tar -xzf jootm2-gamedata_<sha>.tar.gz`（还原 `gamedata/Mir200/{Notice,Envir}`；**不要解到 Map**，Map 靠上面的 junction，compose 里还单独挂了 `./resources/Map:/app/gamedata/Mir200/Map`）。
+- `tar -xzf jootm2-data-core_<sha>.tar.gz -C .` 得到 `data/_backup_snapshot.db`，**必须改名回 `data/jootm2.db` 并删除残留 `-wal/-shm`**：`mv data/_backup_snapshot.db data/jootm2.db; rm -f data/jootm2.db-wal data/jootm2.db-shm`。afk-logs/guilds/pyserver_guilds 直接落在 `data/` 下。
+- 解包后 `docker compose up -d`，验证 `/api/status` 在线、能进游戏。
+
 ## 解释器约定（关键）
 
 - **服务端复现、回归、live 测试一律用 `D:/Python310/python.exe`（3.10）**——本机 8080 服务就是它。用 3.13 跑测试会掩盖 3.10 专属差异（曾因此漏检 `slots dataclass + 零参数 super()` 的 TypeError，见 HANDOFF-PYSERVER §14）。
