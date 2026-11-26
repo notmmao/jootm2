@@ -7,7 +7,8 @@
 //       没有这几层的话，每次打开页面都会把几百个 512KB 分片重新下载一遍。
 
 import { assetCache } from './assetCache.mjs';
-import { opfsGet, opfsPrefetch } from './opfsStore.mjs';
+import { opfsGet, opfsPrefetch, opfsSetBusyProbe } from './opfsStore.mjs';
+import { inflateRange } from './gzipRange.mjs';
 
 // 并发上限跟着「浏览器每域名 6 条 HTTP/1.1 连接」走：
 // 大于 6 只是把请求塞进浏览器自己的队列，调度器就失去了插队能力——进游戏时
@@ -20,18 +21,6 @@ const MAX_CONCURRENT = 8;
 // abortPending 掐断的不重试（那是要给地面让路，调用方按 null 兜底、之后自然重发）。
 const MAX_RETRY = 2;
 const RETRY_BASE_MS = 400;
-
-/**
- * 应用层协商的分片解压。WIL 虽是二进制，但 8bit 调色板 + 大片透明区让
- * 512KB 分片能压到 250~320KB（公网实测 1.7~2.1x），这是慢网下最划算的优化。
- * 服务端只在收到 X-Jootm2-Gzip:1 时才压缩并在响应里回同一个头；旧服务端
- * 不回这个头，这里就原样使用，自动兼容。
- */
-async function inflateRange(buf) {
-    if (typeof DecompressionStream === 'undefined') return buf;
-    const stream = new Blob([buf]).stream().pipeThrough(new DecompressionStream('gzip'));
-    return new Response(stream).arrayBuffer();
-}
 
 class RangeScheduler {
     constructor() {
@@ -162,9 +151,10 @@ class RangeScheduler {
             }
             this.bytesPlain += buffer.byteLength;
             assetCache.set(key, { buf: buffer, total }, buffer.byteLength);
-            // 后台排队把整个文件抓进 OPFS（串行 + 延迟，不抢首屏带宽）。
-            // 首帧仍走这里的分片结果，预取只服务后续与下次会话。
-            opfsPrefetch(item.url);
+            // 后台排队把整个文件分段压缩预取进 OPFS（串行 + 段间让路，
+            // 不抢首屏带宽）。total 为该文件总大小（Content-Range 尾部），
+            // 预取据此切段；为 0（服务端没回 Content-Range）时本轮跳过。
+            opfsPrefetch(item.url, total);
             this._resolve(item, { start: item.start, buffer, total });
         } catch (err) {
             for (const c of item.consumers) c.reject(err);
@@ -214,3 +204,6 @@ class RangeScheduler {
 }
 
 export const scheduler = new RangeScheduler();
+
+// 给整文件预取注入忙探测：在飞 + 排队的分片数 >0 时，预取在段间等待让路。
+opfsSetBusyProbe(() => scheduler.active.length + scheduler.queue.length);
