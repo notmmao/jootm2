@@ -163,6 +163,38 @@ def test_recompute(w, p):
     check("战士套装命中 +1", p.combat["hit"] == plain_hit + 1,
           f"{plain_hit} -> {p.combat['hit']}")
 
+    # 负重上限加成（ObjBase.pas:4739-4741 / :4868-4871）
+    p.equipment = [None] * 13
+    p.job, p.level = 1, 14            # 法师 14 级：wear 15+Round(14/100*14)=17
+    p.recompute(w)
+    base_w, base_bag, base_h = (p.max_wear_weight(), p.max_weight, p.max_hand_weight())
+    check("法师14级负重基线 17", base_w == 17, f"wear={base_w}")
+    equip(p, add_template(w, stdMode=22, shape=119), 8)   # 超负载戒指
+    p.recompute(w)
+    check("超负载戒指 shape=119 置位", p.super_strength_ring)
+    check("超负载戒指三项 ×2", p.max_wear_weight() == base_w * 2
+          and p.max_weight == base_bag * 2
+          and p.max_hand_weight() == min(255, base_h * 2),
+          f"{base_w}->{p.max_wear_weight()} {base_bag}->{p.max_weight} "
+          f"{base_h}->{p.max_hand_weight()}")
+    p.equipment = [None] * 13
+    # 记忆套 手镯157 + 戒指158（不戴项链）→ 负重+20 / 穿戴+5
+    equip(p, add_template(w, stdMode=22, shape=157), 5)
+    equip(p, add_template(w, stdMode=22, shape=158), 8)
+    p.recompute(w)
+    check("记忆套手镯+戒指 负重+20/穿戴+5", p.hset_weight_pair
+          and p.max_weight == base_bag + 20 and p.max_wear_weight() == base_w + 5,
+          f"bag={p.max_weight} wear={p.max_wear_weight()}")
+    # 两者叠加：先 +20/+5 再 ×2（原版顺序：套装段 :4739 在戒指段 :4868 之前）
+    equip(p, add_template(w, stdMode=22, shape=119), 7)
+    p.recompute(w)
+    check("套装+超负载戒指叠加 (先加后乘)", p.max_weight == (base_bag + 20) * 2
+          and p.max_wear_weight() == (base_w + 5) * 2,
+          f"bag={p.max_weight} wear={p.max_wear_weight()}")
+    p.equipment = [None] * 13
+    p.job, p.level = 0, 7
+    p.recompute(w)
+
     p.equipment = [None] * 13
     p.recompute(w)
     plain_ac = p.combat["acMax"]

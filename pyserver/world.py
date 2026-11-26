@@ -31,7 +31,8 @@ from .util import (
     HP_REGEN_TICK_MS, MP_REGEN_TICK_MS,
     WALK_REGEN_PENALTY_MS, RUN_REGEN_PENALTY_MS,
     SHAPE_MANA_TO_HP, SHAPE_PARALYSIS_WEAPON, SHAPE_REVIVAL_RING,
-    SHAPE_SUCK_HEALTH, SHAPE_TELEPORT_RING, SLAVE_COLORS, SLAVE_UP_EXP,
+    SHAPE_SUCK_HEALTH, SHAPE_SUPER_STRENGTH_RING, SHAPE_TELEPORT_RING,
+    SLAVE_COLORS, SLAVE_UP_EXP,
     NAME_COLOR_DEFAULT, NAME_COLOR_PK1, NAME_COLOR_PK2, NAME_COLOR_PKFLAG,
     SUPER_GUARD_RACES, SUPER_GUARD_VIEW, YSET_SHAPES,
     calc_get_exp, delphi_round, java_div, java_round, init_meat_quality,
@@ -445,6 +446,11 @@ class Player(Actor):
     paralysis_weapon: bool = False
     revival_ring: bool = False
     teleport_ring: bool = False
+    # 负重加成（原版 RecalcAbilitys 尾段）：超负载戒指 shape119 三项封顶×2
+    # （ObjBase.pas:4868-4871）；记忆套 手镯+戒指 → MaxWeight+20/MaxWear+5
+    # （ObjBase.pas:4739-4741）。recalc 时置位，max_* 属性读取时应用。
+    super_strength_ring: bool = False
+    hset_weight_pair: bool = False
     # 诱惑之光可带 2/3/4/5 只（官服口径，lv+2）；骷髅/神兽仍只占第一只。
     summon_ids: list[int] = field(default_factory=list)
     target_id: int = -1
@@ -645,6 +651,8 @@ class Player(Actor):
         self.paralysis_weapon = False
         self.revival_ring = False
         self.teleport_ring = False
+        self.super_strength_ring = False
+        self.hset_weight_pair = False
         pset, hset, yset = [False] * 3, [False] * 3, [False] * 3
         hp_add = mp_add = 0
 
@@ -700,6 +708,8 @@ class Player(Actor):
                 self.mana_to_health += t.aniCount
             if shape in SHAPE_SUCK_HEALTH:
                 self.suck_health_rate += t.aniCount
+            if shape == SHAPE_SUPER_STRENGTH_RING:
+                self.super_strength_ring = True
             for shapes, flags in ((PSET_SHAPES, pset), (HSET_SHAPES, hset),
                                   (YSET_SHAPES, yset)):
                 for i, s in enumerate(shapes):
@@ -724,6 +734,9 @@ class Player(Actor):
             if pset[0]:
                 c["dcMin"] += 1
                 c["dcMax"] += 3
+        if hset[1] and hset[2]:
+            # 记忆套 手镯+戒指：负重上限 +20、 wear 上限 +5（ObjBase.pas:4739-4741）
+            self.hset_weight_pair = True
         if hset[1] and hset[2] and hset[0]:
             c["mcMin"] += 1
             c["mcMax"] += 2
@@ -786,12 +799,21 @@ class Player(Actor):
     def max_wear_weight(self) -> int:
         # 原版 ObjBase.pas:4101/4117/4131：15 + Round((Level/div)*Level)
         div = (20, 100, 50)[self.job if self.job in (0, 1, 2) else 0]
-        return 15 + int(self.level / div * self.level + 0.5)
+        r = 15 + int(self.level / div * self.level + 0.5)
+        if self.hset_weight_pair:          # 记忆套 +5（:4740）
+            r += 5
+        if self.super_strength_ring:       # 超负载戒指 ×2（:4870）
+            r *= 2
+        return r
 
     def max_hand_weight(self) -> int:
         # 同上：12 + Round((Level/div)*Level)，战士 255 封顶
         div = (13, 90, 42)[self.job if self.job in (0, 1, 2) else 0]
-        return min(255, 12 + int(self.level / div * self.level + 0.5))
+        r = 12 + int(self.level / div * self.level + 0.5)
+        if self.super_strength_ring:
+            # 原版 :4870-4871：*2 超过 255 直接置 255，否则 ×2（无职业区分）
+            r = 255 if r * 2 > 255 else r * 2
+        return min(255, r)
 
     def instance_json(self, world: "GameWorld", it: dict) -> dict:
         t = self._template(world, it)
@@ -879,7 +901,12 @@ class Player(Actor):
         ——14 级法师魔法头盔被误判「过重」即由此而起。正数统一 +0.5 取整。
         """
         div = (3, 5, 4)[self.job if self.job in (0, 1, 2) else 0]
-        return 50 + int(self.level / div * self.level + 0.5)
+        r = 50 + int(self.level / div * self.level + 0.5)
+        if self.hset_weight_pair:          # 记忆套 +20（ObjBase.pas:4739）
+            r += 20
+        if self.super_strength_ring:       # 超负载戒指 ×2（:4869）
+            r *= 2
+        return r
 
     def to_player_json(self, world: "GameWorld") -> dict:
         c = self.combat
