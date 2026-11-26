@@ -80,8 +80,8 @@ class ItemHandlers:
             self.world.send_system(p, f"丢弃了 {amount} 金币。")
             self.send_bag_update(p)
         else:
-            # 原版 ClientDropGold（ObjBase.pas:16187）：nGold >= m_nGold 拒绝——
-            # 至少留 1 金币在身上。
+            # 火炬口径仅两种失败：amount<=0 / amount>身上金币（允许恰好全丢，
+            # 原版 TCreature.UserDropGold ObjBase.pas:6797）。
             self.world.send_system(p, "无法丢弃这么多金币。")
 
     def _move_item(self, session, msg: dict) -> None:

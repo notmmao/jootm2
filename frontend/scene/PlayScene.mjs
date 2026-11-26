@@ -411,13 +411,21 @@ export class PlayScene extends Scene {
 
         // 面对面交易 / 组队 UI（独立模块，窗口挂在同一个 GUI 容器里随 stage 缩放）
         this.tradePartyUI = new TradePartyUI({
-            container: gui, conn: this.conn,
+            container: gui, conn: this.conn, scene: this,
             libUrl: (lib, idx) => this._libUrl(lib, idx),
             libTexture: async (lib, idx) => {
                 const L = getLib(lib);
                 return L ? L.getTexture(idx) : null;
             },
             onLog: (text, color) => this._log(text, color),
+            // 原版 OpenDealDlg（FState.pas:5025-5027）强制打开背包并归位 (0,0)；
+            // CloseDealDlg 不关背包（交易完背包仍在）
+            onTradeOpen: () => {
+                if (!this.bagPanel) this._buildBag();
+                this.bagPanel.style.left = '0px';
+                this.bagPanel.style.top = '0px';
+                this.bagPanel.style.display = 'block';
+            },
         });
 
         // 底板 Prguse[1]（800×251）
@@ -4526,10 +4534,12 @@ export class PlayScene extends Scene {
      * 365 取消（FState.pas:720-723）；输入框原版是 Delphi 原生 TEdit，这里用 DOM input 叠上。 */
     async _showDropGoldDialog() {
         const max = (this.self && this.self.gold) || 0;
-        if (max <= 1) { this._log('金币不足，无法丢弃。'); return; }
+        if (max <= 0) { this._log('金币不足，无法丢弃。'); return; }
         const ov = document.createElement('div');
+        // 注意：父容器 #gui 是 pointer-events:none（点击穿透给 canvas），
+        // 遮罩/输入框/按钮必须逐层显式 auto，否则整个对话框点不动（确定无效）。
         ov.style.cssText = 'position:absolute;inset:0;z-index:60;background:rgba(0,0,0,0.35);'
-            + 'display:flex;align-items:center;justify-content:center;';
+            + 'display:flex;align-items:center;justify-content:center;pointer-events:auto;';
         const box = document.createElement('div');
         // 原版底图 452×179；先用同尺寸占位，贴图到了直接铺上
         box.style.cssText = 'position:relative;width:452px;height:179px;font-family:SimSun,serif;';

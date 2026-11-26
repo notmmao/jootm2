@@ -40,13 +40,17 @@ const DSW_SLOTS = [
 ];
 
 export class TradePartyUI {
-    constructor({ container, conn, libUrl, libTexture, onLog }) {
+    constructor({ container, conn, libUrl, libTexture, onLog, scene, onTradeOpen }) {
         this.container = container;
         this.conn = conn;
         this.libUrl = libUrl;
         // WIL 纹理 + 像素偏移（画查看装备窗时把衣服/武器/头盔叠在人物身上要用到）
         this.libTexture = libTexture || (async () => null);
         this.onLog = onLog || (() => {});
+        // PlayScene 引用：交易时读「拿起的背包物品」并放入交易栏、
+        // 悬停描述复用 _itemDesc（原版 GetMouseItemInfo 同一份口径）
+        this.scene = scene || null;
+        this.onTradeOpen = onTradeOpen || (() => {});
         this.trade = null;          // { selfName, otherName, state }
         this.party = null;          // { leaderId, members }
         this._layers = [];          // 本模块创建的 DOM 根节点（destroy 时统一移除）
@@ -182,16 +186,20 @@ export class TradePartyUI {
     }
 
     _itemGrid(parent, items, side) {
-        // 原版 DDGrid / DDRGrid：5×2，36×33，起点 (21,56)（FState.pas:1586-1597）
+        // 原版 DDGrid / DDRGrid：5×2，36×33，起点 (21,56)（FState.pas:1586-1597）。
+        // DDGridGridSelect（FState.pas:5132-5160）双向交互：
+        //  - 空格 + 手里拿着背包物品 → SendAddDealItem（本项目：发 tradeAddItem）
+        //  - 有物格（自己侧，未锁定）→ 拿起到鼠标（本项目：直接发 tradeRemoveItem 退回背包）
+        // 对方侧（DDRGrid）只读——原版同样不允许点。
         const grid = document.createElement('div');
         grid.style.cssText = 'position:absolute;left:21px;top:56px;width:180px;height:66px;'
             + 'display:grid;grid-template-columns:repeat(5,36px);grid-auto-rows:33px;';
         for (let i = 0; i < 10; i++) {
             const cell = document.createElement('div');
+            const it = items[i];
             cell.style.cssText = 'width:36px;height:33px;box-sizing:border-box;'
                 + 'display:grid;place-items:center;overflow:hidden;cursor:'
-                + (side === 'self' && items[i] ? 'pointer' : 'default') + ';';
-            const it = items[i];
+                + (side === 'self' ? 'pointer' : 'default') + ';';
             if (it) {
                 cell.title = it.name;
                 this.libUrl('items', it.looks).then((url) => {
@@ -202,76 +210,102 @@ export class TradePartyUI {
                         cell.appendChild(im);
                     }
                 });
-                if (side === 'self') {
-                    cell.onclick = () => this._send('tradeRemoveItem', { makeIndex: it.makeIndex });
-                }
+            }
+            // 悬停显示物品属性（原版 DDGrid/DDRGrid GridMouseMove → 底部描述框，
+            // 两侧都可看；本项目复用背包描述区，同一 _itemDesc 口径）
+            cell.addEventListener('mouseenter', () => {
+                if (it && this.scene && this.scene._showItemDesc) this.scene._showItemDesc(it);
+            });
+            cell.addEventListener('mouseleave', () => {
+                if (it && this.scene && this.scene._hideItemDesc) this.scene._hideItemDesc();
+            });
+            if (side === 'self') {
+                cell.onclick = () => {
+                    if (it) {
+                        this._send('tradeRemoveItem', { makeIndex: it.makeIndex });
+                    } else {
+                        // 空格 + 背包里拿起了物品 → 放入交易栏（原版 DDGridGridSelect
+                        // 的 mi>=0 分支 → CM_DEALADDITEM，ClMain.pas:3415-3421）
+                        const sc = this.scene;
+                        if (sc && sc.pickedItem && sc.pickedSource === 'bag') {
+                            this._send('tradeAddItem', { makeIndex: sc.pickedItem.makeIndex });
+                            if (sc._clearPicked) sc._clearPicked();
+                        }
+                    }
+                };
             }
             grid.appendChild(cell);
         }
         parent.appendChild(grid);
     }
 
-    _renderTradeSide(win, side, data) {
-        // 原版布局：买进方(prguse390)在左、卖出方(prguse389)在右，贴屏幕顶。
-        const x = side === 'self' ? 220 : 0;
+    _renderTradeSide(holder, side, data) {
+        // OpenDealDlg（FState.pas:5017-5029）：DDealRemoteDlg(买进方=对方)贴右上，
+        // DDealDlg(卖出方=自己)贴其下（Top = 175-15，重叠 15px），整列在屏幕右侧。
+        const y = side === 'self' ? 160 : 0;
         const box = document.createElement('div');
-        box.style.cssText = `position:absolute;left:${x}px;top:0;width:220px;height:175px;`;
+        box.style.cssText = `position:absolute;left:0;top:${y}px;width:236px;height:175px;`;
         const name = document.createElement('div');
-        name.style.cssText = 'position:absolute;left:0;top:32px;width:100%;text-align:center;'
-            + 'font-size:12px;color:#e8d9b0;text-shadow:1px 1px 0 #000;';
+        // 原版 DDealDlgDirectPaint：名字 TextOut(59+(106-w)/2, 3)（窗口标题带区域）
+        name.style.cssText = 'position:absolute;left:59px;top:3px;width:106px;text-align:center;'
+            + 'font-size:11px;color:#e8d9b0;text-shadow:1px 1px 0 #000;';
         name.textContent = data.name || '';
         box.appendChild(name);
         this._itemGrid(box, data.items || [], side);
         const sub = document.createElement('div');
-        sub.style.cssText = 'position:absolute;left:40px;top:140px;width:170px;'
+        // 金币 TextOut(64, 196-65)（DDealDlgDirectPaint）
+        sub.style.cssText = 'position:absolute;left:64px;top:131px;width:160px;'
             + 'font-size:12px;color:#fff;text-shadow:1px 1px 0 #000;';
-        sub.textContent = (data.gold || 0).toLocaleString() + ' 金币';
+        sub.textContent = (data.gold || 0).toLocaleString();
         box.appendChild(sub);
-        win.appendChild(box);
+        holder.appendChild(box);
         return sub;
     }
 
     _openTradeWindow() {
         if (this._tradeWin) return this._tradeWin;
-        // 原版 DDealRemoteDlg(Prguse390 220×175) + DDealDlg(Prguse389 236×175)，
-        // 分别贴屏幕左上/右上（FState.pas:1581-1604），不用自绘窗口外壳。
+        // 原版 DDealRemoteDlg(Prguse390 220×175) + DDealDlg(Prguse389 236×175)
+        // 竖排贴右：Left = SCREENWIDTH-236-100 = 464，Top 0 / 160（-15 重叠）。
+        // 同时原版强制打开 DItemBag 并归位 (0,0)——这里通过 scene 回调同步。
         const win = this._track(this._mk(
-            'position:absolute;left:344px;top:0;width:456px;height:175px;'
+            'position:absolute;left:464px;top:0;width:236px;height:335px;'
             + 'pointer-events:none;z-index:30;font-family:SimSun,serif;color:#fff;'));
         this._tradeWin = win;
-        for (const [idx, x] of [[390, 0], [389, 220]]) {
+        for (const [idx, y] of [[390, 0], [389, 160]]) {
             this.libUrl('prguse', idx).then((url) => {
                 if (url && win.isConnected) {
                     const im = document.createElement('img');
                     im.src = url; im.draggable = false;
-                    im.style.cssText = `position:absolute;left:${x}px;top:0;`
+                    im.style.cssText = `position:absolute;left:0;top:${y}px;`
                         + 'pointer-events:none;';
                     win.insertBefore(im, win.firstChild);
                 }
             });
         }
-        // DDGold(Prguse28) 金币图标 + 点击热区（原版 :1597-1599）
+        // 自己侧 DDGold(Prguse28 36×21)：DDealDlg 内 (11,137)（:1598-1599）
+        const gy = 160 + 137;
         this.libUrl('prguse', 28).then((url) => {
             if (url && win.isConnected) {
                 const im = document.createElement('img');
                 im.src = url; im.draggable = false;
-                im.style.cssText = 'position:absolute;left:231px;top:137px;pointer-events:none;';
+                im.style.cssText = `position:absolute;left:11px;top:${gy}px;pointer-events:none;`;
                 win.insertBefore(im, win.firstChild);
             }
         });
         const goldBtn = document.createElement('div');
-        goldBtn.style.cssText = 'position:absolute;left:231px;top:137px;width:36px;height:21px;'
+        goldBtn.style.cssText = `position:absolute;left:11px;top:${gy}px;width:36px;height:21px;`
             + 'cursor:pointer;pointer-events:auto;';
         goldBtn.title = '设置交易金币';
         goldBtn.onclick = () => this._showGoldDialog();
         win.appendChild(goldBtn);
-        // DDealOk(Prguse391)：图片自带「锁定」字样，不另画按钮
+        // DDealOk(Prguse391 44×16)：自己侧内 (155,193-65=128)（:1592-1594）
         const lockBtn = document.createElement('div');
-        lockBtn.style.cssText = 'position:absolute;left:375px;top:128px;width:44px;height:16px;'
-            + 'cursor:pointer;pointer-events:auto;';
+        lockBtn.style.cssText = 'position:absolute;left:155px;top:' + (160 + 128) + 'px;'
+            + 'width:44px;height:16px;cursor:pointer;pointer-events:auto;';
         lockBtn.title = '锁定 / 确认';
         lockBtn.onclick = () => this._send('tradeConfirm');
         this._tradeLockBtn = lockBtn;
+        // 原版 Prguse[391] 图片自带「锁定」字样，不另画文字
         this.libUrl('prguse', 391).then((url) => {
             if (url && lockBtn.isConnected) {
                 const im = document.createElement('img');
@@ -281,10 +315,10 @@ export class TradePartyUI {
             }
         });
         win.appendChild(lockBtn);
-        // DDealClose(Prguse64)：原版在卖出方窗口 (220,42)
+        // DDealClose(Prguse64)：自己侧内 (220,42)（:1595-1596）
         const close = document.createElement('div');
-        close.style.cssText = 'position:absolute;left:440px;top:42px;width:16px;height:23px;'
-            + 'cursor:pointer;pointer-events:auto;';
+        close.style.cssText = 'position:absolute;left:220px;top:' + (160 + 42) + 'px;'
+            + 'width:16px;height:23px;cursor:pointer;pointer-events:auto;';
         close.title = '取消交易';
         close.onclick = () => this._send('tradeCancel');
         this.libUrl('prguse', 64).then((url) => {
@@ -296,6 +330,7 @@ export class TradePartyUI {
             }
         });
         win.appendChild(close);
+        this.onTradeOpen();   // 原版 OpenDealDlg 同步打开背包（见构造注释）
         return win;
     }
 
@@ -648,7 +683,9 @@ export class TradePartyUI {
         if (bySlot[1]) overlay('stateitem', bySlot[1].looks);  // 武器
         if (bySlot[4]) overlay('stateitem', bySlot[4].looks);  // 头盔
 
-        // ④ 13 槽透明热区（坐标 = DSWxxx）：叠在人物身上的 0/1/4 不放图标，其余放 WStateItem
+        // ④ 13 槽热区（坐标 = DSWxxx）：叠在人物身上的 0/1/4 不放图标，其余放 WStateItem。
+        // 悬停 → 原版 DScreen.ShowHint(MouseX, MouseY, iname+d1\d2\d3, 白色/耐久0红色)
+        //（FState.pas:5336-5357）——跟随鼠标的浮动提示，不是 title 原生 tooltip。
         const ICON_SLOTS = new Set([2, 3, 5, 6, 7, 8, 9, 10, 11, 12]);
         const LABELS = ['衣服', '武器', '右手', '项链', '头盔', '手镯L', '手镯R',
             '戒指L', '戒指R', '护身符', '腰带', '靴子', '宝石'];
@@ -656,7 +693,6 @@ export class TradePartyUI {
             const it = bySlot[slot];
             const cell = this._mk(`position:absolute;left:${x}px;top:${y}px;`
                 + `width:${w}px;height:${h}px;cursor:help;box-sizing:border-box;`, win);
-            cell.title = it ? `${LABELS[slot]}：${it.name}` : LABELS[slot];
             if (it && ICON_SLOTS.has(slot)) {
                 this.libUrl('stateitem', it.looks).then((url) => {
                     if (url && cell.isConnected) {
@@ -666,6 +702,10 @@ export class TradePartyUI {
                         cell.appendChild(im);
                     }
                 });
+            }
+            if (it) {
+                cell.addEventListener('mousemove', (e) => this._showHint(e, it));
+                cell.addEventListener('mouseleave', () => this._hideHint());
             }
         }
 
@@ -700,6 +740,46 @@ export class TradePartyUI {
                 close.addEventListener('mouseleave', restore);
             }
         });
+    }
+
+    /** 原版 DScreen.ShowHint：跟随鼠标的浮动物品提示（3 行，与背包 _itemDesc 同口径）。
+     *  耐久为 0 时名字红色（hcolor := clRed，FState.pas:5341）。 */
+    _showHint(e, it) {
+        const stage = this.container.closest('#stage') || this.container;
+        const r = stage.getBoundingClientRect();
+        const scale = r.width / 800 || 1;
+        let h = this._hintEl;
+        if (!h) {
+            h = this._track(this._mk('position:absolute;z-index:70;pointer-events:none;'
+                + 'font-family:SimSun,serif;font-size:12px;line-height:15px;'
+                + 'background:rgba(0,0,0,.85);border:1px solid #6b5636;padding:4px 7px;'
+                + 'color:#fff;white-space:pre;max-width:240px;'));
+            this._hintEl = h;
+        }
+        const d = (this.scene && this.scene._itemDesc)
+            ? this.scene._itemDesc(it)
+            : { name: it.name, line1: '', line2: '', line3: '' };
+        h.textContent = '';
+        const nm = document.createElement('span');
+        nm.textContent = d.name + ' ';
+        nm.style.color = (it.durability === 0) ? '#ff5544' : '#ffff00';
+        h.appendChild(nm);
+        h.appendChild(document.createTextNode(d.line1));
+        if (d.line2) h.appendChild(document.createTextNode('\n' + d.line2));
+        if (d.line3) h.appendChild(document.createTextNode('\n' + d.line3));
+        h.style.display = 'block';
+        // 逻辑坐标定位（跟随鼠标右下 12/4px），防越界
+        let lx = (e.clientX - r.left) / scale + 12;
+        let ly = (e.clientY - r.top) / scale + 4;
+        const w = h.offsetWidth / scale, hh = h.offsetHeight / scale;
+        if (lx + w > 800) lx = (e.clientX - r.left) / scale - w - 6;
+        if (ly + hh > 600) ly = (e.clientY - r.top) / scale - hh - 4;
+        h.style.left = Math.max(0, lx) + 'px';
+        h.style.top = Math.max(0, ly) + 'px';
+    }
+
+    _hideHint() {
+        if (this._hintEl) this._hintEl.style.display = 'none';
     }
 
     // ------------------------------------------------------------ 消息入口

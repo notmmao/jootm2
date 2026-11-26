@@ -81,8 +81,9 @@ def prepare(service: GameService):
     assert p is not None and mate is not None, "登录链路失败"
 
     w = service.world
-    # 保证同伴在同一地图且能互相找到
+    # 保证同伴在同一地图且能互相找到（交易面对面口径：正前方相邻 1 格互指）
     mate.x, mate.y = p.x + 1, p.y
+    p.dir, mate.dir = 2, 6
     monster = next((a for a in w.actors.values()
                     if isinstance(a, Monster) and a.alive), None)
     if monster is not None:

@@ -6,7 +6,7 @@ from __future__ import annotations
 
 from .util import _int, _str
 from .world_extra import TradeSession
-from .world import SIGHT_RANGE, Player
+from .world import SIGHT_RANGE, Player, direction_delta
 
 GUILD_TYPES = frozenset({
     "createGuild", "joinGuild", "leaveGuild", "guildInfo", "guildChat",
@@ -368,18 +368,30 @@ class SocialHandlers:
                 p.session.send_json({"type": "tradeEnd", "reason": reason})
 
     def _trade_pair_ok(self, p, t: TradeSession | None) -> bool:
-        """面对面校验（原版 ServerGetDealTry:13918-13940）：同图、活体、距离 ≤2。"""
+        """面对面校验（原版 ServerGetDealTry:13918 + Run 循环 :11800-11803）：
+        同图、活体，且双方仍互相站在对方正前方 1 格（GetFrontCret 口径）——
+        任一方走开/转身错位即 BrokeDeal 取消。"""
         w = self.world
         if t is None:
             w.send_system(p, "没有进行中的交易。")
             return False
         other = t.b if p is t.a else t.a
         if (not other.alive or other.map is not p.map
-                or max(abs(other.x - p.x), abs(other.y - p.y)) > 2):
+                or not self._deal_facing_ok(p, other)):
             w.send_system(p, "交易对象已离开或距离太远。")
             self._trade_cancel_session(t)
             return False
         return True
+
+    @staticmethod
+    def _deal_facing_ok(a, b) -> bool:
+        """原版 ServerGetDealTry：`GetFrontCret` 命中对方 且 对方的
+        `GetFrontCret` 命中自己——即两人相邻 1 格、面对面站立。"""
+        dxa, dya = direction_delta(a.dir)
+        if (a.x + dxa, a.y + dya) != (b.x, b.y):
+            return False
+        dxb, dyb = direction_delta(b.dir)
+        return (b.x + dxb, b.y + dyb) == (a.x, a.y)
 
     def _trade_cancel_session(self, t: TradeSession) -> None:
         """退还双方物品/金币并清会话（原版 BrokeDeal/ResetDeal:13942/13967）。"""
@@ -410,8 +422,9 @@ class SocialHandlers:
         if target.id == p.id:
             w.send_system(p, "不能和自己交易。")
             return
-        if max(abs(target.x - p.x), abs(target.y - p.y)) > 2 or target.map is not p.map:
-            w.send_system(p, "对方不在附近。")
+        # 原版 ServerGetDealTry：目标必须就在自己正前方且面对面（无「2 格」一说）
+        if target.map is not p.map or not self._deal_facing_ok(p, target):
+            w.send_system(p, "对方不在面前（需面对面相邻一格）。")
             return
         if p.id in w.trades or target.id in w.trades:
             w.send_system(p, "对方或你正在交易中。")
@@ -437,6 +450,11 @@ class SocialHandlers:
             return
         if max(abs(a.x - p.x), abs(a.y - p.y)) > 2 or a.map is not p.map:
             w.send_system(p, "对方已走远，交易取消。")
+            w.send_system(a, "对方已走远，交易取消。")
+            return
+        # 接受时同样要求仍面对面（原版 StartDeal 前置条件）
+        if not self._deal_facing_ok(a, p):
+            w.send_system(p, "请面对面站好再接受交易。")
             return
         t = TradeSession(a, p)
         w.trades[a.id] = w.trades[p.id] = t
@@ -477,7 +495,9 @@ class SocialHandlers:
             w.send_system(p, "物品不存在。")
             return
         mine = t.a_items if p is t.a else t.b_items
-        if len(mine) >= 14:
+        # 原版 MAXDEALITEM = 10（ObjBase.pas:41，"原来是12"注释；客户端
+        # DealItems 数组同为 10，FState.pas OpenDealDlg FillCHar 尺寸一致）
+        if len(mine) >= 10:
             w.send_system(p, "交易栏已满。")
             return
         mine.append(found)

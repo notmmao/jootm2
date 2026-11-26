@@ -1034,11 +1034,13 @@ class WorldExtra:
         return True
 
     def drop_gold(self, p, amount: int) -> bool:
-        """原版 ``TPlayObject.ClientDropGold``（ObjBase.pas:16187-16212）：
-        ``nGold >= m_nGold`` 拒绝——必须至少留 1 金币；成功则
-        ``DropGoldDown``（:2301）``GetDropPosition`` 半径 3 落地，
+        """原版 ``TCreature.UserDropGold``（火炬 ObjBase.pas:6794-6804）：
+        ``0 < dropgold <= Gold`` 即可（**允许全丢**）。旁支 GameOfMir
+        ``ClientDropGold``（:16207）的 ``nGold >= m_nGold`` 拒绝口径不采用
+        （权威以火炬为准，用户 2026-11-26 报「丢金币无效」时核出）。
+        成功则 ``DropGoldDown`` ``GetDropPosition`` 半径 3 落地，
         同格 <=2000 金币自动合并（``add_ground_item``）。"""
-        if amount <= 0 or amount >= p.gold:
+        if amount <= 0 or amount > p.gold:
             return False
         pos = self.scatter_pos(p.map, p.x, p.y, 3)
         if pos is None:

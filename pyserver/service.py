@@ -24,7 +24,7 @@ from .autopilot import (DEFAULT_PRESET, MANUAL_TYPES, PRESETS, AutoPilotManager,
 from .handlers_combat import COMBAT_TYPES, CombatHandlers
 from .handlers_items import ITEM_TYPES, ItemHandlers
 from .handlers_npc import NPC_TYPES, NpcHandlers
-from .handlers_social import SOCIAL_TYPES, SocialHandlers
+from .handlers_social import SocialHandlers, SOCIAL_TYPES
 from .templates import dumps
 from .util import RED_NAME_PK_POINT, U_DRESS, U_WEAPON
 from .version import load_version
@@ -532,6 +532,13 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         p.running = bool(msg.get("run", False))
         old_x, old_y = p.x, p.y
         world.try_move(p, direction)
+        # 原版 Run 循环（ObjBase.pas:11799-11803）：交易进行中一旦「正前方不再
+        # 是对方」立即 BrokeDeal（旧注释：防止交易后跑开的 bug）。走开一格就断。
+        _t = world.trades.get(p.id)
+        if _t is not None:
+            _other = _t.b if p is _t.a else _t.a
+            if not SocialHandlers._deal_facing_ok(p, _other):
+                SocialHandlers._trade_cancel_session(self, _t)
         if p.hide_until > now_ms() and (p.x != old_x or p.y != old_y):
             p.hide_until = 0
             world.send_stats(p)

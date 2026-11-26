@@ -89,8 +89,11 @@ def build():
 
 
 def nearby(p, q) -> None:
+    """面对面相邻一格（原版 GetFrontCret 互指）：q 在 p 正东，p.dir=2(东)、q.dir=6(西)。"""
     q.map = p.map
     q.x, q.y = p.x + 1, p.y
+    q.dir = 6
+    p.dir = 2
 
 
 def main() -> None:
@@ -225,6 +228,45 @@ def main() -> None:
     s1.drain()
     h["tradeRequest"](s1, {"type": "tradeRequest", "name": far.name})
     check("远处发起被拒", not s2.has("tradeInvite") and far.id not in w.trade_requests)
+
+    print("\n[12] 原版面对面口径：相邻但背对背不能发起")
+    p.map = w.get_or_load_map("0"); p.x, p.y = 10, 10
+    nearby(p, q)
+    p.dir = 4          # p 面向西，q 不在 p 正前方
+    s1.drain(); s2.drain()
+    h["tradeRequest"](s1, {"type": "tradeRequest", "name": q.name})
+    check("背对背发起被拒", q.id not in w.trade_requests
+          and any("面前" in m.get("text", "") for m in s1.messages), str(s1.messages[-2:]))
+    p.dir = 2
+    s1.drain(); s2.drain()
+    h["tradeRequest"](s1, {"type": "tradeRequest", "name": q.name})
+    h["tradeAccept"](s2, {"type": "tradeAccept"})
+    check("面对面可发起并接受", p.id in w.trades and q.id in w.trades)
+
+    print("\n[13] 交易进行中走开 → 原版 Run 循环 BrokeDeal（move 即断）")
+    # p 向西走一步（dir=2 东不变，但 move 会设 dir）：用 move 消息驱动
+    p.x, p.y, p.dir = 10, 10, 2
+    q.x, q.y, q.dir = 11, 10, 6
+    s1.drain(); s2.drain()
+    service._move(s1, {"type": "move", "dir": 4, "run": False})  # p 向西离开
+    check("会话已取消", p.id not in w.trades and q.id not in w.trades)
+    check("双方收到 tradeEnd", s1.has("tradeEnd") and s2.has("tradeEnd"))
+    check("双方收到取消提示",
+          any("取消" in m.get("text", "") for m in s1.messages)
+          and any("取消" in m.get("text", "") for m in s2.messages))
+
+    print("\n[14] 交易栏上限 = MAXDEALITEM 10（ObjBase.pas:41）")
+    nearby(p, q)
+    h["tradeRequest"](s1, {"type": "tradeRequest", "name": q.name})
+    h["tradeAccept"](s2, {"type": "tradeAccept"})
+    t = w.trades[p.id]
+    for i in range(12):
+        item = {"makeIndex": 980000 + i, "index": 10, "name": "金创药",
+                "looks": 0, "durability": 5, "durabilityMax": 5}
+        p.bag.append(item)
+        h["tradeAddItem"](s1, {"type": "tradeAddItem", "makeIndex": item["makeIndex"]})
+    check("第 11 件起进不了交易栏", len(t.a_items) == 10, f"items={len(t.a_items)}")
+    h["tradeCancel"](s1, {"type": "tradeCancel"})
 
     print(f"\n结果：{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
