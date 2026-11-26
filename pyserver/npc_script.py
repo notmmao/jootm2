@@ -619,5 +619,16 @@ class NpcScriptEngine:
                 stock = 0
             base = delphi_round(t.price * 1.1)          # CheckItemPrice
             price = max(1, delphi_round(base / 100 * rate))   # GetUserPrice
-            out.append({"index": t.index, "name": t.name, "price": price, "stock": stock})
+            # 属性字段与 items.instance_json 同口径（前端 _itemDesc 直接复用）：
+            # 商店货是全新品，durability = duraMax；stdMode 0 药水用 ac/mac
+            # 承载 +HP/+MP，与 client_json 一致。
+            g = {"index": t.index, "name": t.name, "price": price, "stock": stock,
+                 "looks": t.looks, "stdMode": t.stdMode, "shape": t.shape,
+                 "weight": t.weight,
+                 "durability": t.duraMax, "durabilityMax": t.duraMax,
+                 "dc": t.dcMin, "dcMax": t.dcMax, "mc": t.mcMin, "mcMax": t.mcMax,
+                 "sc": t.scMin, "scMax": t.scMax, "ac": t.acMin, "acMax": t.acMax,
+                 "mac": t.macMin, "macMax": t.macMax, "needLevel": t.needLevel,
+                 "lucky": 0}
+            out.append(g)
         return out

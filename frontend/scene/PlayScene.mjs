@@ -4480,6 +4480,45 @@ export class PlayScene extends Scene {
         if (this.bagDescEl) this.bagDescEl.innerHTML = '';
     }
 
+    /** 原版 DScreen.ShowHint：跟随鼠标的浮动属性提示（商店列表悬停看装备属性用）。
+     *  与 TradePartyUI._showHint 同款实现；内容走 _itemDesc（GetMouseItemInfo 口径）。 */
+    _showHint(e, it) {
+        const stage = document.getElementById('stage') || this.manager.winManager.container;
+        const r = stage.getBoundingClientRect();
+        const scale = r.width / 800 || 1;
+        let h = this._hintEl;
+        if (!h) {
+            h = document.createElement('div');
+            h.style.cssText = 'position:absolute;z-index:70;pointer-events:none;'
+                + 'font-family:SimSun,serif;font-size:12px;line-height:15px;'
+                + 'background:rgba(0,0,0,.85);border:1px solid #6b5636;padding:4px 7px;'
+                + 'color:#fff;white-space:pre;max-width:240px;display:none;';
+            this._hintEl = h;
+            this.manager.winManager.container.appendChild(h);
+        }
+        const d = this._itemDesc(it);
+        h.textContent = '';
+        const nm = document.createElement('span');
+        nm.textContent = d.name + ' ';
+        nm.style.color = (it.durabilityMax > 0 && it.durability === 0) ? '#ff5544' : '#ffff00';
+        h.appendChild(nm);
+        h.appendChild(document.createTextNode(d.line1));
+        if (d.line2) h.appendChild(document.createTextNode('\n' + d.line2));
+        if (d.line3) h.appendChild(document.createTextNode('\n' + d.line3));
+        h.style.display = 'block';
+        let lx = (e.clientX - r.left) / scale + 12;
+        let ly = (e.clientY - r.top) / scale + 4;
+        const w = h.offsetWidth / scale, hh = h.offsetHeight / scale;
+        if (lx + w > 800) lx = (e.clientX - r.left) / scale - w - 6;
+        if (ly + hh > 600) ly = (e.clientY - r.top) / scale - hh - 4;
+        h.style.left = Math.max(0, lx) + 'px';
+        h.style.top = Math.max(0, ly) + 'px';
+    }
+
+    _hideHint() {
+        if (this._hintEl) this._hintEl.style.display = 'none';
+    }
+
     // 背包物品单击：拿起 → 再点同一格取消 / 点另一格换位（移动）/ 拿着已穿装备点背包 = 卸下
     _onBagItemClick(it, cell) {
         // 仓库存入/卖物/修理都用同一套「两段式」交互（原版 DSellDlgSpot：
@@ -4778,6 +4817,11 @@ export class PlayScene extends Scene {
             // 原版点商品行播 s_glass_button_click(105)（FState.pas:5177）
             row.dataset.sfx = String(SFX.buttonGlass);
             row.addEventListener('click', () => { this.shopSel = idx; this._renderBuyList(); });
+            // 增强：悬停商品行 → 浮动属性提示（原版 DMenuDlg 只有价格列，
+            // 属性靠玩家问人；本项目直接给 GetMouseItemInfo 同款说明，
+            // 药品/装备/技能书都走 _itemDesc 口径）
+            row.addEventListener('mousemove', (e) => this._showHint(e, g));
+            row.addEventListener('mouseleave', () => this._hideHint());
             this.shopListEl.appendChild(row);
         }
     }
@@ -6036,6 +6080,7 @@ export class PlayScene extends Scene {
         this.shopPanel = null;
         this.shopBagListEl = null;
         this.shopListEl = null;
+        if (this._hintEl) { this._hintEl.remove(); this._hintEl = null; }
         this.shopSpotEl = null;
         this.storageSpotEl = null;  // 仓库存入窗口的投放圈
         this.storagePending = null; // 圈里暂存的待存物品（OK 才发 storageStore）
