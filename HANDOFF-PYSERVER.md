@@ -1568,3 +1568,13 @@ corpse=False，即站立），证明用例有效。`test_corpse_fx.py` 8 PASS �
 - 已补种：本地默认库 18 角色 ✓；阿里云 `docker cp` 脚本进 jootm2 容器跑
   `python3 /app/seed_tmp.py --db /app/data/jootm2.db` 新建 18 ✓（WAL 即时
   可见，无需重启；已验证 tpl1/tpl7 WS 登录 ok:true，用完即删容器/宿主机副本）。
+
+### §178 追加：tpl 账号密码超登录框长度上限（2026-11-27 用户本地实测登不上）
+- 用户本地 8080 登 tpl1 报「账号或密码错误」，浏览器复现抓包：前端发出的
+  密码是 `template12`（截断 10 位）。根因：登录窗 EdPasswd `maxLength=10`
+  （对齐原版 IntroScn.pas:270），而种子密码 `template123` 长 11 位，
+  **浏览器里永远输不完整** → 必错。服务端 WS 直连测试掩盖了这个问题。
+- 修复：`seed_template_chars.py` PASSWORD 改 **`tpl12345`**（8 位），并对已存在
+  账号幂等重置密码（重跑即轮换）。已重跑：本地默认库、阿里云容器、
+  （mir2.notmmao.com 现指向阿里云，tpl1/5/9 WS 登录 ok:true 验证）。
+  gp-bench-3 ssh 拒连未跑，其上若还用旧密码种过需自行补跑。

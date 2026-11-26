@@ -32,7 +32,10 @@ from pyserver.templates import dumps  # noqa: E402
 from pyserver.util import U_DRESS, U_WEAPON, U_HELMET, U_NECKLACE, U_RINGL  # noqa: E402
 from pyserver.world import BASE_HP, BASE_MP, HP_GROWTH, MP_GROWTH, GameWorld  # noqa: E402
 
-PASSWORD = "template123"
+# 注意：登录窗密码框 maxLength=10（对齐原版 IntroScn.pas:270 EdPasswd
+# MaxLength=10），密码必须 ≤10 字符，否则浏览器里输不全永远登不上
+# （旧值 template123 长 11，已因此被用户报障）。
+PASSWORD = "tpl12345"
 LEVELS = (1, 7, 17, 25, 35, 40)
 JOBS = (("战士", 0), ("法师", 1), ("道士", 2))
 MAX_CHARS = 2   # 与 service.MAX_CHARS_PER_ACCOUNT 对齐：一个账号最多 2 角色
@@ -150,7 +153,19 @@ def main():
                 existing_names = ({c["name"] for c in db.list_characters(acc.id)}
                                   if acc else set())
             else:
-                acc = db.find_account(acc_name) or db.register(acc_name, PASSWORD)
+                acc = db.find_account(acc_name)
+                if acc is None:
+                    acc = db.register(acc_name, PASSWORD)
+                else:
+                    # 幂等重置密码（模板账号是公用测试号；也覆盖旧密码
+                    # template123 超输入框 10 位上限的历史遗留）
+                    from pyserver.db import new_salt, hash_password
+                    salt, now = new_salt(), int(time.time() * 1000)
+                    with db.conn:
+                        db.conn.execute(
+                            "UPDATE accounts SET password_hash = ?, salt = ?, last_login = ?"
+                            " WHERE id = ?",
+                            (hash_password(salt, PASSWORD), salt, now, acc.id))
                 acc_cache[acc_name] = acc.id
                 existing_names = {c["name"] for c in db.list_characters(acc.id)}
         if name in existing_names:
@@ -171,7 +186,7 @@ def main():
     print(f"\n完成: 新建 {made}，跳过 {skipped}"
           + ("（--check 未写入）" if args.check else ""))
     if not args.check:
-        print("生效：重启服务端后，登录 tpl1..tpl9 / template123 即可看到对应角色。")
+        print("生效：重启服务端后，登录 tpl1..tpl9 / tpl12345 即可看到对应角色。")
 
 
 if __name__ == "__main__":
