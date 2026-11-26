@@ -1542,3 +1542,29 @@ corpse=False，即站立），证明用例有效。`test_corpse_fx.py` 8 PASS �
   `test_all_messages.py` mate 初始化同步补 dir。
 - 待办：部署需 scp `resources/Data/Prguse.wil|.WIX` 补丁文件；微云
   resources 包重传（配额）；女发型修复建议用户线上 Ctrl+右键实测确认。
+
+## §178 商店悬停属性 + 模板账号补种（2026-11-27）
+
+### 1) 商店卖的装备点上去要显示属性（增强）
+- 原版 DMenuDlg 列表只有价格/持久列（且持久恒 '-'），装备属性玩家靠问人；
+  本项目按用户要求补悬停提示。
+- 服务端 `npc_script.goods()`：每行货物补发模板属性（stdMode/shape/weight/
+  looks/durability=duraMax/dc~mac 六对/needLevel/lucky=0），字段名与
+  `items.instance_json` 完全同口径，前端 `_itemDesc` 直接复用不用改。
+- 前端 PlayScene：新增 `_showHint/_hideHint`（与 TradePartyUI 同款跟随鼠标
+  浮层，z-index:70，内容 `_itemDesc`，商店货全新品不会红名）；
+  `_renderBuyList` 行绑 mousemove/mouseleave；destroy 清 `_hintEl`。
+- 测试 `scripts/test_shop_hover_ui.py` 11/11（helper `shop_goods_probe.py`
+  导出真实武器商 goods 注入 `_showBuyMenu`，悬停木剑出「重量7 持久4/4
+  攻击2-5 需要等级1」）；test_pyserver 132、npc_mafa_guide 20、
+  test_all_messages 92/3（3 项既有失败）。
+
+### 2) template 账号登录不上（答疑）
+- 根因：模板角色靠 `seed_template_chars.py` **写库**，不在镜像里。§146 只给
+  gp-bench-3 种过；阿里云线上库从未跑过（本次查库 accounts 表无 tpl*）；
+  本地默认库 `data/jootm2.db` 也没种（只种过临时测试库）。
+- 账号名是 **tpl1..tpl9**（每号 2 角色），密码 template123——没有叫
+  `template` 的账号（§145 拆分时改名，旧名作废）。
+- 已补种：本地默认库 18 角色 ✓；阿里云 `docker cp` 脚本进 jootm2 容器跑
+  `python3 /app/seed_tmp.py --db /app/data/jootm2.db` 新建 18 ✓（WAL 即时
+  可见，无需重启；已验证 tpl1/tpl7 WS 登录 ok:true，用完即删容器/宿主机副本）。
