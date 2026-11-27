@@ -5393,6 +5393,7 @@ export class PlayScene extends Scene {
                 masterId: e.masterId,                 // 区分宝宝（增强模式血条绿描边用）
                 openHealth: e.openHealth,             // 心灵启示临时血条（当前风格；修既有未传快照缺陷）
                 elite: !!e.elite,                     // 精英怪标记（任务 23，名字绿色+前缀）
+                rare: !!e.rare,                       // 0版精英标记（服务端按名字表下发，脚下金色光环）
                 // 头顶说话气泡（原版 TActor.Say，DrawScrn.pas:331-352）：4 秒内显示
                 say: (e._sayUntil && now < e._sayUntil) ? e._sayText : null,
                 // 原版 m_nLight / m_nChrLight（ObjBase.pas:3387、SM_LOGON 的

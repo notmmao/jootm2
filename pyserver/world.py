@@ -278,6 +278,16 @@ def filter_show_name(name: str) -> str:
     return name
 
 
+# 0版精英（用户 2026-11-27）：掉落表被 scripts/bake_rare_mob_drops.py 按
+# rareMob.dropMult ×10 烘焙过的稀有怪（模板名，含尾部「0」——显示名会被
+# FilterShowName 截成基名，前端无法自行分辨，必须服务端下发 rare 标记）。
+# 与 BAKE_MAP 键保持同步；改名/换怪要两边一起改。
+RARE_MOBS = frozenset({
+    "骷髅0", "骷髅战士0", "掷斧骷髅0",
+    "僵尸10", "僵尸20", "僵尸30", "僵尸40", "僵尸50",
+})
+
+
 # ---------------------------------------------------------------- 地图
 
 class GameMap:
@@ -1021,6 +1031,9 @@ class Monster(Actor):
     # 精英怪（用户 2026-11-23 新增，原版无此机制）：天然刷怪按 elite.rate 概率
     # 生成，HP/DC/经验按配置倍率加成，名字绿色+「精英」前缀（前端按此字段着色）。
     elite: bool = False
+    # 0版精英（用户 2026-11-27）：模板名以「0」结尾的稀有怪（骷髅0/僵尸10 等 8 只，
+    # 掉落表已被 bake_rare_mob_drops.py ×10 烘焙）。纯数据层方案：不改属性、不改
+    # 名字，brief_json 出口按 RARE_MOBS 下发 rare 标记，前端画脚下金色光环。
     # 原版 MonGen 记录的 Area（散布半径，LocalDB.pas pz.Area）。重生落点据此在
     # 出生点 ±Area 内随机重选（UsrEngn.RegenMonsters 每次补怪都重新散布，
     # 不是原地复活）。0 = 原地重生（NPC 脚本 mongen/召唤物无记录半径）。
@@ -1098,6 +1111,11 @@ class Monster(Actor):
         o["skeleton"] = bool(self.skeleton)
         # 精英怪（用户 2026-11-23）：前端据此把名字染绿 + 加「精英」前缀。
         o["elite"] = bool(self.elite)
+        # 0版精英（用户 2026-11-27）：按模板名判定（掉落表已 ×10 烘焙的 8 只），
+        # 不改名字不改属性，前端画脚下金色光环。构造点多（spawn/respawn/GM 刷怪），
+        # 在出口判定比逐处设字段可靠——名字即身份，烘焙映射（bake_rare_mob_drops
+        # .py BAKE_MAP）改了这里要同步改。
+        o["rare"] = self.name in RARE_MOBS
         return o
 
 

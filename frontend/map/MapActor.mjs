@@ -1295,6 +1295,35 @@ export class MapActor {
 
     /** 画一个实体的精灵层（隐身半透明 / 悬停提亮 / 中毒染色）。 */
     _drawEntity(ctx, e, anchorX, anchorY) {
+        // 0版精英（用户 2026-11-27）：脚下金色光环。掉落表 ×10 烘焙的稀有怪
+        // 名字/外观与普通怪完全一样（纯数据层方案），前端按服务端 rare 标记
+        // 在脚下画呼吸脉冲光圈，让挂机玩家一眼分辨谁爆率高。先于身体图层绘制，
+        // 光环被身体盖住一部分，视觉上像踩在光里。尸体不画。
+        if (e.rare && e.type === 'monster' && !e.dead) {
+            const cx = anchorX + TILE_W / 2;
+            const cy = anchorY + TILE_H - 4;
+            const t = performance.now() / 1000;
+            const pulse = 0.75 + 0.25 * Math.sin(t * 2.4 + (e.id || 0));
+            ctx.save();
+            // 外圈柔光（径向渐变近似，两层半透明椭圆代替 shadowBlur 省性能）
+            ctx.globalAlpha = 0.28 * pulse;
+            ctx.fillStyle = '#ffd24a';
+            ctx.beginPath();
+            ctx.ellipse(cx, cy, 26, 12, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.globalAlpha = 0.55 * pulse;
+            ctx.beginPath();
+            ctx.ellipse(cx, cy, 19, 8.5, 0, 0, Math.PI * 2);
+            ctx.fill();
+            // 亮边圆环
+            ctx.globalAlpha = 0.85 * pulse;
+            ctx.strokeStyle = '#ffe9a0';
+            ctx.lineWidth = 1.5;
+            ctx.beginPath();
+            ctx.ellipse(cx, cy, 22, 10, 0, 0, Math.PI * 2);
+            ctx.stroke();
+            ctx.restore();
+        }
         if (e.layers) {
             ctx.save();
             // 隐身术：半透明
