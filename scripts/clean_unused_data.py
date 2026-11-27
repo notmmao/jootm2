@@ -14,7 +14,11 @@
 怪物（Monster.csv）
   1. MonGen.txt 第 4 列刷怪名
   2. GuardList.txt / Castle/*.txt 提到的名字（卫士、城门等体系怪）
-  3. 代码字符串常量（召唤系：变异骷髅/神兽；autopilot AVOID_NAMES 等）
+  3. Market_Def NPC 脚本的 MonGen / RecallMob / MakeSlave 命令参数
+     （2026-11-27 修补：半兽勇士2/巨型多角虫2/火焰沃玛2/赤月恶魔1 曾因
+      此判据缺失被误删——老人/高级武士/季正脚本会 MonGen 这些怪）
+  4. MapQuest.txt 第 4 列任务怪名（D 开头行）
+  5. 代码字符串常量（召唤系：变异骷髅/神兽；autopilot AVOID_NAMES 等）
 
 两遍法：先算存活怪物，物品引用只统计**存活怪物**的 MonItems——被清怪物
 独有的掉落物跟着一起清。
@@ -167,6 +171,41 @@ def guard_castle_names() -> set[str]:
     return names
 
 
+def npc_script_mon_names() -> set[str]:
+    """Market_Def NPC 脚本里 MonGen / RecallMob / MakeSlave 命令的怪物名参数。
+
+    2026-11-27 修补：此前只扫 MonGen.txt，漏掉 NPC 动态刷怪（老人随机放怪、
+    季正召唤赤月恶魔1 等），导致 半兽勇士2/巨型多角虫2/火焰沃玛2/赤月恶魔1
+    被误清（NONE 备份可恢复，本次已回迁 4 只）。
+    """
+    names = set()
+    md = ENV / "Market_Def"
+    if not md.exists():
+        return names
+    for fp in md.glob("*.txt"):
+        for ln in read_lines(fp):
+            m = re.match(r"^(?:mongen|recallmob|makeslave)\s+(\S+)", ln.strip(), re.I)
+            if m:
+                names.add(m.group(1))
+    return names
+
+
+def mapquest_mon_names() -> set[str]:
+    """MapQuest.txt 任务链的怪物名（D 开头标志行第 4 列）。"""
+    names = set()
+    qp = ENV / "MapQuest.txt"
+    if not qp.exists():
+        return names
+    for ln in read_lines(qp):
+        s = ln.strip()
+        if not s or s.startswith(";"):
+            continue
+        t = s.split()
+        if len(t) >= 4 and re.match(r"^D\d+", t[0]):
+            names.add(t[3])
+    return names
+
+
 def inventory_indices() -> set[int]:
     """玩家库存（items/storage JSON）引用的 StdItems Idx 集合。缺库返回空。"""
     if not GAME_DB.exists():
@@ -237,6 +276,8 @@ def main() -> int:
     # ---- 第一遍：怪物去留 ----
     mg = mon_gen_names()
     gc = guard_castle_names()
+    nm = npc_script_mon_names()
+    mq = mapquest_mon_names()
     csc = code_string_constants()
     keep_mon, kill_mon = [], []
     for r in mon_rows:
@@ -245,6 +286,10 @@ def main() -> int:
             keep_mon.append((r, "MonGen 刷新"))
         elif name in gc:
             keep_mon.append((r, "守卫/城堡体系"))
+        elif name in nm:
+            keep_mon.append((r, "NPC脚本 MonGen/RecallMob"))
+        elif name in mq:
+            keep_mon.append((r, "MapQuest 任务怪"))
         elif name in csc:
             keep_mon.append((r, "代码召唤/硬编码"))
         else:
