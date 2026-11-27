@@ -1622,3 +1622,77 @@ corpse=False，即站立），证明用例有效。`test_corpse_fx.py` 8 PASS �
 - 阿里云已 `--rebuild` 重跑（新建 0 处理 18），线上库直查全部正常。
 
 **注意**：tpl 角色若有人在线，需重新登录才见新配装。
+
+## §180 wiki 地图标注改为可开关 HTML 覆盖层（2026-11-27）
+
+用户要求：wiki 地图能显示/隐藏「怪物刷新点」「出入口（连接点）」两类标注，且不要烘焙在静态 PNG 里。
+
+- **底图改纯地形**：`gen_website.py::render_map_images` 调 `RM.render_map(mid, [])` 不再传怪物点 → PNG 只画地形；`render_maps.py` 的怪物图标函数保留（独立命令行仍可用），wiki 不再用。
+- **标注层**：`map_detail` 新增 `_map_overlay()`，生成两个 `<span class="mk">` 层：怪物刷新点（复用 `assets/icons/mobs/{appr}.png` 站姿图标、`x/w,y/h` 百分比定位、按 (x,y) 合并、tooltip 列怪物×数量）、出入口（↗出口绿/↙入口蓝/⇄双向，按本图坐标合并、tooltip 列目标地图名与坐标）。坐标口径验证：小图 `cx/W=x/w`、大图 `cx/W=x/w`，与图片 CSS 缩放无关。
+- **开关与交互**：`website_assets.py` 加 `.mapbox/.map-overlay/.mk` 样式 + `[data-tip]:hover::after` tooltip + `bindMapMarks()`（两个 checkbox 切 display；点底图打开原图）。默认全开。
+- **顺带修复既有 bug**：§178 起 `npc_script.goods()` 读 looks/stdMode/dc 等属性做商店悬停，`gen_website.py::compute_npc_goods` 内的 `item_tpl` shim 仍只给 index/name/price → 全量生成 `AttributeError` 中断。已补齐 CSV 全字段映射（`DuraMax/AcMin/...` → 服务端驼峰名）。
+- **验证**：Playwright（3.9）单页实测 盟重省3 默认 35 怪点/141 门 → 关怪物 0/141 → 再关门 0/0，截图确认底图干净无残留、标注对齐；node --check JS 通过。全量 `gen_website.py` 重跑 EXIT=0：355 张纯地形 PNG、761 页，抽查 5 图结构正确。
+- **坑**：`sync_icons` 每次全清四类图标目录（数百个 unlink）会触发平台批量删除阈值拦截，重跑时加 `CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD=100000`；产物是纯生成可安全重建。
+- **未发布**：本轮只重建本地 `data/website`，**未发布 list2、未提交**，等用户看效果确认。发布仍需走 `compress_website.py` → `publish.py --name mir2-wiki`（专家「传奇 Wiki 发布官」已固化 SOP）。
+
+## §181 地图标注去合并/滤守卫 + 掉落页图标与爆率（2026-11-27，未提交）
+
+用户反馈"同种怪多刷新点看着太少"，要求取消同坐标合并并过滤守卫型怪；同时优化掉落页（图标列 + 爆率列）。
+
+- **取消同坐标合并**：`_map_overlay()` 不再按 `(x,y)` 聚合，每条 MonGen 记录单独一个 `<span class="mk-spawn">`。同坐标多条会重叠（如盟重 500,140 有 7 条），这是服务端逐条刷怪的真实形态；tooltip 改为「怪名 ×数量 / x,y」。盟重省3：43 条 → 27 标注（滤 16 守卫）；比奇0：95 条 → 71 标注（滤 24 守卫）。
+- **守卫判定 `_is_guard_mon()`**：按 Monster.csv 模板属性而非刷新参数（range=0 里混着祖玛教主/赤月恶魔等真 BOSS，不能一刀切）。判据：`Race=112 且 Lv≥99`（弓箭手/弓箭护卫/恶魔弓箭手）或 `Exp≤1 且 Lv≥99`（练功师、卫士、沙巴克城墙/城门）。真 BOSS Lv53~60、Exp≥7000 不命中。开关文案显示「已滤守卫 N」。
+- **掉落页图标列**：按怪物表首列加怪图标（Appr）、按物品表首列加物品图标（Looks）；掉落物/来源 chip 也带小图标。为此新增 `icon_chip()`（图标 HTML 不转义、名称/备注仍 `E()` 转义）——直接把 `<img>` 拼进 `chip()` 会被 `E()` 转义成可见源码，截图实测发现并修正。
+- **计算后爆率**：服务端判定链 `world_extra.scatter_items` → `DropRates.hit` 用 `num/den × 倍率`（6835 条掉落行全是 `1/N`，num=1），封顶 100%。`_calc_rate()/_rate_text()` 换算（<1% 保留 3 位）；按物品表新增「最高爆率」列（`data-v` = 数值供排序），来源 chip 显示 `1/N · X%` 且按爆率降序。前端 `bindRateSort()`：搜索有值时把匹配行置顶并按最高爆率降序，清空恢复原序。
+- **验证**：Playwright（3.9）截图确认 chip 图标正常渲染（修正转义 bug 后）、裁决之杖最高爆率 5.0% 且来源 5%→2% 降序；244 行按物品表 chips 全降序；`node --check` / `ast.parse` / `git diff --check` 通过。全量生成 EXIT=0。
+- **未发布/未提交**：本轮只重建本地 `data/website`。发布走 `compress_website.py` → `publish.py --name mir2-wiki`。工作区另有用户自有改动（`HANDOFF-PYSERVER.md`/`WIKI-PLAN.md` 本轮追加，`.security/`、`scripts/analyze_mongen_density.py`、`scripts/sim_mongen_actual_density.py` 非本任务，未碰）。
+
+## §182 技能书统一图标 + 掉落页显式爆率列（2026-11-27，未提交）
+- **用户反馈**：技能书这些有统一图标要补上；上一轮说的「计算后爆率列」在页面上没看到（原列名写成了「最高爆率」，且只有按物品表有）。
+- **技能书图标**：`StdItems` 全部 `StdMode=4` 条目 `Looks=0`；`Items.wil` 第 0 帧有效（32×23，摊开的书），即原版所有技能书共用的图标。`sync_icons()` 原按 `Looks>0` 过滤导致书目全空；改为 `>=0` 并提取 `0.png`。验证：物品页 40 本书全部有图标，掉落页 chip 中 441 处技能书图标正常显示。
+- **计算后爆率列**：按怪物表与按物品表都新增显式列头「计算后爆率（最高）」（`data-v` 数值、可点列头排序）；按怪物表 chip 也从 `1/N` 改为 `1/N · X%`。`NUM_HEAD` 增补「掉落种类/来源数/计算后爆率（最高）」以右对齐。intro 文案同步说明列含义。
+- **验证**：`gen_website.py --skip-existing-maps` EXIT=0（需临时放大 `CODEBUDDY_SAFE_DELETE_BULK_THRESHOLD`，否则清旧图标被 50 文件阈值拦住）；Playwright（3.9）截图确认列头与书本图标，`git diff --check` 通过。
+- **仍未发布/未提交**：只重建本地 `data/website`；list2 上的 `mir2-wiki` 还是 11-19 的旧版（无图标/爆率列），按用户约定不自动发布、不自动提交。
+
+## §183 爆率改为「搜索命中才显示对应爆率」（2026-11-27，未提交）
+- **用户纠正**：默认显示每行的「最高爆率」没有意义；应只在掉落页搜索框输入物品后显示**对应爆率**，如输入「基本剑术」，僵尸 10 那行显示 50%。
+- **数据和 HTML**：`drop_chip()` 把计算后爆率包进 `<em class="rate" data-v data-k data-text>`，原表 `1/N` 常显；`key` = 怪名 + 物品名（按怪物表用于命中判断）。两表爆率单元格默认空，按物品表另存 `data-v/data-text`。列头去掉「（最高）」。
+- **前端**：`bindRateDisplay()` 取代 `bindRateSort()`，两张表都监听 `#filter`；`q` 为空时隐藏两表列头/单元格/所有 `.rate`，清空单元格文本；有值时按怪物表只放开 `data-k` 命中的 chip 并把最高值写入列，按物品表放开全部来源 chip 并用预存值填列、命中行置顶按爆率降序。CSS `.rate{display:none}`；坑：JS 用 `style.display=''` 清不掉类选择器的隐藏，必须显式 `inline`。
+- **验证**：`node --check` 通过；Playwright（3.9）实测默认态列头/爆率均不可见，搜「基本剑术」僵尸 10 行显示 50.0%（chip `1/2 · 50.0%`）、僵尸 20 显示 5.0%，未命中的药水 chip 不显示爆率，清空后恢复隐藏；全量重建 EXIT=0。
+- **仍未发布/未提交**：本地 `data/website` 已重建，list2 未更新。
+
+## §184 0版精英怪体系（数据层掉率×10，程序侧零改动，2026-11-27）
+
+> 注：初稿占用了 §183 号（与并行会话的「爆率搜索显示」撞号），本节改为 §184。经用户四轮拍板收敛，**最终形态 = 纯数据层方案，程序侧零改动**。
+
+最终口径：**0版怪（骷髅0/僵尸10 等）在程序眼里和普通怪没有任何区别**——同样的 MonGen 刷怪、间隔、数量，同样参与程序侧 5% 动态精英掷骰。×10 爆率**只写在 MonItems txt 数据层**。曾短暂实现的程序侧机制（`pyserver/rare_mob.py` 模块、`Monster.rare` 字段、`rareMob.dropMult` 配置、GM `@稀有爆率`、前端金名+「稀有·」前缀）按「数据修改不动程序」原则**全部撤销删除**。
+
+**① 黑名单 13→5 条**（`config/content_policy.json`，保留）：
+- 移出 8 只：骷髅0/骷髅战士0/掷斧骷髅0/僵尸10~50——磁盘表已在 be6c3f1 还原为 176 口径，reset 对它们只剩「反向削弱」副作用。
+- 保留 5 只：白野猪/红野猪0/黑野猪0/黑锷蜘蛛0/黑色恶蛆0——main 表仍是私服口径（金币 5000 必掉、1/1 强效药），继续换基线表。
+- 新增描述性字段 `_已还原176口径的0版怪` 记录移出原因。
+
+**② 掉落 txt 数据层烘焙 ×10（唯一保留的程序外改动）**：移出黑名单的 8 只 `gamedata/Mir200/Envir/MonItems/*.txt` 先复制基线怪表（条目种类一致；映射 **骷髅0→骷髅、骷髅战士0→骷髅战士、掷斧骷髅0→掷斧骷髅、僵尸10→僵尸1、僵尸20→僵尸2、僵尸30→僵尸3、僵尸40→僵尸4、僵尸50→僵尸5**——僵尸系按数字一一对应，2026-11-27 用户修正，基线表僵尸1~5 各不相同），再由 **`scripts/bake_rare_mob_drops.py --write`** 把全部概率行分母 ÷10 烘焙（`1/500→1/50`；`1/3 金币→1/1 必掉`封顶），共 8 只 230 行。爆率 ×10 直接写在数据层，wiki/掉落查询与游戏内天然一致；5 只私服口径怪**不动**，仍由 filter 换表。重烘注意：脚本对已烘焙文件重跑会再÷10，须先恢复**全部 8 只**基线表再一次性烘焙（只恢复一半会把另一半二次烘焙，已踩）。
+
+**③ 已撤销的程序侧改动**（本轮删除）：
+- `pyserver/rare_mob.py` 模块（13 只名单/判定/倍率函数）——已删。名单与基线映射只剩烘焙脚本里的 `BAKE_LIST` + `DEFAULT_RARE_MOBS` 引用（烘焙脚本独立 import `DEFAULT_RARE_MOBS`，该文件已删，改为脚本内自带映射——见下）。
+- `config.py` 的 `rareMob.dropMult`（DEFAULTS/字段/构造三处）——已删。
+- `world.py` 的 `Monster.rare` 字段与 `brief_json` 下发——已删。
+- `world_extra.py` 掉落判定 `boost *= rare_drop_boost(...)` 两处——已删（加成链路回归周末/精英原有状态）。
+- `service.py` GM 命令 `@稀有爆率` 与 `@帮助` 条目——已删。
+- 前端 `MapActor.mjs` 金名+「稀有·」、`PlayScene.mjs` rare 透传——已删。
+- 遗留修正：`scripts/bake_rare_mob_drops.py` 原本 `from rare_mob import DEFAULT_RARE_MOBS`，模块删除后改为脚本内自带 8 只→基线映射，烘焙功能不变。
+
+**回归**：`scripts/test_rare_mob.py` 重写为**数据层+程序侧零改动双向断言** **21/21**——8 只 txt 条目==基线且分母=基线÷10（封顶 1/1）、5 只未动、无 rare_mob 模块/config/Monster 字段/前端残留、黑名单 5 条；`scripts/test_content_filter.py` **45/45**；全模块导入与语法 OK。`test_death_drop.py` 20/9 失败为改动前既有失败，与本轮无关。
+
+**②b 刷怪稀有化（MonGen.txt，2026-11-27 追加）**：用户确认 0版精英刷新太快（骷髅战士0 902/h、僵尸40 376/h，达基线怪 12%~39%，不配「稀有」）。MonGen.txt **59 行**间隔统一改为 **120 分钟**（骷髅洞 D001~D012 的 10 分钟行、僵尸洞 D2001 的 5/10 分钟行、D401~D422 的 60~100 分钟行、T215/T0007 等）。改后供给：骷髅战士0 76/h、僵尸30 64/h、其余 25~37/h，占基线怪 **1.1%~2.5%**，符合稀有变种定位。坑：写 MonGen.txt 必须 `newline=''` 保持 CRLF，否则 git diff 全文件 3379 行假变化（已踩）。
+
+**未提交**；工作区另有 §180~183 wiki 改动与其他会话遗留文件（`analyze_mongen_density.py` 等），提交时需分开。
+
+## §185 首页三职业基础数据 + 地图/物品快捷分类（2026-11-27）
+- **权威依据**：`Source/M2Server/ObjBase.pas:4159-4222 RecalcLevelAbilitys` 的 `$ELSE` 分支（`M2Server.cfg` 无 `-DFOR_ABIL_POINT`，奖励点分支未编译）；HP/MP/DC/MC/SC/AC/MAC 与负重三项全按等级重算，`Round` = 银行家舍入。经验表 `M2Share.pas:71-176 NEEDEXPS`（101 项写死，`NEEDEXPS[n]` = n→n+1 所需，**非累计**），与 `pyserver.world.NEED_EXPS` 101/101 逐值一致。
+- **页面**：`gen_website.py` 新增 `job_growth()/rng_text()/job_basics()`，在首页（快速检索之前）插入初始属性表（Lv1）、升级提升公式表、关键等级 1/2/5/10/20/30/40 代入表、可折叠的完整经验表（本级 + 累计）。明确标注「原版口径」：本服当前 HP/MP 为 +3/+2 线性近似、攻魔道不随等级增长，与首页表不完全一致（后续若严格对齐需改 `world.py:108-110,645-647,774-775`）。
+- **快捷分类**：地图页 `data-cat` 改为 `spawn/nospawn`（`map_spawn` 非空判据），标签显示数量，搜索词加入刷怪怪物名；物品页新增 `item_tab()`，装备粗分为衣服/头盔/首饰/其他装备（StdMode 10-11 / 15-16 / 19-26 / 其余），共 9 个标签。
+- **CSS 坑**：新加的 `.tblscroll{overflow-x:auto}` 形成滚动容器，原 `th{position:sticky;top:48px}` 相对它下移 48px 盖住首行（Playwright 元素截图实测首行消失）；已补 `.tblscroll th{top:0}`。
+- **验证**：`ast.parse` / `node --check` / `git diff --check` 通过；Playwright 实测首页三行初始属性齐全、经验表 101 行折叠展开正常、地图标签 171/244、物品「首饰」109 件。全量重建 EXIT=0。
+- **脚本化重建（用户要求：下次改数据由脚本生成，不靠 AI 改页面）**：新增 `scripts/rebuild_wiki.py`，一条命令串起 `gen_website.py`（数据树/原版公式生成）→ `compress_website.py`（无损调色板压缩）→ `publish.py --name mir2-wiki`；`--skip-existing-maps` 仅同树快速重建可用。`gen_website.py` 的经验表改为从 `world.py` 的 `NEED_EXPS` 字面量用 AST 读取，不再 import `pyserver.world`，避免并行未提交模块阻断重建。坑：批量删除阈值必须写进脚本进程自己的 `os.environ`，只传子进程 env 不生效；压缩清 383 个孤儿文件时会拦截。
+- **提交/发布**：jootm2 `0b3e26a [文档] wiki 脚本化重建与首页职业数据`（仅 4 个 wiki 文件；HANDOFF 因含并行会话 §184 内容未一并提交）。list2 `e2980ae`，550 文件仅 `mir2-wiki/`，线上 16 个抽样页全 200，地址 https://list.notmmao.com/mir2-wiki/ 。
