@@ -26,6 +26,36 @@ CHAR_COLUMNS = (
     "hp, mp, gold, home_map, home_x, home_y, items, storage, skills, quick_slots, created_at"
 )
 
+# ---- 旧线性 HP/MP 公式（2026-11-27 等级曲线修正前的口径，仅迁移回填用）----
+# 与 world.py 旧常量一致；db 层不能 import world（world → db 单向依赖）。
+_OLD_BASE_HP, _OLD_BASE_MP = (26, 16, 18), (12, 20, 16)
+_OLD_HP_GROWTH, _OLD_MP_GROWTH = 3, 2
+
+
+def _old_max_hp(job: int, level: int) -> int:
+    return _OLD_BASE_HP[job] + (level - 1) * _OLD_HP_GROWTH
+
+
+def _old_max_mp(job: int, level: int) -> int:
+    return _OLD_BASE_MP[job] + (level - 1) * _OLD_MP_GROWTH
+
+
+def _new_max_hp(job: int, level: int) -> int:
+    """原版 RecalcLevelAbilitys（ObjBase.pas:140711）三职业 HP 二次曲线。"""
+    if job == 0:
+        return 14 + round((level / 4 + 4.5 + level / 20) * level)
+    if job == 1:
+        return 14 + round((level / 15 + 1.8) * level)
+    return 14 + round((level / 6 + 2.5) * level)
+
+
+def _new_max_mp(job: int, level: int) -> int:
+    if job == 0:
+        return 11 + round(level * 3.5)
+    if job == 1:
+        return 13 + round((level / 5 + 2) * 2.2 * level)
+    return 13 + round((level / 8) * 2.2 * level)
+
 _SCHEMA = (
     """CREATE TABLE IF NOT EXISTS accounts (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -62,6 +92,8 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS std_items (idx INTEGER PRIMARY KEY, data TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS monsters (name TEXT PRIMARY KEY, data TEXT NOT NULL)",
     "CREATE TABLE IF NOT EXISTS magics (mag_id INTEGER PRIMARY KEY, data TEXT NOT NULL)",
+    # 一次性数据迁移的版本标记（幂等回填用）。
+    "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
     # 任务变量（NPC 脚本 SET/CHECK [n]）。独立于 characters 表：Java 侧共用
     # characters 表结构，绝不往里加列；这张表只由 Python 端读写。
     "CREATE TABLE IF NOT EXISTS character_quests ("
@@ -166,9 +198,47 @@ class Database:
         CSV 缺失或读取失败：保留现有表；表也为空才落内置 defaults（冒烟场景）。
         """
         if self._import_csv(mud2_dir):
+            self._migrate_char_level_hp()
             return
         if self.scalar("SELECT COUNT(*) FROM std_items") == 0:
             self._seed_defaults()
+
+    _LVL_HP_MIGRATE_KEY = "char_level_hp_2026_11_27"
+
+    def _migrate_char_level_hp(self) -> None:
+        """一次性回填存量角色 HP/MP（等级曲线修正 2026-11-27）。
+
+        旧公式 ``base + (level-1)*3`` 存的 HP 远低于原版二次曲线
+        （40级战士 143 vs 674）。这里把每个角色的存档 HP/MP **按新旧
+        上限比例等比放大**再钳到新上限——满血角色迁完仍满血，残血角色
+        保留血量比例（与原版登录钳制语义一致，不白送满血）。
+        幂等：meta 表做版本标记，只在首次启动时执行。
+        """
+        if self.scalar("SELECT COUNT(*) FROM meta WHERE key=?", (self._LVL_HP_MIGRATE_KEY,)):
+            return
+        rows = self.conn.execute(
+            "SELECT id, job, level, hp, mp FROM characters").fetchall()
+        n = 0
+        with self.conn:
+            for r in rows:
+                job, lv = int(r["job"]) if r["job"] in (0, 1, 2) else 0, int(r["level"])
+                old_max_hp = _old_max_hp(job, lv)
+                old_max_mp = _old_max_mp(job, lv)
+                new_max_hp = _new_max_hp(job, lv)
+                new_max_mp = _new_max_mp(job, lv)
+                if old_max_hp <= 0 or old_max_mp <= 0:
+                    continue
+                hp = min(new_max_hp, max(0, int(r["hp"])) * new_max_hp // old_max_hp)
+                mp = min(new_max_mp, max(0, int(r["mp"])) * new_max_mp // old_max_mp)
+                if (hp, mp) != (int(r["hp"]), int(r["mp"])):
+                    self.conn.execute("UPDATE characters SET hp=?, mp=? WHERE id=?",
+                                      (hp, mp, r["id"]))
+                    n += 1
+            self.conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                              (self._LVL_HP_MIGRATE_KEY, str(int(time.time() * 1000))))
+        if n:
+            print(f"[db] level-hp curve migration: {n} characters rescaled "
+                  f"(base+(lv-1)*3 -> original quadratic curve)")
 
     def _import_csv(self, mud2_dir: Path) -> bool:
         try:

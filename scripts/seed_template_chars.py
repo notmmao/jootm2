@@ -39,7 +39,7 @@ from pyserver.db import Database, new_salt, hash_password  # noqa: E402
 from pyserver.templates import dumps  # noqa: E402
 from pyserver.util import (U_DRESS, U_WEAPON, U_HELMET, U_NECKLACE,  # noqa: E402
                            U_ARMRINGL, U_RINGL)
-from pyserver.world import BASE_HP, BASE_MP, HP_GROWTH, MP_GROWTH, GameWorld  # noqa: E402
+from pyserver.world import level_max_hp, level_max_mp, GameWorld  # noqa: E402
 
 # 注意：登录窗密码框 maxLength=10（对齐原版 IntroScn.pas:270 EdPasswd
 # MaxLength=10），密码必须 ≤10 字符，否则浏览器里输不全永远登不上
@@ -139,8 +139,9 @@ def skills_for(world: GameWorld, job: int, level: int) -> dict:
 
 def make_rec(world: GameWorld, account_id: int, name: str, sex: int,
              job: int, level: int) -> dict:
-    hp = min(65535, BASE_HP[job] + (level - 1) * HP_GROWTH)
-    mp = min(65535, BASE_MP[job] + (level - 1) * MP_GROWTH)
+    # 原版 RecalcLevelAbilitys 三职业曲线（world.level_max_hp/mp 直译 ObjBase.pas:140711）
+    hp = min(65535, level_max_hp(job, level))
+    mp = min(65535, level_max_mp(job, level))
     items = []
 
     def add(item_name: str, slot: int) -> bool:

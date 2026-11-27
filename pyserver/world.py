@@ -104,6 +104,53 @@ DESPAWN_CHECK_MS = 30_000
 # 占掉 ~30% CPU（实测 profile：_resolve_target 68s 采样占 44s）。
 # 有缓存目标时 O(1) 校验直接沿用，只有目标失效后才按此周期重扫。
 MON_SCAN_MS = 600
+
+
+def _delphi_round(x: float) -> int:
+    """Delphi Round：小数部分 0.5 时向偶数舍入（银行家），否则四舍五入。
+
+    原版 RecalcLevelAbilitys 大量 ``Round((Level/4+4.5+Level/20)*Level)``，
+    Python 的 round() 与 Delphi 在 x.5 边界一致（均取偶），直接用。
+    """
+    return round(x)
+
+
+def level_max_hp(job: int, level: int) -> int:
+    """原版 ObjBase.pas:140711 RecalcLevelAbilitys 三职业 HP 二次曲线。"""
+    if job == 0:
+        return 14 + _delphi_round((level / 4 + 4.5 + level / 20) * level)
+    if job == 1:
+        return 14 + _delphi_round((level / 15 + 1.8) * level)
+    return 14 + _delphi_round((level / 6 + 2.5) * level)
+
+
+def level_max_mp(job: int, level: int) -> int:
+    """原版同段 MaxMP：战士 11+Round(Lv*3.5)、法师/道士 13+Round(系数*2.2*Lv)。"""
+    if job == 0:
+        return 11 + _delphi_round(level * 3.5)
+    if job == 1:
+        return 13 + _delphi_round((level / 5 + 2) * 2.2 * level)
+    return 13 + _delphi_round((level / 8) * 2.2 * level)
+
+
+def level_dc(job: int, level: int) -> tuple[int, int]:
+    """原版同段 DC（min,max）：战士按 Lv÷5，法师/道士按 Lv÷7。"""
+    if job == 0:
+        return max(level // 5 - 1, 1), max(1, level // 5)
+    n = level // 7
+    return max(n - 1, 0), max(1, n)
+
+
+def level_base_ac_mac(job: int, level: int) -> tuple[tuple[int, int], tuple[int, int]]:
+    """原版同段裸体 AC/MAC：战士 AC=0..Lv÷7；法师 0/0；道士 MAC 按 Lv÷6。"""
+    if job == 0:
+        return (0, level // 7), (0, 0)
+    if job == 1:
+        return (0, 0), (0, 0)
+    n = _delphi_round(level / 6)
+    return (0, 0), (n // 2, n + 1)
+
+
 HP_GROWTH, MP_GROWTH = 3, 2
 BASE_HP, BASE_MP = (26, 16, 18), (12, 20, 16)
 BASE_DC, BASE_MC, BASE_SC = (2, 0, 1), (0, 2, 0), (0, 0, 2)
@@ -769,9 +816,32 @@ class Player(Actor):
             c["hitSpeed"] += spd_add
 
         self.combat = c
+        # ---- 等级成长项（原版 RecalcLevelAbilitys，ObjBase.pas:140711-140781）----
+        # HP/MP 是三职业二次曲线（40级战士 674）；DC/MC/SC 按 Lv÷5(战)/÷7(法道)
+        # 的 MakeWord(min,max) **整体覆盖**裸值（BASE_DC/MC/SC 只是 0 级占位）；
+        # 裸体 AC/MAC：战士 AC 0..Lv÷7、道士 MAC 按 Lv÷6、法师 0。
+        # 装备/状态加值在此基础上叠加（装备项此前已累进 c 与 hp_add）。
+        #   验证：战士1级 DC 1-1（wiki 属性表 ✓）、战士40级 7-8、法道40级 4-5。
+        ac_b, mac_b = level_base_ac_mac(job, self.level)
+        dc_min, dc_max = level_dc(job, self.level)
+        c["dcMin"], c["dcMax"] = dc_min, dc_max
+        n = self.level // 7
+        if job == 1:                                   # 法师：MC=曲线、SC=0
+            c["mcMin"], c["mcMax"] = max(n - 1, 0), max(1, n)
+            c["scMin"] = c["scMax"] = 0
+        elif job == 2:                                 # 道士：SC=曲线、MC=0
+            c["scMin"], c["scMax"] = max(n - 1, 0), max(1, n)
+            c["mcMin"] = c["mcMax"] = 0
+        else:                                          # 战士：MC=SC=0
+            c["mcMin"] = c["mcMax"] = 0
+            c["scMin"] = c["scMax"] = 0
+        c["acMin"] += ac_b[0]
+        c["acMax"] += ac_b[1]
+        c["macMin"] += mac_b[0]
+        c["macMax"] += mac_b[1]
         # HP/MP 强化水走 MaxHP/MaxMP（原版 :3443/3450，65535 钳制），不是血池。
-        self.max_hp = min(65535, BASE_HP[job] + hp_add + (self.level - 1) * HP_GROWTH + hp_add2)
-        self.max_mp = min(65535, BASE_MP[job] + mp_add + (self.level - 1) * MP_GROWTH + mp_add2)
+        self.max_hp = min(65535, level_max_hp(job, self.level) + hp_add + hp_add2)
+        self.max_mp = min(65535, level_max_mp(job, self.level) + mp_add + mp_add2)
         self.hp = max(0, min(self.hp, self.max_hp))
         self.mp = max(0, min(self.mp, self.max_mp))
 
