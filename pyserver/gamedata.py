@@ -90,6 +90,10 @@ class MonGen:
     range_: int
     count: int
     interval_min: int = 0
+    # MonGen.txt 第 8 列 SmallZenRate（LocalDB.pas:10042-10086）：0~100，
+    # 补怪时按此概率把整群落点聚到 Area 内某随机点 ±10（其余情况逐只散布全 Area）。
+    # 原版默认 0（不写该列 = 从不聚堆）。本服此前丢弃该列 = 全走散布。
+    small_zen_rate: int = 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -168,7 +172,9 @@ def parse_mon_gen(path: Path) -> list[MonGen]:
         p = line.split()
         if len(p) >= 6:
             out.append(MonGen(p[0], _int(p[1]), _int(p[2]), p[3],
-                              _int(p[4]), _int(p[5]), _int(p[6]) if len(p) >= 7 else 0))
+                              _int(p[4]), _int(p[5]),
+                              _int(p[6]) if len(p) >= 7 else 0,
+                              _int(p[7]) if len(p) >= 8 else 0))
     return out
 
 

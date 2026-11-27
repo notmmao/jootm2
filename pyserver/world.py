@@ -960,7 +960,11 @@ class Monster(Actor):
     # 精英怪（用户 2026-11-23 新增，原版无此机制）：天然刷怪按 elite.rate 概率
     # 生成，HP/DC/经验按配置倍率加成，名字绿色+「精英」前缀（前端按此字段着色）。
     elite: bool = False
-    # 原版 TakeBagItems 会把尸体背包清空（ObjBase.pas:20537-20556）：race ≥ 80
+    # 原版 MonGen 记录的 Area（散布半径，LocalDB.pas pz.Area）。重生落点据此在
+    # 出生点 ±Area 内随机重选（UsrEngn.RegenMonsters 每次补怪都重新散布，
+    # 不是原地复活）。0 = 原地重生（NPC 脚本 mongen/召唤物无记录半径）。
+    spawn_area: int = 0
+    # TakeBagItems 会把尸体背包清空（ObjBase.pas:20537-20556）：race ≥ 80
     # 的蜘蛛/食人花/洞蛆挖空后**不变骷髅**，尸体仍可再挖，但背包已空
     # （第二次起只报「未发现任何物品」），所以要用标记防重复掷骰。
     bag_looted: bool = False
@@ -1344,12 +1348,26 @@ class GameWorld(WorldExtra):
             t = self.monster_templates.get(entry.monster_name)
             if t is None:
                 continue
+            # 原版 RegenMonsters（UsrEngn.pas:34055-34110）落点两分支：
+            #   Random(100) < SmallZenRate → 整群先抽一个中心点，逐只 ±10 聚在其周围；
+            #   否则逐只在 (X±Area, Y±Area) 独立散布。
+            # 中心点按**记录级**抽一次（原版 zzx/zzy 在逐只循环外），
+            # 聚堆才有「一群怪挤在一起」的效果。开图首刷与补怪共用；
+            # 本服首刷一次造满（原版靠 ZenLimitTime=5ms 分帧补满，最终满编一致）。
+            rate = max(min(entry.small_zen_rate, 100), 0)
+            area = max(entry.range_, 0)
+            cluster_at: tuple[int, int] | None = None
+            if area > 0 and random.random() * 100 < rate:
+                zzx = entry.x - area + random.randint(0, area * 2)
+                zzy = entry.y - area + random.randint(0, area * 2)
+                cluster_at = (zzx, zzy)
             for _ in range(max(entry.count, 0)):
-                pos = self._free_near(game_map, entry.x, entry.y, entry.range_)
+                pos = self._mon_gen_pos(game_map, entry, area, cluster_at)
                 if pos is None:
                     continue
                 self._spawn_monster(game_map, t, pos[0], pos[1],
-                                    entry.interval_min * 60_000 if entry.interval_min > 0 else 0)
+                                    entry.interval_min * 60_000 if entry.interval_min > 0 else 0,
+                                    spawn_area=entry.range_)
                 spawned += 1
         if spawned:
             print(f"[world] map={game_map.name} {game_map.width}x{game_map.height}, "
@@ -1357,8 +1375,31 @@ class GameWorld(WorldExtra):
         game_map.mon_spawned = True
         return spawned
 
+    def _mon_gen_pos(self, game_map: GameMap, entry, area: int,
+                     cluster_at: tuple[int, int] | None) -> tuple[int, int] | None:
+        """MonGen 记录的单只补怪落点（原版 RegenMonsters 两分支直译）。
+
+        cluster_at 非 None（SmallZenRate 命中）：落点 = 群中心 ±10 聚堆；
+        否则：在 Area 方形内独立散布。落点必须可走且未被占。
+        """
+        for _ in range(12):   # 有限尝试：找不到空位就放弃（原版 AddCreature 返回 nil 同效）
+            if cluster_at is not None:
+                cx = cluster_at[0] - 10 + random.randint(0, 19)
+                cy = cluster_at[1] - 10 + random.randint(0, 19)
+            elif area <= 0:
+                cx, cy = entry.x, entry.y
+            else:
+                cx = entry.x - area + random.randint(0, area * 2)
+                cy = entry.y - area + random.randint(0, area * 2)
+            x, y = max(0, cx), max(0, cy)
+            if game_map.inside(x, y) and game_map.can_walk(x, y) \
+                    and not game_map.occupied(x, y):
+                return x, y
+        return None
+
     def _spawn_monster(self, game_map: GameMap, t, x: int, y: int,
-                       respawn_interval_ms: int = 0, allow_elite: bool = True) -> Monster:
+                       respawn_interval_ms: int = 0, allow_elite: bool = True,
+                       spawn_area: int = 0) -> Monster:
         cfg = getattr(self, "config", None)
         # 精英怪（用户 2026-11-23 新增，原版无）：天然刷怪按 elite.rate 掷骰。
         # 只作用于「有战斗力的怪」——血量<=0 / 经验<=0 的摆设怪（练功师等）
@@ -1373,7 +1414,8 @@ class GameWorld(WorldExtra):
                     hp=hp, max_hp=hp, mp=t.mp, max_mp=t.mp,
                     level=t.level, race=t.race, race_img=t.raceImg, appr=t.appr,
                     template=t, spawn_x=x, spawn_y=y,
-                    respawn_interval_ms=respawn_interval_ms, elite=elite)
+                    respawn_interval_ms=respawn_interval_ms, elite=elite,
+                    spawn_area=max(spawn_area, 0))
         m.exp = exp
         if elite:
             # HP/经验直接改实例值；攻击加成走 slave_dc_bonus（roll_attack 会加），
@@ -2329,13 +2371,27 @@ class GameWorld(WorldExtra):
             if t is None:
                 continue
             home = a.spawn_map or self.default_map
+            # 原版 RegenMonsters 每次补怪在记录 Area 内重新散布，不原地复活
+            # （UsrEngn.pas:34055-34110 两分支落点）。spawn_area>0 时在出生点
+            # ±Area 内随机找可走空格；找不到或 Area=0 才原地重生。
+            rx, ry = a.spawn_x, a.spawn_y
+            if a.spawn_area > 0 and home is not None:
+                area = a.spawn_area
+                for _ in range(12):
+                    x = a.spawn_x - area + random.randint(0, area * 2)
+                    y = a.spawn_y - area + random.randint(0, area * 2)
+                    if home.inside(x, y) and home.can_walk(x, y) \
+                            and not home.occupied(x, y):
+                        rx, ry = x, y
+                        break
             m = Monster(id=self.new_id(), name=t.name,
-                        x=a.spawn_x, y=a.spawn_y, dir=4,
+                        x=rx, y=ry, dir=4,
                         hp=t.hp, max_hp=t.hp, mp=t.mp, max_mp=t.mp,
                         level=t.level, race=t.race, race_img=t.raceImg, appr=t.appr,
-                        template=t, spawn_x=a.spawn_x, spawn_y=a.spawn_y,
+                        template=t, spawn_x=rx, spawn_y=ry,
                         spawn_map=home,
-                        respawn_interval_ms=a.respawn_interval_ms)
+                        respawn_interval_ms=a.respawn_interval_ms,
+                        spawn_area=a.spawn_area)
             m.exp = t.exp
             init_meat_quality(m)
             self._init_race_traits(m, t)
