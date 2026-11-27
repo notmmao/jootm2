@@ -25,8 +25,8 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .afk_log import AfkSessionLog
-from .autopilot import (DEFAULT_PRESET, PRESETS, AutoPilot, _find_town_scroll,
-                       npc_really_repairs,
+from .autopilot import (CLEAN_INTERVAL_MS, DEFAULT_PRESET, PRESETS, AutoPilot,
+                       _find_town_scroll, npc_really_repairs,
                         attack_interval_ms, normalize_preset)
 from .util import RED_NAME_PK_POINT, SLOT_NAMES, U_DRESS, U_WEAPON
 from .world import BAG_SIZE, Monster, Player, now_ms
@@ -96,6 +96,20 @@ SUPPLY_EQUIP_TRIGGER_PCT = 25
 # 这里允许「满包 + 身上确有该修装备」时，卖掉**最便宜的那件非药品**换 1 格；
 # 只卖一件、只卖最便宜的，避免为修一把武器把整包战利品清空。
 SUPPLY_SELL_FOR_ROOM = True
+# 专程进城补给时的卖货口径（用户 2026-11-27「自动清背包」）：整包杂物全清。
+# 旧口径只卖 price≤100 的低价货，实测布衣(400) 13 件全程躺在背包占格子、
+# 满包后拾取停摆。专程进城一趟几百格都走了，多卖几件不亏——金币是保值的，
+# 卖掉只是换了个口袋。就地顺手卖（锚点图）仍保持 ≤100 旧口径，不为高价货绕远。
+# 药(0)/卷轴(3)/符(25) 永远不卖（补给物资）；肉(40) 不受此口径影响（本来就是必卖）。
+# 实现上复用 _supply_npc_max_dist 的「是否专程进城」判据（p.map != anchor_map）。
+# 满包压力下丢弃 unsellable 垃圾的口径：只丢 ≤ 该阈值的低价垃圾。
+# 高价但无商人收的（罕见：任务物品/特殊杂物）不丢——留着进城卖或玩家自己处理。
+# 肉(StdMode 40) 不在此列（交给 _clean_meat 的 MEAT_KEEP 逻辑）。
+SUPPLY_JUNK_MAX_PRICE = 100
+# 错药清理（用户 2026-11-27）：战士不耗蓝→蓝药全卖；法/道红药是保命底牌，
+# 保留 POTILE_KEEP 小量卖掉打怪爆的/买多的剩余，腾格子换金币。
+SUPPLY_KEEP_HP_POTIONS = 4     # 法/道背包至少留几瓶红药
+# 战士的红药保留量：战士靠红吃饭，红药=主消耗品，不该在卖货循环里动。
 
 
 def supply_gate_route(gates_by_src: dict, src_map: str,
@@ -255,6 +269,7 @@ class OfflinePilot(AutoPilot):
     supply_defend_since: int = 0  # 赶路清挡路怪的起始时刻（>15s 放弃，防卡死）
     supply_route: list = field(default_factory=list)   # 剩余门段 [(src,gx,gy,dst)]
     supply_unsellable: set = field(default_factory=set) # 无商人收购的 makeIndex
+    junk_dropped: bool = False    # 最近一轮 _on_bag_full 是否丢了垃圾（状态文案用）
     supply_repaired: set = field(default_factory=set)   # 本轮已修的 makeIndex（防重复）
     supply_unbound: set = field(default_factory=set)    # 本轮已拆的卷包 makeIndex
     # ---- 身上装备「脱下→修理→穿回」（原版只认背包物品，见 _supply_repair_equipped）----
@@ -383,11 +398,49 @@ class OfflinePilot(AutoPilot):
             # 2026-11-24 日志实测：90 分钟刷出 2885 轮补给、73% 时间耗在补给
             # 流程里、63% 分钟零经验——诊断手段直接抓出了一个老 bug。
             if now < self.supply_retry_until:
-                self.set_status("背包已满 · 补给冷却中，继续打怪不拾取", now)
+                self._drop_junk_when_full(srv, w, p, now)
+                if not self.junk_dropped:
+                    self.set_status("背包已满 · 补给冷却中，继续打怪不拾取", now)
                 return
             self._supply_begin(srv, w, p, now, "背包已满")
             return
         AutoPilot._on_bag_full(self, srv, w, p, now)      # v1：回城卷/停机
+
+    def _drop_junk_when_full(self, srv, w, p, now: int) -> None:
+        """满包压力下的垃圾清理（用户 2026-11-27「自动清背包」）。
+
+        场景：补给冷却中/卖无可卖，背包仍满 → 拾取停摆。这里丢弃
+        ``supply_unsellable`` 黑名单里的**低价垃圾**（≤SUPPLY_JUNK_MAX_PRICE）
+        腾格子，让拾取继续产出。走 ``_drop`` handler（和手动丢弃同一条协议，
+        不绕过校验），一次一件、间隔 2s，避免 100ms tick 内刷屏清包。
+
+        保护名单：高价物品（> 阈值——那是玩家的钱，留着进城卖或玩家自己
+        处理）、药品/卷轴/符（补给物资）、肉（交给 _clean_meat 的
+        MEAT_KEEP 逻辑）、正在修理流程中的装备（maint_mi）。
+        """
+        if now - self.last_clean_at < CLEAN_INTERVAL_MS:
+            return
+        # 修理流程进行中绝不清包：待修装备正躺在背包里
+        if self.maint_stage or (self.maint_slot >= 0 and self.maint_mi):
+            return
+        for it in list(p.bag):
+            t = w.item_templates.get(int(it.get("index", 0)))
+            if t is None:
+                continue
+            mi = int(it.get("makeIndex", 0))
+            if mi not in self.supply_unsellable or mi == self.maint_mi:
+                continue
+            if t.stdMode in (0, 3, 25, 40) or t.price > SUPPLY_JUNK_MAX_PRICE:
+                continue          # 药/卷轴/符/肉是物资；高价货不丢
+            self.last_clean_at = now
+            self.junk_dropped = True
+            srv._drop(p.session, {"type": "drop", "makeIndex": mi})
+            self.set_status(f"背包已满 · 丢弃垃圾 {t.name}", now, force=True)
+            self.manager._log_event(self, p, "junk_drop", name=t.name,
+                                    price=t.price, gold=p.gold,
+                                    bag=len(p.bag))
+            return                 # 一次一件，下个 CLEAN_INTERVAL 再评估
+        self.junk_dropped = False
 
     def _clean_meat(self, srv, w, p, now: int) -> None:
         # 补给途中不丢肉：肉正是要拿去卖钱的货，丢掉等于烧金币。
@@ -439,12 +492,16 @@ class OfflinePilot(AutoPilot):
             why = "背包将满"
         elif p.level >= SUPPLY_POTION_MIN_LEVEL:
             hp, mp = count_potions(w, p)
+            # 药水不足提前补（用户 2026-11-27）：喝光才进城太晚——回城路上
+            # 可能就断药了。触发线取目标量一半（60 分钟计划→12 瓶目标→
+            # 剩 6 瓶就提前补），随剩余修炼时长自适应。
+            # 法/道任一类见底都算（蓝是输出、红是保命）；战士只看红。
+            threshold = max(2, self._supply_potion_target() // 2)
             if p.job in (1, 2):
-                # 法师/道士都靠蓝吃饭（道士治愈+火符，用户 2026-11-26）
-                if hp == 0 or mp == 0:
-                    why = "药水耗尽"
-            elif hp == 0:
-                why = "药水耗尽"
+                if hp == 0 or mp == 0 or hp < threshold or mp < threshold:
+                    why = "药水不足"
+            elif hp < threshold:
+                why = "药水不足"
         if not why:
             # 身上的武器/衣服磨到阈值以下也该补给一次（否则只有「背包满/药尽」
             # 才会进城，武器可能一路磨到归零才被人发现）。用更低的 25% 门槛
@@ -769,13 +826,85 @@ class OfflinePilot(AutoPilot):
         # cell，会抛「super(type, obj): obj must be an instance or subtype of type」
         AutoPilot._ensure_equipment(self, srv, w, p, now)
 
+    def _wrong_potion_to_sell(self, w, p):
+        """错药清理（用户 2026-11-27）：挑一件该卖的药，返回 (item, tpl) 或 None。
+
+        * **战士**（job 0）：蓝药全卖——战士不耗蓝，蓝药纯占格；打怪爆的/
+          早期买错的一律清掉换金币。
+        * **法师/道士**（job 1/2）：红药保留 ``SUPPLY_KEEP_HP_POTIONS`` 瓶
+          保命，多余的全卖——红药是底牌不能清光，但整包红药（打怪爆的+
+          新手城买的）既占格又压死蓝药采购空间。
+
+        只在补给卖货阶段调用（人在商人旁/进城路上），一次选一件，配合
+        SUPPLY_ACT_MS 节拍逐瓶走协议，与卖杂物同一套寻路/交易链路。
+        金创药(小量) 这类 acMin>0 / 魔法药 macMin>0 的判定与 count_potions
+        一致（StdMode 0 分桶）。
+        """
+        hp_have, mp_have = count_potions(w, p)
+        for it in p.bag:
+            t = w.item_templates.get(int(it.get("index", 0)))
+            if t is None or t.stdMode != 0:
+                continue
+            mi = int(it.get("makeIndex", 0))
+            if mi in self.supply_unsellable:
+                continue
+            if p.job == 0 and t.macMin > 0:
+                return it, t          # 战士：蓝药全卖
+            if p.job in (1, 2) and t.acMin > 0 and hp_have > SUPPLY_KEEP_HP_POTIONS:
+                hp_have -= 1          # 法/道：超出保留线的红药逐瓶卖
+                return it, t
+        return None
+
     def _supply_sell(self, srv, w, p, now: int) -> None:
-        """逐个卖掉肉（StdMode 40）与低于阈值的杂物；卖空转买药。"""
+        """逐个卖掉肉（StdMode 40）与杂物；卖空转买药。
+
+        杂物口径分两档（用户 2026-11-27「自动清背包」）：
+
+        * **专程进城**（p.map != anchor_map）：背包里的非物资**全卖**——
+          反正几百格都走了，金币保值，卖掉只是换个口袋。否则高价货
+          （布衣 400 等）永远躺在背包，满包后拾取停摆（实测 13 件布衣
+          全程占格）。
+        * **就地顺手卖**（锚点图）：维持旧口径 price≤100，不为高价货
+          绕远（补给占时是挂机头号敌人，实测曾占 74%）。
+
+        药(StdMode 0) 的处置走错药清理（用户 2026-11-27）：战士蓝药全卖
+        （不耗蓝）；法/道红药保留 ``SUPPLY_KEEP_HP_POTIONS`` 瓶卖多余。
+        卷轴(3)/符(25) 两种口径下都绝不卖（补给物资）。
+        """
         # 已经脱下的装备必须**优先**修完穿回：这时它躺在背包里，若继续走卖货
         # 循环，最坏会被当杂物卖掉（备用武器 price 可能 ≤ 阈值）。所以流程
         # 一旦开始就独占，直到 _maint_reset。
         if self.maint_stage:
             self._supply_maintain_equipped(srv, w, p, now)
+            return
+        # 专程进城 → 全清口径；锚点图就地 → 低价口径
+        in_town = (p.map is not None and self.anchor_map
+                   and p.map.name != self.anchor_map)
+        # ---- 错药清理（优先于杂物）：选一件该卖的药 ----
+        wrong = self._wrong_potion_to_sell(w, p)
+        if wrong is not None:
+            cand, cand_t = wrong
+            npc = self._supply_sell_npc(srv, w, p, cand_t, cand)
+            if npc is None:
+                self.supply_unsellable.add(int(cand.get("makeIndex", 0)))
+                return
+            self.supply_npc_id = npc.id
+            if max(abs(p.x - npc.x), abs(p.y - npc.y)) > 12:
+                if self._step_to(srv, w, p, npc.x, npc.y, ("supply_npc", npc.id),
+                                 f"补给 · 前往{npc.name}", now):
+                    self.supply_leg_try = 0
+                else:
+                    self.supply_leg_try += 1
+                    self.unreachable.pop(npc.id, None)
+                    if self.supply_leg_try >= SUPPLY_LEG_RETRY:
+                        self._supply_fail(srv, w, p, now,
+                                          f"无法走近商人 {npc.name}")
+                return
+            if now - self.supply_last_act_at < SUPPLY_ACT_MS:
+                return
+            self.supply_last_act_at = now
+            srv._sell_item(p.session, {"type": "sellItem", "npcId": npc.id,
+                                       "makeIndex": int(cand.get("makeIndex", 0))})
             return
         cand = cand_t = None
         for it in p.bag:
@@ -786,7 +915,7 @@ class OfflinePilot(AutoPilot):
             if mi in self.supply_unsellable:
                 continue
             if t.stdMode == 40 or (t.stdMode not in (0, 3, 25)
-                                   and t.price <= SUPPLY_SELL_MAX_PRICE):
+                                   and (in_town or t.price <= SUPPLY_SELL_MAX_PRICE)):
                 cand, cand_t = it, t
                 break
         if cand is None and SUPPLY_SELL_FOR_ROOM \
@@ -1271,22 +1400,32 @@ class OfflinePilot(AutoPilot):
         return offers
 
     def _supply_buy(self, srv, w, p, now: int) -> None:
-        """按目标数量买血药（法师/道士另买蓝药），金币不够一瓶 → 熔断计失败。"""
+        """按职业口径补药到目标（用户 2026-11-27 药水不足自动补药）：
+
+        * **战士**：红药补到 target（红=唯一消耗品，满额）；
+        * **法师/道士**：蓝药（输出药）补到 target；红药（保命药）只补到
+          ``SUPPLY_KEEP_HP_POTIONS`` 保命线——整包红药既占格又压死蓝药
+          采购空间，挂机打怪主要耗蓝。
+
+        金币不够一瓶 → 熔断计失败。
+        """
         want_mp = p.job in (1, 2)
         offers = self._supply_potion_offers(srv, w, p, want_mp)
         hp_offers = [o for o in offers if o[2].acMin > 0]
         mp_offers = [o for o in offers if want_mp and o[2].macMin > 0]
         hp_have, mp_have = count_potions(w, p)
         target = self._supply_potion_target()
-        if hp_have < target and hp_offers:
-            offer = self._supply_pick_offer(w, p, hp_offers)
-            if self._supply_buy_once(srv, w, p, now, offer, target - hp_have):
-                return
-        elif mp_have < target and mp_offers:
+        hp_target = (SUPPLY_KEEP_HP_POTIONS if want_mp else target)
+        if mp_have < target and mp_offers:
             offer = self._supply_pick_offer(w, p, mp_offers)
             if self._supply_buy_once(srv, w, p, now, offer, target - mp_have):
                 return
-        # 买满（或无可买）→ 出货判定后回锚点
+        if hp_have < hp_target and hp_offers:
+            offer = self._supply_pick_offer(w, p, hp_offers)
+            if self._supply_buy_once(srv, w, p, now, offer, hp_target - hp_have):
+                return
+        # 买满（或无可买/金币不够）→ 收工回锚点：保持「各类至少 1 瓶或
+        # 无货源」的老口径，补不满不强求（下一轮触发线会再安排进城）。
         hp_have, mp_have = count_potions(w, p)
         if (hp_have > 0 or not hp_offers) and (mp_have > 0 or not mp_offers):
             self.supply_state = SUPPLY_GOTO_ANCHOR
