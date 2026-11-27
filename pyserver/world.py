@@ -688,9 +688,22 @@ class Player(Actor):
             "spellRecover", "hitSpeed", "luck", "unluck",
         )}
         c["antiMagic"] = 1
-        c["dcMin"] = c["dcMax"] = BASE_DC[job]
-        c["mcMin"] = c["mcMax"] = BASE_MC[job]
-        c["scMin"] = c["scMax"] = BASE_SC[job]
+        # ---- 等级成长基础值（原版 RecalcLevelAbilitys，ObjBase.pas:140711-140781）----
+        # 先铺等级曲线底子（HP/MP 三职业二次曲线、DC/MC/SC 按 Lv÷5(战)/÷7(法道)、
+        # 裸体 AC/MAC：战士 AC 0..Lv÷7、道士 MAC 按 Lv÷6），装备/套装/状态加值
+        # 在下方循环与状态段里继续累加——顺序不能反，否则曲线赋值会把装备加成
+        # 覆盖丢掉（2026-11-27 燕赤霞平A变弱即此因：铁剑/戒指 DC 被覆盖归零）。
+        #   验证：战士1级 DC 1-1（wiki 属性表 ✓）、战士40级 7-8、法道40级 4-5。
+        dc_min, dc_max = level_dc(job, self.level)
+        c["dcMin"], c["dcMax"] = dc_min, dc_max
+        n = self.level // 7
+        if job == 1:                                   # 法师：MC=曲线、SC=0
+            c["mcMin"], c["mcMax"] = max(n - 1, 0), max(1, n)
+        elif job == 2:                                 # 道士：SC=曲线、MC=0
+            c["scMin"], c["scMax"] = max(n - 1, 0), max(1, n)
+        ac_b, mac_b = level_base_ac_mac(job, self.level)
+        c["acMin"], c["acMax"] = ac_b[0], ac_b[1]
+        c["macMin"], c["macMax"] = mac_b[0], mac_b[1]
 
         self.luck = 0
         self.suck_health_rate = 0
@@ -816,29 +829,7 @@ class Player(Actor):
             c["hitSpeed"] += spd_add
 
         self.combat = c
-        # ---- 等级成长项（原版 RecalcLevelAbilitys，ObjBase.pas:140711-140781）----
-        # HP/MP 是三职业二次曲线（40级战士 674）；DC/MC/SC 按 Lv÷5(战)/÷7(法道)
-        # 的 MakeWord(min,max) **整体覆盖**裸值（BASE_DC/MC/SC 只是 0 级占位）；
-        # 裸体 AC/MAC：战士 AC 0..Lv÷7、道士 MAC 按 Lv÷6、法师 0。
-        # 装备/状态加值在此基础上叠加（装备项此前已累进 c 与 hp_add）。
-        #   验证：战士1级 DC 1-1（wiki 属性表 ✓）、战士40级 7-8、法道40级 4-5。
-        ac_b, mac_b = level_base_ac_mac(job, self.level)
-        dc_min, dc_max = level_dc(job, self.level)
-        c["dcMin"], c["dcMax"] = dc_min, dc_max
-        n = self.level // 7
-        if job == 1:                                   # 法师：MC=曲线、SC=0
-            c["mcMin"], c["mcMax"] = max(n - 1, 0), max(1, n)
-            c["scMin"] = c["scMax"] = 0
-        elif job == 2:                                 # 道士：SC=曲线、MC=0
-            c["scMin"], c["scMax"] = max(n - 1, 0), max(1, n)
-            c["mcMin"] = c["mcMax"] = 0
-        else:                                          # 战士：MC=SC=0
-            c["mcMin"] = c["mcMax"] = 0
-            c["scMin"] = c["scMax"] = 0
-        c["acMin"] += ac_b[0]
-        c["acMax"] += ac_b[1]
-        c["macMin"] += mac_b[0]
-        c["macMax"] += mac_b[1]
+        # 装备/套装/状态加值已在上面累加到等级曲线上；这里只算 HP/MP 上限。
         # HP/MP 强化水走 MaxHP/MaxMP（原版 :3443/3450，65535 钳制），不是血池。
         self.max_hp = min(65535, level_max_hp(job, self.level) + hp_add + hp_add2)
         self.max_mp = min(65535, level_max_mp(job, self.level) + mp_add + mp_add2)
