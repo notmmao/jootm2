@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import argparse
+import ast
 import collections
 import csv
 import html
@@ -32,6 +33,24 @@ from wil_extract import WIL, _png               # noqa: E402
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))                   # 供 compute_npc_goods 导入 pyserver
 from pyserver.content_filter import ContentPolicy, filter_drop_tables  # noqa: E402
+from pyserver.util import delphi_round as _round  # noqa: E402
+
+
+def load_need_exps() -> tuple[int, ...]:
+    """从 world.py 的 NEED_EXPS 字面量读取经验表（与火炬 M2Share.pas 逐值一致）。
+
+    不 import pyserver.world：那会连带加载 DB / rare_mob 等运行期模块，
+    静态站生成应只依赖可提交的数据源码，避免并行改动阻断重建。
+    """
+    src = (ROOT / 'pyserver' / 'world.py').read_text(encoding='utf-8')
+    for node in ast.parse(src).body:
+        if isinstance(node, ast.Assign) and any(
+                isinstance(t, ast.Name) and t.id == 'NEED_EXPS' for t in node.targets):
+            return tuple(ast.literal_eval(node.value))
+    raise RuntimeError('pyserver/world.py 中找不到 NEED_EXPS 字面量')
+
+
+NEED_EXPS = load_need_exps()
 
 ITEM_CAT: dict[int, str] = {5: '武器', 6: '武器', 4: '书'}
 ITEM_SUB = {
@@ -293,7 +312,24 @@ class Data:
         def item_tpl(name):
             for r in self.items:
                 if r['Name'] == name:
-                    return SimpleNamespace(index=i(r['Idx']), name=name, price=i(r['Price']))
+                    # 字段口径须与 pyserver.item_template_by_name 一致：
+                    # §178 起 npc_script.goods() 会读 looks/stdMode/dc 等属性
+                    # （商店货悬停展示），早期 shim 只给 index/name/price 会 AttributeError。
+                    return SimpleNamespace(
+                        index=i(r['Idx']), name=name, price=i(r['Price']),
+                        looks=i(r.get('Looks', 0)), stdMode=i(r.get('StdMode', 0)),
+                        shape=i(r.get('Shape', 0)), weight=i(r.get('Weight', 0)),
+                        duraMax=i(r.get('DuraMax', 0)),
+                        dcMin=i(r.get('DcMin', 0)), dcMax=i(r.get('DcMax', 0)),
+                        mcMin=i(r.get('McMin', 0)), mcMax=i(r.get('McMax', 0)),
+                        scMin=i(r.get('ScMin', 0)), scMax=i(r.get('ScMax', 0)),
+                        acMin=i(r.get('AcMin', 0)), acMax=i(r.get('AcMax', 0)),
+                        macMin=i(r.get('MacMin', 0)), macMax=i(r.get('MacMax', 0)),
+                        needLevel=i(r.get('NeedLevel', 0)),
+                        specialPwr=i(r.get('SpecialPwr', 0)),
+                        aniCount=i(r.get('AniCount', 0)),
+                        itemDesc=r.get('ItemDesc', ''),
+                    )
             return None
 
         world = SimpleNamespace(config=SimpleNamespace(envir_dir=self.envir),
@@ -382,7 +418,9 @@ def sync_icons(d: Data, out: Path, log) -> None:
                 f.unlink()
     d.icons: dict[str, set[int | str]] = {k: set() for k in ('items', 'skills', 'mobs', 'npc')}
 
-    looks = sorted({i(r['Looks']) for r in d.items if i(r['Looks']) > 0})
+    # Looks=0 不是空图标：原版技能书统一用 Items.wil 第 0 帧（一本摊开的书），
+    # StdItems 中所有 StdMode=4 的技能书 Looks 都是 0，必须一并提取。
+    looks = sorted({i(r['Looks']) for r in d.items if i(r['Looks']) >= 0})
     wil = WIL(ROOT / 'resources' / 'Data', 'Items')
     for lk in looks:
         r = wil.frame_png(lk)
@@ -425,32 +463,33 @@ def sync_icons(d: Data, out: Path, log) -> None:
 
 
 def render_map_images(d: Data, out: Path, log, skip_existing: bool = False) -> None:
-    """渲染 map_title 中每张有 .map 的地图（地形色块 + 怪物刷新点标记）。"""
+    """渲染 map_title 中每张有 .map 的地图。
+
+    底图只画地形，**不再烘焙怪物点**——怪物刷新点与出入口改由地图详情页的
+    HTML 覆盖层标注（见 map_detail 的 mark_layer / website_assets 的
+    bindMapMarks），可分别显示/隐藏。这样同一张 PNG 可被多种标注方案复用，
+    也避免图标互相遮挡地形。
+    """
     md = out / 'assets' / 'maps'
     md.mkdir(parents=True, exist_ok=True)
-    by_id: dict[str, list[tuple[int, int, int, int]]] = collections.defaultdict(list)
-    for mid, mon, _cnt, x, y in d.spawns:
-        m = d.mon_by_name.get(mon)
-        if m:
-            by_id[mid].append((x, y, i(m['Appr']), i(m['RaceImg'])))
     d.maps_rendered: set[str] = set()
     for mid in d.map_title:
         target = md / f'{safe_name(mid)}.png'
         if skip_existing and target.exists():
             d.maps_rendered.add(mid)
             continue
-        png = RM.render_map(mid, by_id.get(mid, []))
+        png = RM.render_map(mid, [])
         if png:
             target.write_bytes(png)
             d.maps_rendered.add(mid)
-    log(f'地图渲染图: {len(d.maps_rendered)} / {len(d.map_title)}')
+    log(f'地图渲染图: {len(d.maps_rendered)} / {len(d.map_title)}（纯地形，标注走 HTML 覆盖层）')
 
 
 # ---------------------------------------------------------------- 渲染辅助
 
 NUM_HEAD = {'等级', 'HP', 'MP', '经验', '攻', '防', '魔防', '魔', '道', '重量', '耐久',
             '价格', '威力', '需求L1', '需求L2', '需求L3', '延迟', '数量', '刷怪',
-            '序号', 'X', 'Y', '间隔'}
+            '序号', 'X', 'Y', '间隔', '掉落种类', '来源数', '计算后爆率'}
 
 
 def ic_img(src, cls: str = 'icon') -> str:
@@ -466,14 +505,41 @@ def chip(text: str, note: str = '', href: str | None = None) -> str:
     return f'<{tag} class="chip">{inner}</{close}>'
 
 
-def table(headers: list[str], rows: list[str], row_attr: bool = True) -> str:
+def icon_chip(icon_src: str, name: str, note: str = '', href: str | None = None) -> str:
+    """带图标的 chip：图标是已构造好的 <img> HTML，不转义；名称/备注仍转义。"""
+    inner = (ic_img(icon_src, 'icon sm') if icon_src else '') + E(name)
+    inner += ('<i>' + E(note) + '</i>' if note else '')
+    tag = 'a href="' + href + '"' if href else 'span'
+    close = 'a' if href else 'span'
+    return f'<{tag} class="chip">{inner}</{close}>'
+
+
+def drop_chip(icon_src: str, name: str, raw: str, qty: int, key: str,
+              href: str | None = None) -> str:
+    """掉落 chip：原表写法常显，计算后爆率默认隐藏，搜索命中才由前端显示。
+
+    key = 命中词（按怪物表含怪名+物品名），data-v = 数值供前端填入爆率列。
+    """
+    inner = (ic_img(icon_src, 'icon sm') if icon_src else '') + E(name)
+    note = E(raw) + ('×' + str(qty) if qty != 1 else '')
+    note += ('<em class="rate" data-v="' + f'{_calc_rate(raw):.6f}'
+             + '" data-k="' + E(key.lower()) + '" data-text="' + E(_rate_text(raw))
+             + '"> · ' + E(_rate_text(raw)) + '</em>')
+    inner += '<i>' + note + '</i>'
+    tag = 'a href="' + href + '"' if href else 'span'
+    close = 'a' if href else 'span'
+    return f'<{tag} class="chip">{inner}</{close}>'
+
+
+def table(headers: list[str], rows: list[str], row_attr: bool = True,
+          extra_attrs: str = '') -> str:
     ths = []
     for idx, h in enumerate(headers):
         cls = 'wico' if (idx == 0 and h == '') else ('num' if h in NUM_HEAD else '')
         ths.append('<th data-k="' + E(h) + '"'
                    + (f' class="{cls}"' if cls else '') + '>' + E(h) + '</th>')
     rtag = ' data-row' if row_attr else ''
-    return ('<table data-sortable><thead><tr>' + ''.join(ths) + '</tr></thead>'
+    return ('<table data-sortable' + extra_attrs + '><thead><tr>' + ''.join(ths) + '</tr></thead>'
             '<tbody' + rtag + '>' + ''.join(rows) + '</tbody></table>')
 
 
@@ -502,6 +568,121 @@ def mon_link(d: Data, name: str, prefix: str) -> str:
     if name in d.mon_by_name:
         return '<a href="' + prefix + safe_name(name) + '.html">' + E(name) + '</a>'
     return E(name)
+
+
+# ---------------------------------------------------------------- 三职业基础数据
+# 权威蓝本：火炬源码 Source/M2Server/ObjBase.pas:4159-4222 `RecalcLevelAbilitys`
+# 的 $ELSE 分支（M2Server.cfg 未定义 FOR_ABIL_POINT，奖励点分支未编译）。
+# 升级是「按新等级整表重算」，不是每级固定加几点；Round 必须走 Delphi 银行家舍入。
+JOB_NAME_LIST = ((0, '战士'), (1, '法师'), (2, '道士'))
+WEIGHT_DIV = (3, 5, 4)      # MaxWeight   = 50 + Round(L²/div)
+WEAR_DIV = (20, 100, 50)    # MaxWearWeight = 15 + Round(L²/div)
+HAND_DIV = (13, 90, 42)     # MaxHandWeight = 12 + Round(L²/div)，战士 255 封顶
+
+
+def job_growth(job: int, level: int) -> dict[str, int | tuple[int, int]]:
+    """按火炬源码推导某职业某等级的基础属性（不含装备、Buff、奖励点）。"""
+    L = level
+    if job == 0:
+        hp = 14 + _round((L / 4 + 4.5 + L / 20) * L)
+        mp = 11 + _round(L * 3.5)
+        dc = (max(L // 5 - 1, 1), max(1, L // 5))
+        mc = sc = (0, 0)
+        ac, mac = (0, L // 7), (0, 0)
+    elif job == 1:
+        hp = 14 + _round((L / 15 + 1.8) * L)
+        mp = 13 + _round((L / 5 + 2) * 2.2 * L)
+        n = L // 7
+        dc = mc = (max(n - 1, 0), max(1, n))
+        sc, ac, mac = (0, 0), (0, 0), (0, 0)
+    else:
+        hp = 14 + _round((L / 6 + 2.5) * L)
+        mp = 13 + _round((L / 8) * 2.2 * L)
+        n = L // 7
+        dc = (max(n - 1, 0), max(1, n))
+        mc, ac = (0, 0), (0, 0)
+        sc = dc
+        n = _round(L / 6)
+        mac = (n // 2, n + 1)
+    return {'hp': hp, 'mp': mp, 'dc': dc, 'mc': mc, 'sc': sc, 'ac': ac, 'mac': mac,
+            'weight': 50 + _round((L / WEIGHT_DIV[job]) * L),
+            'wear': 15 + _round((L / WEAR_DIV[job]) * L),
+            'hand': min(255, 12 + _round((L / HAND_DIV[job]) * L))}
+
+
+def rng_text(v: tuple[int, int]) -> str:
+    return '0' if v == (0, 0) else f'{v[0]}-{v[1]}'
+
+
+def job_basics() -> str:
+    """首页三段：初始属性 / 升级提升 / 升级经验表。"""
+    init_rows = []
+    for jid, jn in JOB_NAME_LIST:
+        s = job_growth(jid, 1)
+        init_rows.append('<tr><td>' + jn + '</td>'
+                         + ''.join('<td class="num">' + str(k) + '</td>'
+                                   for k in (s['hp'], s['mp'], rng_text(s['dc']),
+                                             rng_text(s['mc']), rng_text(s['sc']),
+                                             rng_text(s['ac']), rng_text(s['mac']),
+                                             s['weight'], s['wear'], s['hand']))
+                         + '</tr>')
+    init_tbl = table(['职业', 'HP', 'MP', '攻击 DC', '魔法 MC', '道术 SC', '防御 AC',
+                      '魔防 MAC', '负重', '穿戴', '腕力'], init_rows)
+
+    formula_rows = [
+        '<tr><td>战士</td><td class="attr">14 + Round((L/4 + 4.5 + L/20)×L)</td>'
+        '<td class="attr">11 + Round(3.5×L)</td>'
+        '<td class="attr">DC = max(L div 5 − 1, 1) ~ max(1, L div 5)；AC 上限 L div 7</td></tr>',
+        '<tr><td>法师</td><td class="attr">14 + Round((L/15 + 1.8)×L)</td>'
+        '<td class="attr">13 + Round((L/5 + 2)×2.2×L)</td>'
+        '<td class="attr">DC / MC = max(n−1, 0) ~ max(1, n)，n = L div 7</td></tr>',
+        '<tr><td>道士</td><td class="attr">14 + Round((L/6 + 2.5)×L)</td>'
+        '<td class="attr">13 + Round((L/8)×2.2×L)</td>'
+        '<td class="attr">DC / SC 同上（n = L div 7）；MAC = Round(L/6) div 2 ~ +1</td></tr>',
+    ]
+    formula_tbl = table(['职业', '最大 HP 公式', '最大 MP 公式', '攻魔道 / 防具属性'], formula_rows)
+
+    lv_samples = (1, 2, 5, 10, 20, 30, 40)
+    grow_rows = []
+    for L in lv_samples:
+        row = ['<tr><td class="num" data-v="' + str(L) + '">' + str(L) + '</td>']
+        for jid, _ in JOB_NAME_LIST:
+            s = job_growth(jid, L)
+            main = ('dc', 'mc', 'sc')[jid]
+            row += ['<td class="num">' + str(s['hp']) + '</td>',
+                    '<td class="num">' + str(s['mp']) + '</td>',
+                    '<td class="num">' + rng_text(s[main]) + '</td>']
+        grow_rows.append(''.join(row) + '</tr>')
+    grow_tbl = table(['等级', '战 HP', '战 MP', '战 攻', '法 HP', '法 MP', '法 魔',
+                      '道 HP', '道 MP', '道 道'], grow_rows)
+
+    cum = 0
+    exp_rows = []
+    for lv, need in enumerate(NEED_EXPS, start=1):
+        cum += need
+        exp_rows.append('<tr><td class="num" data-v="' + str(lv) + '">' + str(lv) + '</td>'
+                        '<td class="num" data-v="' + str(need) + '">' + f'{need:,}' + '</td>'
+                        '<td class="num" data-v="' + str(cum) + '">' + f'{cum:,}' + '</td></tr>')
+    exp_tbl = table(['等级', '本级所需经验', '累计经验（从 1 级起）'], exp_rows)
+    marks = ' · '.join(f'Lv{n} {NEED_EXPS[n-1]:,}' for n in (10, 20, 30, 40, 50))
+
+    return f"""
+<h2>三职业基础数据</h2>
+<p class="sub">按原版 1.76（火炬源码）公式推导：<code>ObjBase.pas:4159-4222 RecalcLevelAbilitys</code>
+取 <code>$ELSE</code> 分支（cfg 未开 <code>FOR_ABIL_POINT</code>）；<code>Round</code> 为 Delphi 银行家舍入。
+<b>升级不回满血蓝</b>，只按新等级整表重算属性（<code>ObjBase.pas:4219-4220</code>）。
+<b>注意</b>：这是原版口径；本服当前 HP/MP 用 +3/+2 线性近似、攻魔道不随等级增长，与本表不完全一致。</p>
+<h3>初始属性（Lv1）</h3>
+<div class="tblscroll">{init_tbl}</div>
+<h3>升级带来的提升</h3>
+<p class="sub">HP / MP / 攻魔道按等级重算（阶梯式增长，非每级固定）；负重 = 50 + Round(L²/div)，div 战士 3 / 法师 5 / 道士 4；穿戴 divisor 20 / 100 / 50、腕力 divisor 13 / 90 / 42（战士腕力 255 封顶）。</p>
+<div class="tblscroll">{formula_tbl}</div>
+<p class="sub">代入公式得到的关键等级数值（不含装备）：</p>
+<div class="tblscroll">{grow_tbl}</div>
+<h3>升级所需经验</h3>
+<p class="sub">原版写死 101 项常量表 <code>M2Share.pas:71-176 NEEDEXPS</code>，无公式；<code>NEEDEXPS[n]</code> = 从 n 级升到 n+1 级所需经验，<b>不是累计值</b>。本服 <code>pyserver.world.NEED_EXPS</code> 与之逐值一致。关键节点：{marks}。</p>
+<details><summary>展开完整经验表（1–101 级）</summary><div class="tblscroll">{exp_tbl}</div></details>
+"""
 
 
 # ---------------------------------------------------------------- 页面
@@ -534,6 +715,7 @@ def page_index(d: Data, out: Path) -> None:
 <h1>传奇数据库</h1>
 <p class="sub">由脚本从 gamedata 树生成 · 共 {len(idx)} 条可检索条目</p>
 <div class="cards">{cards}</div>
+{job_basics()}
 <h2>快速检索</h2>
 <div class="toolbar"><input id="gsearch" type="search"
   placeholder="输入名称，检索物品 / 怪物 / 地图 / 技能…"></div>
@@ -542,14 +724,28 @@ def page_index(d: Data, out: Path) -> None:
     (out / 'index.html').write_text(A.page('首页', body, 'index.html'), encoding='utf-8')
 
 
+def item_tab(cat: str, std_mode: int) -> str:
+    """物品页快捷分类：装备按大部位粗分，不按 StdMode 逐类铺开。"""
+    if cat != '装备':
+        return cat
+    if std_mode in (10, 11):
+        return '衣服'
+    if std_mode in (15, 16):
+        return '头盔'
+    if std_mode in (19, 20, 21, 22, 23, 24, 25, 26):
+        return '首饰'
+    return '其他装备'
+
+
 def page_items(d: Data, out: Path) -> None:
     rows = []
     for r in sorted(d.items, key=lambda x: i(x['Idx'])):
         cat, sub = d.item_cat(r)
+        tab = item_tab(cat, i(r['StdMode']))
         lk = i(r['Looks'])
         icon = rel('assets/icons/items/' + str(lk) + '.png', 0) if lk in d.icons['items'] else None
         rows.append(
-            '<tr data-row data-cat="' + E(cat) + '" data-search="'
+            '<tr data-row data-cat="' + E(tab) + '" data-search="'
             + E((r['Name'] + ' ' + cat + ' ' + sub).lower()) + '">'
             + '<td>' + ic_img(icon, 'icon sm') + '</td>'
             + '<td data-v="' + str(i(r['Idx'])) + '"><a href="drops.html?q='
@@ -560,11 +756,12 @@ def page_items(d: Data, out: Path) -> None:
             + '<td class="num" data-v="' + str(i(r['Weight'])) + '">' + str(i(r['Weight'])) + '</td>'
             + '<td class="num" data-v="' + str(i(r['DuraMax'])) + '">' + str(i(r['DuraMax'])) + '</td>'
             + '<td class="num" data-v="' + str(i(r['Price'])) + '">' + str(i(r['Price'])) + '</td></tr>')
-    tabs = [('all', '全部')] + [(c, c) for c in ('武器', '装备', '消耗品', '书', '杂项')]
+    tabs = [('all', '全部')] + [(c, c) for c in (
+        '武器', '衣服', '头盔', '首饰', '其他装备', '消耗品', '书', '杂项')]
     body = f"""
 <h1>物品 <span class="sub">{len(d.items)} 件</span></h1>
-<p class="sub">武器 = StdMode 5/6；装备 = 衣服/头盔/项链/戒指/手镯/护身符；
-消耗品 = 药水/卷轴/食物；书 = 技能书；其余归杂项。点名称查该物品的全部掉落来源。</p>
+<p class="sub">快捷分类：武器 = StdMode 5/6；装备粗分为衣服 / 头盔 / 首饰（项链·戒指·手镯·护身符）/ 其他装备（右手·靴子·护符·腰带）；
+消耗品 = 药水/卷轴/食物；书 = 技能书。分类列仍显示原始 StdMode 部位名。点名称查该物品的全部掉落来源。</p>
 {toolbar('搜索物品名 / 部位 / 分类…', tabs)}
 {table(['', '名称', '分类', '属性', '需求', '重量', '耐久', '价格'], rows)}
 """
@@ -707,6 +904,98 @@ def page_mon_detail(d: Data, out: Path) -> None:
             A.page(name, mon_detail(d, r), 'monsters.html', depth=1), encoding='utf-8')
 
 
+def _pct(v: int, total: int) -> float:
+    """格坐标 → 覆盖层百分比位置（钳到图内，避免 MonGen 越界坐标溢出容器）。"""
+    if not total:
+        return 0.0
+    return max(0.4, min(99.6, v / total * 100.0))
+
+
+def _is_guard_mon(d: Data, name: str) -> bool:
+    """守卫/摆设型怪：不是可打的野怪刷新点，地图标注里不显示。
+
+    判据（Monster.csv 模板属性，避免误伤 BOSS）：
+      - Race=112 且 Lv>=99：弓箭手/弓箭护卫/恶魔弓箭手（土城/沙城守卫）；
+      - Exp<=1 且 Lv>=99：练功师、卫士、沙巴克城墙/城门等摆设。
+    真 BOSS（祖玛教主/赤月恶魔/虹魔教主等）Lv53~60、Exp>=7000，不会命中。
+    """
+    r = d.mon_by_name.get(name)
+    if not r:
+        return False
+    race, lv, exp = i(r.get('Race')), i(r.get('Level')), i(r.get('Exp'))
+    return (race == 112 and lv >= 99) or (exp <= 1 and lv >= 99)
+
+
+def _map_overlay(d: Data, mid: str) -> str:
+    """生成地图图片上的可切换标注覆盖层（怪物刷新点 + 出入口）。
+
+    坐标口径与 render_maps 一致：小图 cx/W = x/w、大图 cx/W = x/w，
+    故用格坐标 x/w、y/h 定位即可与底图精确对齐，与图片显示缩放无关。
+    每条 MonGen 记录单独一个标记（同坐标会重叠），守卫型怪不标注。
+    """
+    size = d.map_size.get(mid)
+    if not size:
+        return ''
+    w, h = size
+
+    # 怪物刷新点：每条 MonGen 记录单独一个标记（不再按坐标合并）；
+    # 过滤守卫/摆设型怪（见 _is_guard_mon），它们不是可打的野怪刷新点。
+    # 同坐标多条会重叠，这是数据的真实形态（服务端也按每条记录各刷一群）。
+    spawn_marks = []
+    n_guard = 0
+    for m, mon, cnt, x, y in d.spawns:
+        if m != mid:
+            continue
+        if _is_guard_mon(d, mon):
+            n_guard += 1
+            continue
+        tip = f'{mon} ×{cnt}\n{x},{y}'
+        mr = d.mon_by_name.get(mon)
+        ap = i(mr['Appr']) if mr else 0
+        icon = rel('assets/icons/mobs/' + str(ap) + '.png', 1) if ap in d.icons['mobs'] else None
+        face = ('<img src="' + E(icon) + '" alt="">') if icon else '<b class="mk-dot"></b>'
+        spawn_marks.append(
+            '<span class="mk mk-spawn" data-layer="spawn" data-tip="' + E(tip) + '" '
+            + f'style="left:{_pct(x, w):.3f}%;top:{_pct(y, h):.3f}%">{face}</span>')
+
+    # 出入口：按本图坐标聚合（出口用 g[1],g[2]；入口用 g[4],g[5]）
+    gates: dict[tuple[int, int], list[str]] = collections.defaultdict(list)
+    for g in d.gates_from.get(mid, []):
+        gates[(g[1], g[2])].append(
+            f'出口 → {E(d.map_name(g[3]))} ({g[3]} {g[4]},{g[5]})')
+    for g in d.gates_to.get(mid, []):
+        gates[(g[4], g[5])].append(
+            f'入口 ← {E(d.map_name(g[0]))} ({g[0]} {g[1]},{g[2]})')
+    gate_marks = []
+    for (x, y), tips in sorted(gates.items()):
+        tip = '\n'.join(tips)
+        cls = 'mk-gate-out' if any(t.startswith('出口') for t in tips) else 'mk-gate-in'
+        if len(tips) > 1:
+            cls += ' mk-gate-multi'
+        gate_marks.append(
+            '<span class="mk mk-gate ' + cls + '" data-layer="gate" data-tip="'
+            + E(tip) + '" ' + f'style="left:{_pct(x, w):.3f}%;top:{_pct(y, h):.3f}%">'
+            + ('⇄' if len(tips) > 1 else ('↗' if 'out' in cls else '↙'))
+            + '</span>')
+
+    if not spawn_marks and not gate_marks:
+        return ''
+    return (
+        '<div class="map-toggles">'
+        + ('<label><input type="checkbox" data-layer-toggle="spawn" checked> '
+           f'怪物刷新点 ({len(spawn_marks)} 处'
+           + (f'，已滤守卫 {n_guard}' if n_guard else '') + ')</label>'
+           if spawn_marks else '')
+        + ('<label><input type="checkbox" data-layer-toggle="gate" checked> '
+           f'出入口 ({len(gates)} 处)</label>' if gate_marks else '')
+        + '</div>'
+        + '<div class="mapbox"><img class="mapbase" src="' + E(rel('assets/maps/' + safe_name(mid) + '.png', 1))
+          + '" alt="' + E(d.map_name(mid)) + '" loading="lazy">'
+        + '<div class="map-overlay">'
+        + ''.join(spawn_marks) + ''.join(gate_marks)
+        + '</div></div>')
+
+
 def map_detail(d: Data, mid: str) -> str:
     size = d.map_size.get(mid)
     spawn = d.map_spawn.get(mid, {})
@@ -748,12 +1037,8 @@ def map_detail(d: Data, mid: str) -> str:
 <h1>{E(d.map_name(mid))} <span class="sub">图号 {E(mid)}</span></h1>
 <p class="sub">尺寸 {f'{size[0]}×{size[1]}' if size else '未知'} · 刷怪 {total} 只 ·
 种类 {len(spawn)} · NPC {len(d.map_npcs.get(mid, []))}</p>
-{('<a href="../assets/maps/' + safe_name(mid) + '.png" target="_blank">'
-      + '<img src="../assets/maps/' + safe_name(mid) + '.png" alt="" loading="lazy" '
-      + 'style="width:100%;max-width:720px;display:block;border:1px solid var(--line);'
-      + 'border-radius:8px;image-rendering:pixelated;background:#282828"></a>'
-      + '<p class="sub">渲染图：室内小图按客户端图层（Tiles/SmTiles/Objects）逐帧合成，'
-      + '大区域图用 2×2 平均色近似；怪物图标 = MonGen 刷新点（站姿朝下）。</p>')
+{(_map_overlay(d, mid) + '<p class="sub">地图标注：怪物刷新点 / 出入口可用上方开关独立显示或隐藏；'
+   '鼠标悬停标记看详情（点击标记打开原图）。</p>')
      if mid in d.maps_rendered else '<div class="empty">缺少 .map 文件，无法渲染</div>'}
 <h2>刷怪分布</h2>
 {toolbar('搜索怪物…') + table(['', '怪物', '等级', '数量'], sp_rows) if sp_rows else '<div class="empty">本图无刷怪配置</div>'}
@@ -766,13 +1051,16 @@ def map_detail(d: Data, mid: str) -> str:
 
 def page_maps(d: Data, out: Path) -> None:
     rows = []
+    n_spawn = 0
     for mid in d.map_title:
         size = d.map_size.get(mid)
         spawn = d.map_spawn.get(mid, {})
+        cat = 'spawn' if spawn else 'nospawn'
+        n_spawn += bool(spawn)
         thumb = rel('assets/maps/' + safe_name(mid) + '.png', 0)
         rows.append(
-            '<tr data-row data-cat="all" data-search="'
-            + E((d.map_name(mid) + ' ' + mid).lower()) + '">'
+            '<tr data-row data-cat="' + cat + '" data-search="'
+            + E((d.map_name(mid) + ' ' + mid + ' ' + ' '.join(spawn)).lower()) + '">'
             + '<td>' + ic_img(thumb if mid in d.maps_rendered else None, 'icon lg') + '</td>'
             + '<td><a href="maps/' + safe_name(mid) + '.html">' + E(d.map_name(mid)) + '</a></td>'
             + '<td class="mono">' + E(mid) + '</td>'
@@ -789,7 +1077,9 @@ def page_maps(d: Data, out: Path) -> None:
 <p class="sub">尺寸读自 .map 文件头；点名称进入详情（渲染图 / 刷怪分布 / NPC / 出入口）。
 其中 {missing} 张只有 MapInfo 登记、客户端资源里没有 .map 文件（标「缺 .map」），
 是数据包本身缺文件，不是站点引用错误。</p>
-{toolbar('搜索地图名 / 图号…')}
+{toolbar('搜索地图名 / 图号 / 怪物名…',
+         [('all', '全部'), ('spawn', '有怪物刷新 ' + str(n_spawn)),
+          ('nospawn', '无怪物刷新 ' + str(len(d.map_title) - n_spawn))])}
 {table(['', '名称', '图号', '尺寸', '怪物种类', '刷怪总数', 'NPC', '出口'], rows)}
 """
     (out / 'maps.html').write_text(A.page('地图', body, 'maps.html'), encoding='utf-8')
@@ -909,38 +1199,87 @@ def page_dist(d: Data, out: Path) -> None:
     (out / 'dist.html').write_text(A.page('怪物分布', body, 'dist.html'), encoding='utf-8')
 
 
+def _drop_icon(d: Data, name: str, kind: str) -> str:
+    """按物品/怪物名取小图标（用于掉落表的来源/掉落物列）。"""
+    r = (d.item_by_name if kind == 'items' else d.mon_by_name).get(name)
+    if not r:
+        return ''
+    key = i(r['Looks']) if kind == 'items' else i(r['Appr'])
+    if key not in d.icons[kind]:
+        return ''
+    return rel(f'assets/icons/{kind}/{key}.png', 0)
+
+
+def _calc_rate(rate_str: str) -> float:
+    """原表 n/m → 计算后爆率（0~1）。倍率当前全 1.0，实际爆率即 n/m。"""
+    try:
+        n, m = rate_str.split('/', 1)
+        return min(1.0, int(n) / int(m))
+    except (ValueError, ZeroDivisionError):
+        return 0.0
+
+
+def _rate_text(rate_str: str) -> str:
+    """计算后爆率的可读文本（<1% 保留 3 位，否则 1 位）。"""
+    p = _calc_rate(rate_str) if isinstance(rate_str, str) else float(rate_str)
+    pct = p * 100
+    return (f'{pct:.3f}%' if pct < 1 else f'{pct:.1f}%')
+
+
 def page_drops(d: Data, out: Path) -> None:
     by_mon = []
     for mon, entries in sorted(d.drops.items(), key=lambda kv: -len(kv[1])):
-        chips = ''.join(chip(item, rate + ('×' + str(qty) if qty != 1 else ''))
-                        for rate, item, qty in entries)
+        mr = d.mon_by_name.get(mon)
+        ap = i(mr['Appr']) if mr else 0
+        micon = ic_img(rel('assets/icons/mobs/' + str(ap) + '.png', 0)
+                       if ap in d.icons['mobs'] else None, 'icon sm')
+        chips = []
+        for rate, item, qty in entries:
+            chips.append(drop_chip(_drop_icon(d, item, 'items'), item, rate, qty,
+                                   mon + ' ' + item))
         by_mon.append(
             '<tr data-row data-cat="all" data-search="'
             + E((mon + ' ' + ' '.join(e[1] for e in entries)).lower()) + '">'
+            + '<td>' + micon + '</td>'
             + '<td>' + mon_link(d, mon, 'mon/') + '</td>'
             + '<td class="num">' + str(len(entries)) + '</td>'
-            + '<td>' + chips + '</td></tr>')
+            + '<td class="num ratecell"></td>'
+            + '<td>' + ''.join(chips) + '</td></tr>')
     by_item = []
     for item, recs in sorted(d.item_dropped_by.items()):
         it = d.item_by_name.get(item)
         name = it['Name'] if it else item
-        chips = ''.join(chip(m, r, 'mon/' + safe_name(m) + '.html')
-                        if m in d.mon_by_name else chip(m, r) for m, r in recs)
+        lk = i(it['Looks']) if it else 0
+        iicon = ic_img(rel('assets/icons/items/' + str(lk) + '.png', 0)
+                       if lk in d.icons['items'] else None, 'icon sm')
+        # 来源按计算后爆率降序；爆率默认隐藏，搜索命中物品后前端才显示
+        ordered = sorted(recs, key=lambda x: -_calc_rate(x[1]))
+        chips = []
+        for m, r in ordered:
+            href = ('mon/' + safe_name(m) + '.html') if m in d.mon_by_name else None
+            chips.append(drop_chip(_drop_icon(d, m, 'mobs'), m, r, 1, m, href))
+        best = max((_calc_rate(r) for _, r in recs), default=0.0)
+        best_txt = _rate_text(best) if best else '—'
         disp = '<a href="items.html?q=' + E(it['Name']) + '">' + E(name) + '</a>' if it else E(name)
         by_item.append(
             '<tr data-row data-cat="all" data-search="'
             + E((name + ' ' + ' '.join(x[0] for x in recs)).lower()) + '">'
+            + '<td>' + iicon + '</td>'
             + '<td>' + disp + '</td>'
+            + '<td class="num ratecell" data-v="' + f'{best:.6f}' + '" data-text="'
+            + E(best_txt) + '"></td>'
             + '<td class="num">' + str(len(recs)) + '</td>'
-            + '<td>' + chips + '</td></tr>')
+            + '<td>' + ''.join(chips) + '</td></tr>')
     body = f"""
 <h1>掉落</h1>
-<p class="sub">来源 MonItems/*.txt；概率为原表写法（1/N 即平均 N 只掉 1 件）。</p>
+<p class="sub">来源 MonItems/*.txt。爆率默认不显示；在搜索框输入物品名（如「基本剑术」）后，命中行的「计算后爆率」列与来源 chip 才显示对应爆率（原表 1/N × 倍率，当前倍率均为 1）。「按怪物」表按命中物品显示对应爆率，「按物品」表显示该物品各来源爆率；清空搜索即恢复隐藏。</p>
 {toolbar('搜索怪物 / 物品名…（同时过滤两张表）')}
 <h2>按怪物 <span class="sub">{len(by_mon)} 种</span></h2>
-{table(['怪物', '掉落种类', '掉落物（概率）'], by_mon)}
+{table(['', '怪物', '掉落种类', '计算后爆率', '掉落物（原表概率 · 计算后爆率）'], by_mon,
+       extra_attrs=' data-rate-col="3"')}
 <h2>按物品 <span class="sub">{len(by_item)} 种</span></h2>
-{table(['物品', '来源数', '掉落来源（概率）'], by_item)}
+{table(['', '物品', '计算后爆率', '来源数', '掉落来源（原表概率 · 计算后爆率）'], by_item,
+       extra_attrs=' data-rate-col="2" data-rate-match="all"')}
 """
     (out / 'drops.html').write_text(A.page('掉落', body, 'drops.html'), encoding='utf-8')
 

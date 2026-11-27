@@ -49,7 +49,16 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .chip{display:inline-block;margin:2px 4px 2px 0;padding:1px 9px;border-radius:999px;
   background:var(--chip);border:1px solid var(--line);font-size:13px;white-space:nowrap}
 .chip i{font-style:normal;color:var(--dim);font-size:12px;margin-left:4px}
+/* 计算后爆率：默认隐藏，搜索命中才由 bindRateDisplay() 放开 */
+.rate{display:none;color:var(--accent);font-style:normal}
 .attr{font-variant-numeric:tabular-nums;white-space:nowrap}
+code{font-family:Consolas,Menlo,monospace;font-size:12px;color:var(--accent)}
+/* overflow-x:auto 会生成新的滚动容器，粘性表头若仍 top:48px 会下移压住首行 */
+.tblscroll{overflow-x:auto;margin:8px 0 14px}
+.tblscroll th{top:0}
+details{margin:8px 0 18px}
+summary{cursor:pointer;color:var(--accent);font-size:14px;padding:4px 0}
+summary:hover{text-decoration:underline}
 .mono{font-family:Consolas,Menlo,monospace;font-size:13px}
 .warn{color:#b3541e}
 .empty{color:var(--dim);padding:18px;text-align:center}
@@ -61,6 +70,32 @@ th.wico{width:46px}
 #gresults{max-height:56vh;overflow:auto;border:1px solid var(--line);
   border-radius:10px;padding:6px 16px;background:var(--card);margin:0}
 #gresults li{padding:3px 0}
+/* ---- 地图标注覆盖层：底图纯地形，怪物/出入口标注可独立开关 ---- */
+.map-toggles{display:flex;gap:18px;flex-wrap:wrap;margin:10px 0 8px}
+.map-toggles label{display:inline-flex;align-items:center;gap:6px;cursor:pointer;
+  font-size:14px;user-select:none;padding:4px 10px;border:1px solid var(--line);
+  border-radius:999px;background:var(--card)}
+.map-toggles label:hover{border-color:var(--accent);color:var(--accent)}
+.mapbox{position:relative;width:100%;max-width:720px;line-height:0}
+.mapbase{width:100%;display:block;border:1px solid var(--line);border-radius:8px;
+  image-rendering:pixelated;background:#282828;cursor:zoom-in}
+.map-overlay{position:absolute;inset:0;pointer-events:none}
+.mk{position:absolute;transform:translate(-50%,-50%);line-height:1;pointer-events:auto;
+  cursor:help;z-index:2}
+.mk img{width:20px;height:20px;image-rendering:pixelated;
+  filter:drop-shadow(0 0 2px #000) drop-shadow(0 1px 2px #000)}
+.mk .mk-dot{display:block;width:12px;height:12px;border-radius:50%;
+  background:#ffcc44;border:1px solid #4a2a00;box-shadow:0 0 3px #000}
+.mk i{position:absolute;right:-5px;bottom:-5px;font-size:10px;font-style:normal;
+  background:#8a2a1c;color:#fff;border-radius:8px;padding:0 4px;min-width:14px;text-align:center}
+.mk-gate{font-size:20px;font-weight:700;text-shadow:0 0 3px #000,0 1px 3px #000}
+.mk-gate-out{color:#8ef58e}
+.mk-gate-in{color:#8ecdf5}
+.mk-gate-multi{color:#ffe28e}
+.mk[data-tip]:hover::after{content:attr(data-tip);position:absolute;left:50%;bottom:130%;
+  transform:translateX(-50%);white-space:pre;z-index:9;pointer-events:none;
+  background:rgba(28,28,28,.96);color:#fff;font:12px/1.5 Consolas,Menlo,monospace;
+  padding:5px 9px;border-radius:6px;box-shadow:0 2px 8px rgba(0,0,0,.35)}
 """
 
 JS = """
@@ -108,9 +143,74 @@ function bindSort(tableSel){
     });
   });
 }
+// 掉落页：爆率默认隐藏；搜索命中才显示「对应爆率」
+// 按怪物表：只显示命中物品(或怪物)那几条来源的爆率，列取其中最高的一条；
+// 按物品表：命中行显示全部来源爆率，列取该物品最高来源，并把命中行置顶按爆率降序。
+function bindRateDisplay(){
+  const inp=document.querySelector('#filter');
+  if(!inp) return;
+  const tables=[...document.querySelectorAll('table[data-rate-col]')];
+  if(!tables.length) return;
+  const state=tables.map(tb=>{
+    const col=+(tb.dataset.rateCol||0);
+    return {tb,col,all:tb.dataset.rateMatch==='all',
+      th:tb.querySelector('thead tr').cells[col],body:tb.querySelector('tbody'),
+      rows:[...tb.querySelector('tbody').rows]};
+  });
+  const apply=()=>{
+    const q=inp.value.trim().toLowerCase();
+    state.forEach(s=>{
+      if(s.th) s.th.style.display=q?'':'none';
+      s.rows.forEach(r=>{
+        const cell=r.cells[s.col];
+        if(cell) cell.style.display=q?'':'none';
+        let best=0,bestTxt='';
+        r.querySelectorAll('.rate').forEach(em=>{
+          const show=!!q && (s.all||(em.dataset.k||'').includes(q));
+          em.style.display=show?'inline':'none';
+          if(show){const v=+(em.dataset.v||0); if(v>best){best=v;bestTxt=em.dataset.text||'';}}
+        });
+        if(!cell) return;
+        if(!q) cell.textContent='';
+        else if(s.all) cell.textContent=cell.dataset.text||'';
+        else {cell.textContent=bestTxt;cell.dataset.v=best?String(best):'0';}
+      });
+    });
+    const s=state.find(x=>x.all);
+    if(s){
+      if(!q){s.rows.forEach(r=>s.body.appendChild(r));}
+      else{
+        const rows=[...s.body.rows];
+        rows.sort((a,b)=>{
+          const ma=(a.dataset.search||'').includes(q),mb=(b.dataset.search||'').includes(q);
+          if(ma!==mb) return ma?-1:1;
+          if(!ma) return 0;
+          return (+((b.cells[s.col]&&b.cells[s.col].dataset.v)||0))
+               - (+((a.cells[s.col]&&a.cells[s.col].dataset.v)||0));
+        });
+        rows.forEach(r=>s.body.appendChild(r));
+      }
+    }
+  };
+  inp.addEventListener('input',apply); apply();
+}
+// 地图标注：两个开关分别切换怪物刷新点 / 出入口标注层；点标记打开原图
+function bindMapMarks(){
+  const box=document.querySelector('.mapbox'); if(!box) return;
+  const base=box.querySelector('.mapbase');
+  document.querySelectorAll('[data-layer-toggle]').forEach(cb=>{
+    const layer=cb.dataset.layerToggle;
+    const apply=()=>box.querySelectorAll('.mk[data-layer="'+layer+'"]')
+      .forEach(el=>el.style.display=cb.checked?'':'none');
+    cb.addEventListener('change',apply); apply();
+  });
+  if(base) base.addEventListener('click',()=>window.open(base.getAttribute('src'),'_blank'));
+}
 document.addEventListener('DOMContentLoaded',()=>{
   bindList();
   bindSort('table[data-sortable]');
+  bindRateDisplay();
+  bindMapMarks();
   const gs=document.querySelector('#gsearch');
   if(gs){
     gs.addEventListener('input',()=>{
