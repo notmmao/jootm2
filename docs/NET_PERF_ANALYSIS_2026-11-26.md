@@ -108,3 +108,18 @@
 5. P2 按需。
 
 验证方式：改造后重录同流程 HAR（不勾选响应内容），对比指标 = 总字节、full-200 字节的 content-encoding、Audio 404 计数、首个 BGM/进图时间戳；另用 `window.__diag`/`scheduler.stats()` 与 `opfsGetStats()` 做二次打开零网络回归。
+
+## 五、线上验证（2026-11-27，mir2.notmmao.com）
+
+部署后用 `scripts/probe_cold_start_net.py`（全新浏览器上下文，冷缓存）走
+「登录 → 选角 → 进图 → 走动 → 等预取 120s」全流程，**8/8 断言通过**：
+
+- 会话累计下载 **9.4MB**（同场景 HAR 基线 265MB，且那次还没走完预取队列）；
+- A：零「整文件裸 GET .wil」——旧 247.8MB 大头路径已不存在；
+- B：426/426 WIL 分片全部 X-Jootm2-Gzip，压缩率 2.60x；
+- C：mmap.wil 价值闸门生效（仅 1 次 393KB 按需段，无 17MB 整库流）；
+- D：分段压缩预取正常发生（Prguse/ChrSel/Objects 按 1MB 段拉取）；
+- 段间让路生效：走动期间首屏分片优先完成，预取排后（pending 稳定推进）。
+
+意外收获：线上 `/resources/Audio/*.mp3` 已返回 206 正常播放（零 404、零 WAV
+回退）——同步卷时问题 2 一并解决，验证了原分析对「卷缺 Audio 目录」的判断。
