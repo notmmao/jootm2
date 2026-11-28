@@ -129,11 +129,8 @@ def main() -> int:
         "items": [], "storage": [], "skills": "{}", "quick_slots": [],
         "created_at": int(time.time()),
     })
-    gm_sess = Session()
-    for msg in ({"type": "login", "username": "player", "password": "123456"},):
-        pass
     # 直接调 GM 命令（GM 自己在线）
-    gm_p, _ = make_player(service, "gm", 0)
+    gm_p, gm_sess = make_player(service, "gm", 0)
     gm_p.is_gm = True
     service._gm_command(gm_p, "解卡 StuckHero")
     rec = service.db.find_character("StuckHero")
@@ -185,6 +182,42 @@ def main() -> int:
     # 落库验证：重查 db
     rec_live = service.db.find_character(live_name)
     check("在线解卡立即落库", rec_live["map_name"] == "0", f"map={rec_live['map_name']}")
+
+    print("\n[6] @洗红 在线/离线 + changeMap 快照 GM 标记")
+    # 在线洗他人：红名玩家 pk_point 归零、名字颜色回白、立即落库
+    from pyserver.util import now_ms
+    red, red_sess = make_player(service, "red", 0)
+    red.pk_point = 250
+    red.illegal_attack_until = now_ms() + 999999
+    service._gm_command(gm_p, f"洗红 {red.name}")
+    check("在线洗红后 pk_point 归零", red.pk_point == 0, f"pk={red.pk_point}")
+    check("在线洗红后灰名清除", red.illegal_attack_until == 0)
+    check("在线洗红名字颜色回白", red.name_color() == 255,
+          f"color={red.name_color()}")
+    check("在线洗红立即落库", service.db.load_pk_point(red.character_id) == 0)
+    # 洗自己：不带参数
+    me, _ = make_player(service, "self", 0)
+    me.is_gm = True
+    me.pk_point = 120
+    service._gm_command(me, "洗红")
+    check("不带参数洗自己红名", me.pk_point == 0, f"pk={me.pk_point}")
+    # 离线洗红：只改库存 pk_point
+    service.db.save_pk_point(cid, 300)
+    service._gm_command(gm_p, "洗红 StuckHero")
+    check("离线洗红改库存 pk_point", service.db.load_pk_point(cid) == 0)
+    # 找不到角色：不崩、有回执
+    gm_sess.messages.clear()
+    service._gm_command(gm_p, "洗红 不存在的名字")
+    check("洗红不存在的角色有提示",
+          any("找不到角色" in m.get("text", "") for m in gm_sess.messages))
+    # changeMap 快照必须带 gm 标记：GM 传送后前端 this.self 整体替换，
+    # 缺字段 = 传送一次丢 GM 权限（用户 2026-11-28 反馈）。
+    gm_p.is_gm = True
+    snap = w.map_snapshot(gm_p, "changeMap")
+    check("map_snapshot 玩家带 gm=True", snap["player"].get("gm") is True,
+          f"gm={snap['player'].get('gm')}")
+    snap2 = w.map_snapshot(red, "changeMap")
+    check("非 GM 快照 gm=False", snap2["player"].get("gm") is False)
 
     print(f"\n结果: {PASS} PASS / {FAIL} FAIL")
     for suffix in ("", "-wal", "-shm"):

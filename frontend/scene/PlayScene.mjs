@@ -2935,8 +2935,9 @@ export class PlayScene extends Scene {
         p.appendChild(cv);
         this._bigMapCanvas = cv;
         // 点击大地图（坐标换算是点位变换的逆变换）：
-        // - Ctrl+点击 = GM 传送（客户端只发 @移动 命令，服务端校验 is_gm）；
-        // - 普通点击 = 自动导航寻路走过去（所有玩家可用，走本图 A*，不跨图）。
+        // - GM 账号点击 = 直接传送（发 @移动 命令，服务端校验 is_gm；
+        //   平板无法组合 Ctrl，2026-11-28 改为免 Ctrl，Ctrl+点击同样有效）；
+        // - 普通玩家点击 = 自动导航寻路走过去（走本图 A*，不跨图）。
         cv.addEventListener('mousedown', (e) => {
             e.stopPropagation();
             e.preventDefault();
@@ -2951,7 +2952,7 @@ export class PlayScene extends Scene {
                 Math.floor((px - g.bx) / ((g.kx || 1.5) * (g.k || 1)))));
             const gy = Math.max(0, Math.min(g.mapH - 1,
                 Math.floor((py - g.by) / ((g.ky || 1.0) * (g.k || 1)))));
-            if (e.ctrlKey) {
+            if (this.self && this.self.gm) {
                 this._cancelNav();
                 this.conn.send('say', { text: `@移动 ${g.mapName} ${gx} ${gy}` });
             } else {
@@ -2962,7 +2963,7 @@ export class PlayScene extends Scene {
         const tip = document.createElement('div');
         tip.style.cssText = 'position:absolute;left:10px;top:392px;font-size:11px;color:#9fb08a;';
         tip.textContent = '白=自己  红=怪物  黄=NPC  蓝=玩家  |  点击地图自动寻路  |  Tab/Esc/点击面板关闭'
-            + (this.self && this.self.gm ? '   |   GM:Ctrl+点击传送' : '');
+            + (this.self && this.self.gm ? '   |   GM:点击地图直接传送' : '');
         p.appendChild(tip);
         p.addEventListener('mousedown', (e) => {
             e.stopPropagation();
@@ -3566,6 +3567,16 @@ export class PlayScene extends Scene {
         btn('+10万金币', '金 100000', quickRow);
         btn('+100万金币', '金 1000000', quickRow);
         btn('回城(0,289,477)', '移动 0 289 477', quickRow);
+        btn('洗自己的红名', '洗红', quickRow);
+        // 洗他人红名：可指定角色名（在线立即清，离线改库存下次登录生效）
+        const pkRow = fieldRow();
+        const pkIn = input('角色名(空=自己)', 'width:140px;flex:none;');
+        pkRow.appendChild(pkIn);
+        const pkBtn = btn('洗红名', '', pkRow);
+        pkBtn.addEventListener('click', () => {
+            const n = pkIn.value.trim();
+            this._gmSay('洗红' + (n ? ' ' + n : ''));
+        });
 
         // 等级
         section('等级 @等级 n (1-100)');

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""浏览器端回归：大地图点击自动导航 vs GM Ctrl+点击传送（Playwright，Python 3.9）。
+"""浏览器端回归：大地图点击自动导航 vs GM 直接点击传送（Playwright，Python 3.9）。
 
 验证点：
-- 普通点击大地图 canvas → 走 _startAutoNav 寻路，不发 @移动，关地图；
-- Ctrl+点击 → 仍只发 @移动（GM 传送链路），不启动导航；
+- 非 GM 普通点击大地图 canvas → 走 _startAutoNav 寻路，不发 @移动，关地图；
+- GM（self.gm=true）点击（无需 Ctrl，2026-11-28 改）→ 只发 @移动（GM 传送链路），
+  不启动导航；Ctrl+点击同样有效；
 - _tickAutoNav 按跑速逐步发 move，到目标后停止；
 - 目标为墙格 → ±2 就近找可站落点；无路/同格不启动；
 - 手动点画面 / 换图 / 死亡 → 取消导航。
@@ -162,12 +163,13 @@ def main() -> int:
             check("move 全部为跑", all(x["m"].get("run") for x in ticks["moves"]))
             check("路径走完清除导航态", ticks["navCleared"], str(ticks["ticks"]))
 
-            print("\n[3] Ctrl+点击大地图仍是 GM 传送，不启动导航")
+            print("\n[3] GM 点击大地图直接传送（免 Ctrl），不启动导航")
             page.evaluate("""() => {
                 const sc = window.__sceneManager.current;
                 window.__sent.length = 0;
                 sc._cancelNav(true);
                 sc._bigMapOpen = true;
+                sc.self.gm = true;   // 模拟 GM 标记（传送后仍保留，见 changeMap 快照修复）
                 sc._buildBigMapPanel();
                 if (sc._bigMapPanel) sc._bigMapPanel.style.display = 'block';
                 sc._bigMapGeom = { bx: 0, by: 0, w: 580, h: 350, mapW: 40, mapH: 40,
@@ -175,7 +177,7 @@ def main() -> int:
                 const cv = sc._bigMapCanvas;
                 const r = cv.getBoundingClientRect();
                 cv.dispatchEvent(new MouseEvent('mousedown', {
-                    button: 0, ctrlKey: true, bubbles: true, cancelable: true,
+                    button: 0, ctrlKey: false, bubbles: true, cancelable: true,
                     clientX: r.left + 12, clientY: r.top + 9,
                 }));
             }""")
@@ -183,15 +185,16 @@ def main() -> int:
                 sent: window.__sent.slice(),
                 navPath: window.__sceneManager.current._navPath,
             })""")
-            check("Ctrl+点击发 @移动", any(x["t"] == "say" and x["m"]["text"].startswith("@移动") for x in r["sent"]), str(r["sent"]))
-            check("Ctrl+点击不启动自动导航", r["navPath"] is None, str(r["navPath"]))
+            check("GM 普通点击发 @移动", any(x["t"] == "say" and x["m"]["text"].startswith("@移动") for x in r["sent"]), str(r["sent"]))
+            check("GM 点击不启动自动导航", r["navPath"] is None, str(r["navPath"]))
 
-            print("\n[4] 普通点击大地图走导航链路（不发 @移动）")
+            print("\n[4] 非 GM 普通点击大地图走导航链路（不发 @移动）")
             page.evaluate("""() => {
                 const sc = window.__sceneManager.current;
                 window.__sent.length = 0;
                 sc._cancelNav(true);
                 sc._bigMapOpen = true;
+                sc.self.gm = false;  // 非 GM：点击只能寻路
                 sc.self.x = 5; sc.self.y = 5;
                 const cv = sc._bigMapCanvas;
                 const r = cv.getBoundingClientRect();
@@ -205,8 +208,8 @@ def main() -> int:
                 navPath: window.__sceneManager.current._navPath,
                 goal: window.__sceneManager.current._navGoal,
             })""")
-            check("普通点击不发 @移动", not any(x["t"] == "say" for x in r["sent"]), str(r["sent"]))
-            check("普通点击启动导航路径", r["navPath"] and len(r["navPath"]) > 0, str(r["goal"]))
+            check("非 GM 点击不发 @移动", not any(x["t"] == "say" for x in r["sent"]), str(r["sent"]))
+            check("非 GM 点击启动导航路径", r["navPath"] and len(r["navPath"]) > 0, str(r["goal"]))
 
             print("\n[5] 墙格就近落点 / 不可达 / 同格")
             r = page.evaluate("""() => {
