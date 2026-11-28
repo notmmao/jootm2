@@ -359,7 +359,70 @@ def main() -> int:
         finally:
             srv.config = saved_cfg
 
-        print("\n=== 9. 濒死有回城卷：离线代理卷回城 + 进入补给闭环 ===")
+        print("\n=== 9. 跨图补给回城：回城卷优先 + 每趟补买（用户 2026-11-29）===")
+        w = srv.world
+        # 10a. 无药商图 + home=补给城 → GOTO_TOWN 喝卷瞬移，不走门链
+        sA = FakeSession()
+        pA = login(srv, sA, "ScrollTown", job=0)
+        pA.level = 20
+        pA.hp = pA.max_hp = max(300, pA.max_hp)
+        pA.gold = 8000
+        pA.bag.clear()
+        pA.home_map = "0"          # 回家点=比奇（补给城 fallback 同为 "0"）
+        saved_npc3 = w.npcs_by_map.get("3", [])
+        w.npcs_by_map["3"] = []    # 矿区清商人 → 必须跨图回城
+        try:
+            check("pA 放到矿区 3", place(srv, pA, 503, 483, mapname="3"),
+                  pA.map.name if pA.map else "?")
+            clear_threats(srv, pA)
+            pA.map_change_at = 0
+            check("发 1 张回城卷", w.give_item(pA, "回城卷", 1))
+            pilotA = make_offline(srv, pA, minutes=60)
+            pilotA._supply_begin(srv, w, pA, 2000, "测试·跨图")
+            check("初始状态 goto_town", pilotA.supply_state == SUPPLY_GOTO_TOWN)
+            drive(pilotA, 2100, 30, step=100,
+                  stop_when=lambda: pA.map is not None and pA.map.name == "0",
+                  player=pA)
+            check("喝卷瞬移回比奇（非沿门链走路）", pA.map.name == "0",
+                  f"map={pA.map.name} pos=({pA.x},{pA.y}) state={pilotA.supply_state}")
+            check("本轮 scroll_used 置位", pilotA.supply_scroll_used)
+            check("卷轴已消耗", not any(
+                (t := w.item_templates.get(int(it.get("index", 0)))) is not None
+                and t.stdMode == 3 and t.shape == 3 for it in pA.bag))
+        finally:
+            w.npcs_by_map["3"] = saved_npc3
+
+        # 10b. 进城补给趟 → BUY 阶段先补买回城卷（比奇杂货铺老板 378,298 有货）
+        sB = FakeSession()
+        pB = login(srv, sB, "ScrollBuy", job=0)
+        pB.level = 20
+        pB.hp = pB.max_hp = max(300, pB.max_hp)
+        pB.gold = 8000
+        clear_threats(srv, pB)
+        check("pB 放比奇杂货铺旁", place(srv, pB, 378, 298), f"pos=({pB.x},{pB.y})")
+        pB.map_change_at = 0
+        pB.bag.clear()
+        assert w.give_item(pB, "肉", BAG_SIZE - 3)
+        pilotB = make_offline(srv, pB, minutes=60)
+        pilotB._supply_begin(srv, w, pB, 3000, "测试·买卷")
+        pilotB.anchor_map = "3"        # 伪装跨图锚点（begin 已按当前图覆写）
+        pilotB.supply_state = SUPPLY_BUY
+        pilotB.supply_since = 3000
+
+        def has_scroll():
+            return any((t := w.item_templates.get(int(it.get("index", 0)))) is not None
+                       and t.stdMode == 3 and t.shape == 3 for it in pB.bag)
+
+        now = drive(pilotB, 3000, 400, step=100, stop_when=has_scroll, player=pB)
+        check("进城一趟后背包补到回城卷", has_scroll(),
+              f"state={pilotB.supply_state} bag={len(pB.bag)}")
+        # 就地补给（锚点=当前图）不为补卷绕路：直接放行
+        pilotB.supply_scroll_bought = False
+        pilotB.anchor_map = pB.map.name
+        ret = pilotB._supply_buy_town_scroll(srv, w, pB, now + 1000)
+        check("就地补给跳过买卷", ret is False and pilotB.supply_scroll_bought)
+
+        print("\n=== 10. 濒死有回城卷：离线代理卷回城 + 进入补给闭环 ===")
         cfg9, db9, db_path9, srv9 = make_service()
         try:
             s9 = FakeSession()

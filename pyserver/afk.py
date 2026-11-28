@@ -26,7 +26,7 @@ from typing import Any
 
 from .afk_log import AfkSessionLog
 from .autopilot import (CLEAN_INTERVAL_MS, DEFAULT_PRESET, PRESETS, AutoPilot,
-                       _find_town_scroll, npc_really_repairs,
+                       _find_town_scroll, _template, npc_really_repairs,
                         attack_interval_ms, normalize_preset)
 from .util import RED_NAME_PK_POINT, SLOT_NAMES, U_DRESS, U_WEAPON
 from .world import BAG_SIZE, Monster, Player, now_ms
@@ -317,6 +317,9 @@ class OfflinePilot(AutoPilot):
     supply_last_act_at: int = 0   # 卖/买动作节拍
     supply_leg_try: int = 0       # 当前门段/锚点段连续寻路受阻计数
     supply_npc_id: int = 0        # 当前交易 NPC（调试观察用）
+    supply_scroll_used: bool = False   # 本轮 GOTO_TOWN 是否已用过回城卷（防连发）
+    supply_scroll_bought: bool = False # 本轮 BUY 阶段是否已尝试补买回城卷
+    supply_scroll_try: int = 0    # 走向回城卷商人连续受阻计数
     supply_return_tries: int = 0  # 补给失败后「先回锚点」的连续尝试次数
     supply_defend_since: int = 0  # 赶路清挡路怪的起始时刻（>15s 放弃，防卡死）
     supply_route: list = field(default_factory=list)   # 剩余门段 [(src,gx,gy,dst)]
@@ -360,6 +363,113 @@ class OfflinePilot(AutoPilot):
             if self._can_supply_locally(srv, w, p):
                 return p.map.name
         return fallback
+
+    def _town_scroll_items(self, w, p) -> list:
+        """背包里的**回城卷**（StdMode 3 / Shape 3）——注意与
+        ``_find_town_scroll`` 的区别：那个连地牢逃脱卷(shape1)/随机卷(shape2)
+        都算，那是「保命逃跑」口径；补给回城必须精确到回城卷，
+        随机卷会把角色丢到本图随机点，越喝越远。"""
+        out = []
+        for it in p.bag:
+            t = _template(w, it)
+            if t is not None and t.stdMode == 3 and t.shape == 3:
+                out.append(it)
+        return out
+
+    def _supply_try_town_scroll(self, srv, w, p, now: int, town: str) -> bool:
+        """跨图回补给城优先喝回城卷（用户 2026-11-29：不该看见挂机角色
+        沿门链一步步走回去）。返回 True = 本 tick 已处理。
+
+        原版回城卷落点 = **角色回家点**（home_map，在 StartPoint 安全区驻留
+        时刷新，ObjBase 语义），所以必须 home_map == 补给城才可用——否则
+        卷会传回比奇老家，离药店十万八千里，比走路还糟。就地补给
+        （town == 当前图）不喝卷。本轮只用一次（传送后若 home 点漂移导致
+        仍在途，交给门链兜底），防连发烧卷轴。
+        """
+        if p.map is None or p.map.name == town:
+            return False
+        if self.supply_scroll_used:
+            return False
+        if str(getattr(p, "home_map", "")) != str(town):
+            return False
+        scrolls = self._town_scroll_items(w, p)
+        if not scrolls:
+            return False
+        self.supply_scroll_used = True
+        srv._use_item(p.session, {"type": "useItem",
+                                  "makeIndex": int(scrolls[0].get("makeIndex", 0))})
+        self.set_status(f"补给 · 回城卷返回{town}（余 {len(scrolls) - 1} 卷）",
+                        now, force=True)
+        self.manager._log_event(self, p, "supply_scroll", map=town,
+                                left=len(scrolls) - 1)
+        return True
+
+    def _supply_town_scroll_stock(self, srv, w, p):
+        """补给城卖回城卷的货源：[(npc, goods行, 模板)]，与药水 offer 同形状。"""
+        offers = []
+        for npc in w.npcs_by_map.get(p.map.name if p.map else "", ()):
+            if not npc.merchant or npc.map is not p.map:
+                continue
+            for g in w.goods(npc):
+                t = w.item_templates.get(int(g["index"]))
+                if t is not None and t.stdMode == 3 and t.shape == 3:
+                    offers.append((npc, g, t))
+        return offers
+
+    def _supply_buy_town_scroll(self, srv, w, p, now: int) -> bool:
+        """回城一趟至少补 1 张回城卷（用户 2026-11-29）。
+
+        返回 True = 仍在办这件事（走向商人/等待买，BUY 主流程让位）；
+        False = 已办完或办不成（身上有卷/城不卖/没钱/包满/够 2 张），
+        交回买药主流程。不熔断：回城卷是便利性采购，失败不该拖垮补给。
+        目标 2 张而不是 1 张：喝 1 用 1，永远保证下一趟还有卷——否则
+        「买 1 喝 1」模式下喝完这轮就归零，下轮又得沿门链走回去。
+
+        ``supply_scroll_bought`` 只在**终态**（办完/放弃）置位：走向商人是
+        跨 tick 过程，中途置位会让下一拍直接短路，路走一半就被放弃。
+        """
+        if self.supply_scroll_bought:
+            return False
+        if self.anchor_map and p.map is not None \
+                and p.map.name == self.anchor_map:
+            self.supply_scroll_bought = True   # 就地补给不跨图：不为补卷绕路
+            return False
+        if len(self._town_scroll_items(w, p)) >= 2:
+            self.supply_scroll_bought = True
+            return False
+        offers = self._supply_town_scroll_stock(srv, w, p)
+        if not offers:
+            self.supply_scroll_bought = True    # 城里不卖卷：放弃
+            return False
+        npc, g, t = min(offers, key=lambda o: max(abs(p.x - o[0].x),
+                                                  abs(p.y - o[0].y)))
+        if max(abs(p.x - npc.x), abs(p.y - npc.y)) > 12:
+            if self._step_to(srv, w, p, npc.x, npc.y, ("scroll_npc", npc.id),
+                             "补给 · 顺路补回城卷", now):
+                self.supply_scroll_try = 0
+            else:
+                self.supply_scroll_try += 1
+                if self.supply_scroll_try >= 3:
+                    self.supply_scroll_try = 0
+                    self.supply_scroll_bought = True   # 够不着：放弃，不拖补给
+                    return False
+            return True
+        if now - self.supply_last_act_at < SUPPLY_ACT_MS:
+            return True
+        want = 2 - len(self._town_scroll_items(w, p))
+        space = BAG_SIZE - len(p.bag)
+        affordable = p.gold // max(1, int(g["price"]))
+        n = max(0, min(want, space, affordable))
+        if n <= 0:
+            self.supply_scroll_bought = True    # 买不起/没格子：放弃
+            return False
+        self.supply_last_act_at = now
+        self.supply_scroll_bought = True
+        srv._buy_item(p.session, {"type": "buyItem", "npcId": npc.id,
+                                  "index": int(g["index"]), "count": n})
+        self.manager._log_event(self, p, "scroll_buy", n=n,
+                                price=int(g["price"]), gold=p.gold)
+        return True
 
     @staticmethod
     def _npc_reachable(w, p, npc) -> bool:
@@ -726,6 +836,9 @@ class OfflinePilot(AutoPilot):
             self.supply_unsellable.clear()
         self.supply_npc_id = 0
         self.supply_return_tries = 0
+        self.supply_scroll_used = False    # 本轮补给用没用过回城卷（只用一次）
+        self.supply_scroll_bought = False  # 本轮是否已补买回城卷
+        self.supply_scroll_try = 0
         self.anchor_map = new_map
         self.anchor_x, self.anchor_y = self._safe_anchor(w, p, p.x, p.y)
         self.log_supplies += 1
@@ -773,6 +886,8 @@ class OfflinePilot(AutoPilot):
             self.supply_defend_since = 0     # 寻路恢复：重置清怪窗口
         town = self._supply_town_map(srv, w, p)
         if self.supply_state == SUPPLY_GOTO_TOWN:
+            if self._supply_try_town_scroll(srv, w, p, now, town):
+                return
             if self._supply_cross_map(srv, w, p, now, town):
                 self.supply_state = SUPPLY_SELL
                 self.supply_since = now
@@ -1481,7 +1596,12 @@ class OfflinePilot(AutoPilot):
         时长目标与 keep 的较小值。
 
         金币不够一瓶 → 熔断计失败。
+
+        跨图回城的趟在买药前先补回城卷（用户 2026-11-29：每回一趟城至少
+        手里有卷，下一趟才轮得到「卷轴优先」而不是又沿门链走路）。
         """
+        if self._supply_buy_town_scroll(srv, w, p, now):
+            return
         hp_keep, mp_keep = potion_keep(p.job)
         want_mp = mp_keep > 0
         offers = self._supply_potion_offers(srv, w, p, want_mp)
