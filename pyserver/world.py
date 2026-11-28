@@ -989,6 +989,10 @@ class Player(Actor):
             "mp": self.mp, "maxMp": self.max_mp, "gold": self.gold,
             "race": self.race, "appr": self.appr,
             "nameColor": self.name_color(),
+            # GM 标记必须随快照下发：前端 changeMap 用 msg.player 整体替换
+            # this.self，缺这个字段的话 GM 传送一次就丢 gm 标记（大地图传送、
+            # GM 辅助菜单全消失，表现为「传送后没有 GM 权限，要重登」）。
+            "gm": self.is_gm,
             "dress": self.dress_looks(world), "weapon": self.weapon_shape(world),
             "light": self.light_level(), "dead": self.dead,
             "ac": self._rng("ac"), "mac": self._rng("mac"),
