@@ -346,6 +346,32 @@ class SoundManager {
         }
         this.mapReady = true;
         if (this.unlocked && this.enabled && this.bgmKey) this._startBgm();
+        else if (!this.unlocked && this.enabled && this.bgmKey) this._tryAutoplayBgm();
+    }
+
+    /** 免手势尝试起播 BGM（用户 2026-11-29：打开登录页就该有音乐）。
+     *
+     * 浏览器自动播放策略按媒体参与指数（MEI）放行：回访用户（以前点过页面、
+     * 看过有声视频）MEI 高，play() 直接成功；被拒则静默等首次手势走 _unlock。
+     * 成功即把探针升格为 BGM 通道并置 unlocked，后续 setBgm/音效全部走常规链路
+     * （自动登录的开门音 play(100) 因此同样免点击出声）。 */
+    _tryAutoplayBgm() {
+        if (this.fallback) return;
+        const entry = this.bgm[this.bgmKey];
+        if (!entry || !entry.mp3) return;
+        const url = this.base + this.audioDir + entry.mp3;
+        const probe = new Audio(url);
+        probe.preload = 'auto';
+        probe.volume = this.bgmVolume;
+        probe.loop = this.bgmKey !== 'play';   // 主场景曲走定时器重播，其余无缝循环
+        probe.play().then(() => {
+            if (this.unlocked) { probe.pause(); return; }   // 期间用户已手势解锁，探针让位
+            if (this.bgmAudio) this.bgmAudio.pause();
+            this.bgmAudio = probe;
+            this._bgmUrl = url;
+            this.unlocked = true;
+            console.info('[sound] 免手势自动播放成功（MEI 达标）');
+        }).catch(() => { /* 策略不允许：保持等首次手势 */ });
     }
 
     _unlock() {
