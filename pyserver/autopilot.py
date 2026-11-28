@@ -639,7 +639,7 @@ class MaintenanceFlow:
                 if t.stdMode == 40:
                     cand, cand_t, reason = it, t, "肉"
                     break
-                if (t.stdMode not in (0, 3, 25)
+                if (t.stdMode not in (0, 3, 25, 4, 41)     # 技能书(4)/命运之书(41)绝不自动卖
                         and t.price <= SUPPLY_SELL_MAX_PRICE):
                     cand, cand_t, reason = it, t, getattr(t, "name", t.stdMode)
                     break
@@ -673,7 +673,7 @@ class MaintenanceFlow:
             mi = int(it.get("makeIndex", 0))
             if mi not in self.unsellable:
                 continue
-            if t.stdMode in (0, 3, 25, 40) or t.price > SUPPLY_JUNK_MAX_PRICE:
+            if t.stdMode in (0, 3, 25, 40, 4, 41) or t.price > SUPPLY_JUNK_MAX_PRICE:
                 continue
             self.last_act_at = now
             self.dropped += 1
