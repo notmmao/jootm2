@@ -306,5 +306,51 @@ mgr = pilot.manager
 busy = (pilot.maint is not None)
 check("流程占用 maint 槽位", busy)
 
+print("\n[11] POTION_KEEP 三职业保留线（用户 2026-11-29：药水太满也要清）")
+from pyserver.afk import POTION_KEEP, potion_keep, excess_potion_cands  # noqa: E402
+check("战士(20,0) 法师(6,18) 道士(10,10)",
+      potion_keep(0) == (20, 0) and potion_keep(1) == (6, 18) and potion_keep(2) == (10, 10))
+# 纯函数：战士 22红+3蓝 → 过剩 = 红2 + 蓝3；战士蓝 prio 最先，其次红
+_env_w = SimpleNamespace(item_templates={701: SimpleNamespace(stdMode=0, acMin=50, macMin=0, price=80),
+                                         702: SimpleNamespace(stdMode=0, acMin=0, macMin=30, price=80)})
+_env_p = SimpleNamespace(job=0, bag=[item(i, 701, std_mode=0) for i in range(1, 23)]
+                               + [item(i, 702, std_mode=0) for i in range(31, 34)])
+cands = excess_potion_cands(_env_w, _env_p)
+mis = [int(i.get("makeIndex")) for i, _t in cands]
+check("战士过剩=蓝3+红2 共5件", len(cands) == 5, f"n={len(cands)}")
+check("蓝药先出手（战士蓝 prio 0）", set(mis[:3]) == {31, 32, 33}, f"mis={mis}")
+check("keep 线内不列（只多卖 2 红）", len([m for m in mis if m < 30]) == 2)
+# 法师 25 红：keep 6 → 过剩 19，且红 prio 0（法师红最冗余）
+_env_p2 = SimpleNamespace(job=1, bag=[item(i, 701, std_mode=0) for i in range(1, 26)])
+c2 = excess_potion_cands(_env_w, _env_p2)
+check("法师红药过剩 19 瓶", len(c2) == 19, f"n={len(c2)}")
+# 道士刚好在保留线：不过剩
+_env_p3 = SimpleNamespace(job=2, bag=[item(i, 701, std_mode=0) for i in range(1, 11)]
+                               + [item(i, 702, std_mode=0) for i in range(21, 31)])
+check("道士 10红10蓝=保留线内，不过剩", len(excess_potion_cands(_env_w, _env_p3)) == 0)
+
+print("\n[12] clean 模式：战士红药爆包（22>20）也卖过剩的 2 瓶")
+pilot, srv, w, p, calls = make_env(
+    bag_items=[item(i, 701, std_mode=0) for i in range(1, 23)])
+p.job = 0
+flow = MaintenanceFlow(started_at=1000, mode="clean")
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=30)
+check("卖掉 2 瓶过剩红药", len(calls["sell"]) == 2, f"sell={calls['sell']}")
+check("keep 线内 20 瓶保留", len(p.bag) == 20, f"bag={len(p.bag)}")
+check("收尾 maint=None", pilot.maint is None)
+
+print("\n[13] clean 模式：法师红药过剩 + 商人拒收 → 丢弃过剩部分（保 6 瓶）")
+pilot, srv, w, p, calls = make_env(
+    sellable=(), sell_price=-1,      # 商人什么都不收
+    bag_items=[item(i, 701, std_mode=0) for i in range(1, 9)])   # 8 红，keep 6
+p.job = 1
+flow = MaintenanceFlow(started_at=1000, mode="clean")
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=40)
+check("丢弃 2 瓶过剩红药", len(calls["drop"]) == 2, f"drop={calls['drop']}")
+check("保命线内 6 瓶保留", len(p.bag) == 6, f"bag={len(p.bag)}")
+check("收尾 maint=None", pilot.maint is None)
+
 print(f"\n结果: {P} PASS / {F} FAIL")
 sys.exit(1 if F else 0)

@@ -607,25 +607,17 @@ class MaintenanceFlow:
     # ---- 清理背包（用户 2026-11-28 item 4：照搬离线挂机 _supply_sell /
     # _drop_junk_when_full 的判定口径，但只在**当前地图**就地交易，不跨图）----
     def _clean_step(self, drv, srv, w, p, now: int) -> None:
-        from .afk import (SUPPLY_JUNK_MAX_PRICE, SUPPLY_KEEP_HP_POTIONS,
-                          SUPPLY_SELL_MAX_PRICE, count_potions)
-        # 1) 错药优先（战士蓝药全卖；法/道红药保留 4 瓶卖多余）
-        hp_have = count_potions(w, p)[0]
+        from .afk import (SUPPLY_JUNK_MAX_PRICE, SUPPLY_SELL_MAX_PRICE,
+                          excess_potion_cands)
+        # 1) 过剩药水优先（用户 2026-11-29 扩到三职业全类：超出 POTION_KEEP
+        #    保留线的红/蓝逐瓶卖，弱药先出手；keep 线内保命药不动）
         cand = cand_t = None
         reason = ""
-        for it in p.bag:
-            t = w.item_templates.get(int(it.get("index", 0)))
-            if t is None or t.stdMode != 0:
+        for it, t in excess_potion_cands(w, p):
+            if int(it.get("makeIndex", 0)) in self.unsellable:
                 continue
-            mi = int(it.get("makeIndex", 0))
-            if mi in self.unsellable:
-                continue
-            if p.job == 0 and t.macMin > 0:
-                cand, cand_t, reason = it, t, "蓝药"
-                break
-            if p.job in (1, 2) and t.acMin > 0 and hp_have > SUPPLY_KEEP_HP_POTIONS:
-                cand, cand_t, reason = it, t, "多余红药"
-                break
+            cand, cand_t, reason = it, t, "过剩药水"
+            break
         # 2) 肉 3) 低价杂物（口径同锚点图就地卖：price≤100 才卖，
         #    药/卷轴/符保护；「专程进城全清」不适用于在线就地清理）
         if cand is None:
@@ -662,10 +654,13 @@ class MaintenanceFlow:
             drv.set_status(f"清理 · 卖掉{reason} {self.sold} 件", now)
             return
         # 4) 卖得掉的都清完了 → 丢商人不肯收的低价垃圾（一次一件，保护
-        #    药/卷轴/符/肉与高价货；离线版只在满包时丢，在线按钮是主动
-        #    清包指令，垃圾直接丢不必等满包）
+        #    卷轴/符/肉与高价货；药水只丢超出 POTION_KEEP 保留线的过剩
+        #    部分——keep 线内是保命物资；离线版只在满包时丢，在线按钮是
+        #    主动清包指令，垃圾直接丢不必等满包）
         if now - self.last_act_at < MAINT_ACT_MS:
             return
+        excess = {int(it.get("makeIndex", 0))
+                  for it, _t in excess_potion_cands(w, p)}
         for it in list(p.bag):
             t = w.item_templates.get(int(it.get("index", 0)))
             if t is None:
@@ -673,12 +668,14 @@ class MaintenanceFlow:
             mi = int(it.get("makeIndex", 0))
             if mi not in self.unsellable:
                 continue
-            if t.stdMode in (0, 3, 25, 40, 4, 41) or t.price > SUPPLY_JUNK_MAX_PRICE:
+            if t.stdMode in (3, 25, 40, 4, 41) or t.price > SUPPLY_JUNK_MAX_PRICE:
+                continue
+            if t.stdMode == 0 and mi not in excess:
                 continue
             self.last_act_at = now
             self.dropped += 1
             srv._drop(p.session, {"type": "drop", "makeIndex": mi})
-            drv.set_status(f"清理 · 丢弃垃圾 {getattr(t, 'name', t.stdMode)}", now)
+            drv.set_status(f"清理 · 丢弃{'过剩药水' if t.stdMode == 0 else '垃圾'} {getattr(t, 'name', t.stdMode)}", now)
             return
         # 没有可卖/可丢的 → 完成
         self._finish(drv, srv, w, p, now,
