@@ -430,8 +430,8 @@ class OfflinePilot(AutoPilot):
             mi = int(it.get("makeIndex", 0))
             if mi not in self.supply_unsellable or mi == self.maint_mi:
                 continue
-            if t.stdMode in (0, 3, 25, 40) or t.price > SUPPLY_JUNK_MAX_PRICE:
-                continue          # 药/卷轴/符/肉是物资；高价货不丢
+            if t.stdMode in (0, 3, 25, 40, 4, 41) or t.price > SUPPLY_JUNK_MAX_PRICE:
+                continue          # 药/卷轴/符/肉/技能书是物资；高价货不丢
             self.last_clean_at = now
             self.junk_dropped = True
             srv._drop(p.session, {"type": "drop", "makeIndex": mi})
@@ -914,8 +914,10 @@ class OfflinePilot(AutoPilot):
             mi = int(it.get("makeIndex", 0))
             if mi in self.supply_unsellable:
                 continue
-            if t.stdMode == 40 or (t.stdMode not in (0, 3, 25)
+            if t.stdMode == 40 or (t.stdMode not in (0, 3, 25, 4, 41)
                                    and (in_town or t.price <= SUPPLY_SELL_MAX_PRICE)):
+                # 技能书(4)/命运之书(41) 绝不自动卖（用户 2026-11-29）：书是
+                # learn-once 的养成资产，卖掉不可逆；要清包请手动存仓库。
                 cand, cand_t = it, t
                 break
         if cand is None and SUPPLY_SELL_FOR_ROOM \
@@ -929,8 +931,8 @@ class OfflinePilot(AutoPilot):
             best, best_t, best_p = None, None, 1 << 60
             for it in p.bag:
                 t = w.item_templates.get(int(it.get("index", 0)))
-                if t is None or t.stdMode in (0, 3, 25):
-                    continue          # 药品/卷轴/符不能卖（是补给物资）
+                if t is None or t.stdMode in (0, 3, 25, 4, 41):
+                    continue          # 药品/卷轴/符/技能书不能卖（补给物资/养成资产）
                 mi = int(it.get("makeIndex", 0))
                 if mi in self.supply_unsellable:
                     continue
