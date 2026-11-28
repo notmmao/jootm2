@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
-# 一键镜像部署（只推镜像，不动服务器资源文件，无 rsync）
+# 一键镜像部署（推镜像 + 同步 compose；gamedata 以镜像为准不再挂载，
+# 数据改动随镜像生效；data/resources 为宿主卷，不动）
 # 用法：bash scripts/deploy_image.sh
 # 流程：gen_version → docker build（短hash+latest 双标签）→ push ACR
-#       → 阿里云 pull/tag jootm2:python → compose up -d → 验证 /api/version + /api/status
+#       → 阿里云 pull/tag jootm2:python → scp compose → compose up -d → 验证 /api/version + /api/status
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -28,10 +29,11 @@ if ! docker push "$ACR:$HASH" || ! docker push "$ACR:latest"; then
   exit 1
 fi
 
-# 3. 服务器 pull → tag → 重启容器（不碰 /root/jootm2 下的 data/resources）
+# 3. 同步 compose（gamedata 已不挂载，防宿主 compose 漂移）→ pull → tag → 重启容器
 ssh "$SERVER" "docker pull $ACR:$HASH \
-  && docker tag $ACR:$HASH jootm2:python \
-  && cd /root/jootm2 && docker compose up -d"
+  && docker tag $ACR:$HASH jootm2:python"
+scp -q docker-compose.yml "$SERVER:/root/jootm2/docker-compose.yml"
+ssh "$SERVER" "cd /root/jootm2 && docker compose up -d"
 
 # 4. 验证：/api/version 的 version == 短hash，/api/status 200（最多等 30 秒）
 echo "==> 等待服务启动并验证…"

@@ -13,11 +13,13 @@ services:
       # 传奇客户端资源目录：把 1.80 客户端的 Data/Map/Wav/resources.json
       # 放到该目录，或直接把挂载源改成你本机的资源路径。
       - ./resources:/app/resources
-      # 服务端游戏数据：镜像内已内置一份；挂载出来是为了可热改 CSV / 补 .map。
-      - ./gamedata:/app/gamedata
+      # 服务端游戏数据（Envir txt / mud2 DB CSV）**以镜像为准，不再挂载 ./gamedata**
+      # ——用户 2026-11-29 拍板：挂载曾让宿主 11-15 旧表覆盖镜像新烘焙表两周
+      # （黄圈爆率/货架改动全部不生效）。改 gamedata 必须走 deploy_image.sh。
+      # 唯一不进镜像的是 Map/*.map（.dockerignore，约 200MB），继续由
+      # resources/Map 挂载提供，与前端素材同源（见下）。
       # 服务器上没有 Windows junction：把 resources/Map 挂成服务端地图目录，
       # 保证服务端 .map（阻挡/门）与前端 /resources/Map 同源。
-      # 若你在服务器上单独维护 gamedata/Mir200/Map，删除本行即可。
       - ./resources/Map:/app/gamedata/Mir200/Map
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/status', timeout=2)"]
@@ -41,6 +43,6 @@ services:
     volumes:
       - ./data:/app/data
       - ./resources:/app/resources
-      - ./gamedata:/app/gamedata
+      # 与 jootm2 服务同理：gamedata 以镜像为准，只挂载 Map 目录补 .dockerignore 排除项。
       - ./resources/Map:/app/gamedata/Mir200/Map
     restart: "no"
