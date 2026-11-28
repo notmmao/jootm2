@@ -5269,18 +5269,17 @@ export class PlayScene extends Scene {
 
     _pickSellItem(it) {
         this.shopSellItem = it;
-        // 投放框显示物品图标
+        // 投放框显示物品图标（同保管栏修复口径：Looks=0 的物品画 Items.wil
+        // 第 0 帧，不能判 `looks > 0` 否则技能书等空白）
         this.shopSpotEl.innerHTML = '';
-        if (it.looks > 0) {
-            this._libUrl('items', it.looks).then((url) => {
-                if (url) {
-                    const im = document.createElement('img');
-                    im.src = url; im.draggable = false;
-                    im.style.cssText = 'max-width:100%;max-height:100%;object-fit:contain;';
-                    this.shopSpotEl.appendChild(im);
-                }
-            });
-        }
+        this._libUrl('items', it.looks || 0).then((url) => {
+            if (url) {
+                const im = document.createElement('img');
+                im.src = url; im.draggable = false;
+                im.style.cssText = 'max-width:100%;max-height:100%;object-fit:contain;';
+                this.shopSpotEl.appendChild(im);
+            }
+        });
         // 原版放进投放框后立刻问价（ClMain.pas:4085-4091）：dmSell 发
         // CM_MERCHANTQUERYSELLPRICE，dmRepair 发 CM_MERCHANTQUERYREPAIRCOST，
         // 回来之前先显示占位，问到价格后覆盖成「价格: N 金币」。
@@ -5419,13 +5418,16 @@ export class PlayScene extends Scene {
         this._refreshBag();
     }
 
-    /** 圈里暂存物品的图标绘制（对应原版 DSellDlgSpotDirectPaint，FState.pas:5425-5439） */
+    /** 圈里暂存物品的图标绘制（对应原版 DSellDlgSpotDirectPaint，FState.pas:5425-5439）。
+     * 不能判 `looks > 0`：技能书（StdMode 4）等物品 DB 里 Looks=0，图标在
+     * Items.wil 第 0 帧——与背包网格（_refreshBag 无守卫直接 libUrl）同口径，
+     * 否则书放进保管栏就空白（用户 2026-11-29 报「技能书放仓库保管栏没图标」）。 */
     _renderStorageSpot() {
         if (!this.storageSpotEl) return;
         this.storageSpotEl.innerHTML = '';
         const it = this.storagePending;
-        if (!it || !(it.looks > 0)) return;
-        this._libUrl('items', it.looks).then((url) => {
+        if (!it) return;
+        this._libUrl('items', it.looks || 0).then((url) => {
             if (url && this.storagePending === it) {
                 const im = document.createElement('img');
                 im.src = url; im.draggable = false;
@@ -5769,7 +5771,7 @@ export class PlayScene extends Scene {
                 nameColor: e.nameColor,               // 服务端下发的调色板索引（玩家关系色/分类色/宠物等级色）
                 masterId: e.masterId,                 // 区分宝宝（增强模式血条绿描边用）
                 openHealth: e.openHealth,             // 心灵启示临时血条（当前风格；修既有未传快照缺陷）
-                elite: !!e.elite,                     // 精英怪标记（任务 23，名字绿色+前缀）
+                elite: !!e.elite,                     // 绿圈精英标记（2026-11-29 口径：绿圈+绿名，无前缀）
                 rare: !!e.rare,                       // 0版精英标记（服务端按名字表下发，脚下金色光环）
                 // 头顶说话气泡（原版 TActor.Say，DrawScrn.pas:331-352）：4 秒内显示
                 say: (e._sayUntil && now < e._sayUntil) ? e._sayText : null,

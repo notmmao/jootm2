@@ -1295,11 +1295,19 @@ export class MapActor {
 
     /** 画一个实体的精灵层（隐身半透明 / 悬停提亮 / 中毒染色）。 */
     _drawEntity(ctx, e, anchorX, anchorY) {
-        // 0版精英（用户 2026-11-27）：脚下金色光环。掉落表 ×10 烘焙的稀有怪
-        // 名字/外观与普通怪完全一样（纯数据层方案），前端按服务端 rare 标记
-        // 在脚下画呼吸脉冲光圈，让挂机玩家一眼分辨谁爆率高。先于身体图层绘制，
-        // 光环被身体盖住一部分，视觉上像踩在光里。尸体不画。
-        if (e.rare && e.type === 'monster' && !e.dead) {
+        // 脚下光环（用户 2026-11-29 定稿，两种精英体系互斥）：
+        //   黄圈 = 「0版」稀有怪：掉落表 ×10 在 MonItems 数据层烘焙（骷髅0/
+        //          僵尸10/骷髅战将0…），名字外观与普通怪一样，服务端下发 rare 标记；
+        //   绿圈 = 程序生成 5% 精英（elite.rate 掷骰，HP×2/DC×1.5/经验×3/爆率×5），
+        //          名字不带「精英·」前缀，只以绿圈+绿名区分。
+        // 0版怪不参与精英掷骰（服务端 _is_rare_variant 排除），两圈不会同时出现。
+        // 光环先于身体图层绘制（被身体盖住一部分，像踩在光里）；尸体不画。
+        let ring = null;
+        if (e.type === 'monster' && !e.dead) {
+            if (e.rare) ring = { main: '#ffd24a', edge: '#ffe9a0' };        // 黄圈
+            else if (e.elite) ring = { main: '#3ecf6a', edge: '#b8ffcf' };  // 绿圈
+        }
+        if (ring) {
             const cx = anchorX + TILE_W / 2;
             const cy = anchorY + TILE_H - 4;
             const t = performance.now() / 1000;
@@ -1307,7 +1315,7 @@ export class MapActor {
             ctx.save();
             // 外圈柔光（径向渐变近似，两层半透明椭圆代替 shadowBlur 省性能）
             ctx.globalAlpha = 0.28 * pulse;
-            ctx.fillStyle = '#ffd24a';
+            ctx.fillStyle = ring.main;
             ctx.beginPath();
             ctx.ellipse(cx, cy, 26, 12, 0, 0, Math.PI * 2);
             ctx.fill();
@@ -1317,7 +1325,7 @@ export class MapActor {
             ctx.fill();
             // 亮边圆环
             ctx.globalAlpha = 0.85 * pulse;
-            ctx.strokeStyle = '#ffe9a0';
+            ctx.strokeStyle = ring.edge;
             ctx.lineWidth = 1.5;
             ctx.beginPath();
             ctx.ellipse(cx, cy, 22, 10, 0, 0, Math.PI * 2);
@@ -1416,8 +1424,8 @@ export class MapActor {
         if (!original && e.name && e.type === 'monster' && e.level > 0) {
             dispName = `${e.name} Lv${e.level}`;
         }
-        // 精英怪（任务 23）：名字带「精英」前缀 + 绿色，两种风格都生效。
-        if (e.elite && dispName) dispName = `精英·${dispName}`;
+        // 精英怪（任务 23 起，2026-11-29 用户改口径）：名字不再带「精英·」前缀，
+        // 只以绿名 + 脚下绿圈标识（见 _drawEntity）。
         const showName = original
             ? (e.isFocus || e.isSelf || e.type === 'npc')
             : !(hud.hoverNamesOnly && !e.isFocus && !e.isSelf);
