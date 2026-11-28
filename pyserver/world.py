@@ -1673,7 +1673,16 @@ class GameWorld(WorldExtra):
         （随机/回城卷 EatUseItems Shape1/3、GM 移动、NPC 脚本 MOVE）都是 0。
 
         消息顺序（对移动者本人）：spaceMoveHide → changeMap 快照 → spaceMoveShow。
+
+        残影修复（A2）：先把目标地图解析成功，**再**发离场的 entityRemove /
+        spaceMoveHide。旧实现先广播 remove 再 change_map，地图不存在/加载失败
+        时人其实没走成，但周围玩家已被通知移除该实体——本人还在原地继续动，
+        客户端留下一具永久残影，只能靠走动重拉视野才恢复。
+        离场的 remove 走 :meth:`broadcast_around` 的 seen 定向分支，不再受
+        半径过滤漏发（见过他的人一定收到，即使此刻刚好 >12 格）。
         """
+        if self.get_or_load_map(dst_map_id) is None:
+            return None
         self.broadcast_around(p.map, {"type": "entityRemove", "id": p.id},
                               p.x, p.y, SIGHT_RANGE)
         self.broadcast_around(p.map, {"type": "spaceMoveHide", "x": p.x, "y": p.y,
@@ -1728,23 +1737,72 @@ class GameWorld(WorldExtra):
 
         怪物 AI 每次移动/攻击都走这里，大图满怪时旧的「遍历全部实体 +
         isinstance 过滤」是纯浪费 —— 玩家始终是极少数。
+
+        视野同步（残影修复 A1/A2，用户 2026-11-28 报）：对 ``move`` /
+        ``entityAdd`` / ``digUp`` / ``entityRemove`` 四类实体消息顺带维护
+        观察者 ``o.seen``，保证「服务端记账 == 前端实体表」：
+
+        - ``move``：半径内收到消息的观察者补 ``seen.add(actor.id)``（前端会
+          凭消息内嵌的 entity 快照现场建实体，服务端必须同样记账，否则
+          seen 与前端天然失同步）；**半径外**但 ``actor.id in o.seen`` 的
+          观察者——actor 走出了他的视野而本人站着不动（``update_sight``
+          只在观察者自己移动时才跑）——补发一条 ``entityRemove`` 并从
+          seen 摘除。这是「残影」的根修。
+        - ``entityRemove``：半径外但 seen 仍含该 id 的观察者同样送达（不再
+          按半径漏发），并摘除记账。下线（service.on_disconnect）、过门
+          （service._move gate）、传送（space_move）、尸体过期
+          （_expire_corpses / remove_actor / clear_map_monsters）、挖肉
+          藏尸（afk/bots 内的直接调用）等所有走本函数的 remove 一并受益。
+        - ``entityAdd`` / ``digUp``：入半径即记账，防止该实体之后走出视野
+          时无人补 remove。
+        纯文本广播（chat / systemMessage / attack / spell…）mode=0，除一次
+        ``msg.get("type")`` 外零额外开销，行为与旧实现完全一致。
         """
         if game_map is None:
             return
         players_map = getattr(game_map, "players", None)
-        if players_map is not None and not players_map:
-            return
-        text = encode(msg)
         if players_map is not None:
-            for a in players_map.values():
-                if a.session is not None \
-                        and max(abs(a.x - x), abs(a.y - y)) <= radius:
-                    a.session.send_text(text)
-            return
-        for a in game_map.actors.values():   # 兼容缺 players 索引的测试 shim
-            if isinstance(a, Player) and a.session is not None \
-                    and max(abs(a.x - x), abs(a.y - y)) <= radius:
-                a.session.send_text(text)
+            if not players_map:
+                return
+            targets = players_map.values()
+        else:
+            # 兼容缺 players 索引的测试 shim
+            targets = [a for a in game_map.actors.values() if isinstance(a, Player)]
+        text = encode(msg)
+        # 消息类别：0=普通 1=move 2=实体出现(entityAdd/digUp) 3=实体移除
+        mtype = msg.get("type")
+        mode, sid = 0, -1
+        if mtype == "move":
+            mid = msg.get("id")
+            if isinstance(mid, int):
+                src = self.actors.get(mid)
+                # actor 必须仍在该图上才记账（过门/传送瞬间的旧图广播不掺和）
+                if src is not None and src.map is game_map:
+                    mode, sid = 1, mid
+        elif mtype in ("entityAdd", "digUp"):
+            ent = msg.get("entity")
+            if isinstance(ent, dict) and isinstance(ent.get("id"), int):
+                mode, sid = 2, ent["id"]
+        elif mtype == "entityRemove":
+            mid = msg.get("id")
+            if isinstance(mid, int):
+                mode, sid = 3, mid
+        remove_text = None        # 补发的 remove 文本，惰性 encode 一次
+        for o in targets:
+            if o.session is None:
+                continue
+            if max(abs(o.x - x), abs(o.y - y)) <= radius:
+                o.session.send_text(text)
+                if mode in (1, 2):
+                    if o.id != sid:       # 自己的 id 绝不进自己的 seen，
+                        o.seen.add(sid)   # 否则 update_sight 差分给自己发 remove
+                elif mode == 3:
+                    o.seen.discard(sid)
+            elif mode in (1, 3) and sid != o.id and sid in o.seen:
+                if remove_text is None:
+                    remove_text = encode({"type": "entityRemove", "id": sid})
+                o.session.send_text(remove_text)
+                o.seen.discard(sid)
 
     def broadcast_move(self, a: Actor) -> None:
         # 原版 SM_WALK / SM_RUN / SM_TURN 每条都携带 TCharDesc.feature+status

@@ -20,6 +20,7 @@ import hashlib
 import os
 import struct
 import time
+from collections import deque
 from dataclasses import dataclass, field
 from email.utils import formatdate, parsedate_to_datetime
 from pathlib import Path
@@ -84,15 +85,41 @@ def ws_frame(payload: bytes, opcode: int = 1) -> bytes:
     return bytes(out) + payload
 
 
+MOVE_FRAME_PREFIX = b'{"type":"move"'
+
+
+def _payload_start(frame: bytes) -> int:
+    """服务器帧（未掩码）payload 起始偏移：7 位长度 2、16 位扩展 4、64 位 10。"""
+    n = frame[1] & 0x7F
+    if n == 126:
+        return 4
+    if n == 127:
+        return 10
+    return 2
+
+
+def _is_move_frame(frame: bytes) -> bool:
+    """是否 move 帧：服务端 encode 固定 `{"type":"move",...}`（无空格），
+    broadcast_rush 的 rush 帧是独立类型（位移不可覆盖）不算。"""
+    s = _payload_start(frame)
+    return frame[s:s + len(MOVE_FRAME_PREFIX)] == MOVE_FRAME_PREFIX
+
+
 class WsSession:
     """``PlayerSession`` 的 asyncio 实现；service 只依赖 send_text/send_json/close。"""
+
+    QUEUE_MAX = 512
 
     def __init__(self, writer: asyncio.StreamWriter):
         self.writer = writer
         self.account_id: int = -1
         self.player_name: str | None = None
         self.dropped_frames = 0
-        self._queue: asyncio.Queue[bytes | None] = asyncio.Queue(maxsize=512)
+        # deque + Event 替代 asyncio.Queue：队满时要能「扫描最旧的 move 帧
+        # 优先丢弃」，Queue 不支持按下标删除（残影修复 C1：512 帧静默丢
+        # 会连 entityRemove 一起丢，高压图直接制造残影）。
+        self._queue: deque[bytes | None] = deque()
+        self._data = asyncio.Event()
         self._closed = False
         self._pump_task = asyncio.create_task(self._pump())
 
@@ -105,14 +132,32 @@ class WsSession:
     def _put(self, data: bytes | None) -> None:
         if self._closed:
             return
-        try:
-            self._queue.put_nowait(data)
-        except asyncio.QueueFull:
+        if data is None:                      # 关闭哨兵永远入队
+            self._queue.append(None)
+            self._data.set()
+            return
+        if len(self._queue) >= self.QUEUE_MAX:
+            # 队满（原实现静默丢弃，会连 entityRemove 一起丢 → 高压图残影，
+            # 修复 C1）：优先牺牲队首方向最旧的 move 帧腾位——move 带绝对
+            # 坐标，被后续同类覆盖，丢了无损；entityRemove/death/changeMap/
+            # stats 等一次性关键帧绝不牺牲。找不到可丢 move 时才丢新帧本身。
             self.dropped_frames += 1
+            for i, item in enumerate(self._queue):
+                if item is not None and _is_move_frame(item):
+                    del self._queue[i]
+                    self._queue.append(data)
+                    self._data.set()
+                    return
+            return    # 全队列都是关键帧（或新帧自身是 move 且无 move 可丢）
+        self._queue.append(data)
+        self._data.set()
 
     async def _pump(self) -> None:
         while True:
-            data = await self._queue.get()
+            while not self._queue:
+                await self._data.wait()
+                self._data.clear()
+            data = self._queue.popleft()
             if data is None:
                 return
             try:
