@@ -18,6 +18,11 @@ export function resolveWsUrl(href = (typeof location !== "undefined" ? location.
     try { u = new URL(href); } catch { return "/ws"; }
     const forced = u.searchParams.get("ws");
     if (forced) return forced === "same" ? "/ws" : forced;
+    // APK WebView（appassets 壳，UA 带 Jootm2App 标记）：直接连源站，
+    // 与 *.notmmao.com 同款处理——壳内没有 CF 域名入口，只有 IP 直连可用。
+    if (typeof navigator !== "undefined" && /Jootm2App\//.test(navigator.userAgent)) {
+        return DIRECT_WS_URL;
+    }
     if (u.hostname === "notmmao.com" || u.hostname.endsWith(".notmmao.com")) {
         return DIRECT_WS_URL;
     }

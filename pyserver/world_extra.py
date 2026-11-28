@@ -1351,6 +1351,9 @@ class WorldExtra:
                 "id": a.id, "name": a.name, "level": a.level, "job": a.job,
                 "hp": a.hp, "maxHp": a.max_hp, "online": a.session is not None,
                 "map": a.map.name if a.map else "",
+                # 大地图队友定位（用户 2026-11-28 item 10）：同图画标记、
+                # 异图显示方位指引。500ms 一推（tick_extra 节流），够用。
+                "x": a.x, "y": a.y,
             })
         return {"type": "partyInfo", "leaderId": party.leader_id(),
                 "members": members}

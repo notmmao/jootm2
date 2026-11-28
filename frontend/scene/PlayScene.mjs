@@ -35,6 +35,7 @@ const NAV_DIRS = [
 ];
 const NAV_STUCK_MS = 900;    // 卡步判定：发出一步后等这么久没动才算被挡（需大于网络往返）
 const NAV_REPATH_MAX = 3;    // 被挡时原地重算路径的最大次数，超过才放弃导航
+const NAV_BLOCK_GRACE_MS = 12000;  // item 14：前方实体挡路时最多原地等 12s（等它走开）
 
 // 移动动作间隔（ms/步）：走慢跑快，动作之间必须有间隔
 // 对齐动画周期：walk 动画 6 帧×90ms=540ms；run 动画 6 帧×120ms=720ms 覆盖 2 格 → 360ms/格
@@ -737,9 +738,12 @@ export class PlayScene extends Scene {
         autoBar.appendChild(autoMenu);
         root.appendChild(autoBar);
 
-        // 「一键维护」：原地（当前地图）卖肉 + 找本图商人修理身上装备
-        // （武器/衣服/头盔/项链/戒指/手镯）。维护与托管是两回事：不开托管
-        // 也能点（执行全在服务端 MaintDriver，action=maint），手动操作自动中断。
+        // 「一键维护」拆成两个按钮（用户 2026-11-28 item 4）：
+        //  - 修装备：原流程（卖肉 + 找本图商人修理身上装备）；
+        //  - 清理背包：按离线挂机算法清包（错药→肉→低价杂物→丢垃圾），
+        //    本图商人就地交易，不跨图。
+        // 维护与托管是两回事：不开托管也能点（执行全在服务端 MaintDriver，
+        // action=maint/clean），手动操作自动中断。
         this._maintBtn = document.createElement('div');
         this._maintBtn.id = 'autoPilotMaintBtn';
         this._maintBtn.style.cssText = 'position:absolute;left:690px;top:148px;'
@@ -747,10 +751,22 @@ export class PlayScene extends Scene {
             + 'text-align:center;cursor:pointer;color:#ffe9a8;font-size:12px;'
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;'
             + 'pointer-events:auto;user-select:none;';
-        this._maintBtn.textContent = '修装备·卖肉';
+        this._maintBtn.textContent = '修装备';
         this._maintBtn.title = '一键维护：卖掉背包里的肉，找本图商人修理身上装备（武器/衣服/头盔/项链/戒指/手镯）；无需开启托管';
         this._maintBtn.addEventListener('click', () => this._startMaint());
         root.appendChild(this._maintBtn);
+
+        this._cleanBtn = document.createElement('div');
+        this._cleanBtn.id = 'autoPilotCleanBtn';
+        this._cleanBtn.style.cssText = 'position:absolute;left:690px;top:172px;'
+            + 'width:102px;height:22px;box-sizing:border-box;line-height:20px;'
+            + 'text-align:center;cursor:pointer;color:#ffe9a8;font-size:12px;'
+            + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;'
+            + 'pointer-events:auto;user-select:none;';
+        this._cleanBtn.textContent = '清理背包';
+        this._cleanBtn.title = '清理背包：按离线挂机同款算法——卖掉错药/肉/低价杂物，商人收不了的垃圾直接丢；本图交易不跨图';
+        this._cleanBtn.addEventListener('click', () => this._startClean());
+        root.appendChild(this._cleanBtn);
 
         this._autoStatusEl = document.createElement('div');
         this._autoStatusEl.id = 'autoPilotStatus';
@@ -826,6 +842,21 @@ export class PlayScene extends Scene {
         catch { /* 隐私模式 */ }
     }
 
+    /** item 11（2026-11-28 微信平板「一托管就没生效」）：微信会回收/杀后台
+     * 网页 → WS 断线 → 服务端 on_disconnect 丢弃托管 → 玩家重进游戏发现
+     * 「托管没了」。托管意图存 localStorage：重进游戏时若上次是开着托管
+     * 掉线的（active=false 且 paused=false，即服务端已无 pilot），自动续开。
+     * 手动「停止托管」会清意图；移动接管（paused）不清（只是暂停，非取消）。 */
+    _loadAutoWant() {
+        try { return localStorage.getItem('jootm2.autopilotWant') === '1'; }
+        catch { return false; }
+    }
+
+    _saveAutoWant(on) {
+        try { localStorage.setItem('jootm2.autopilotWant', on ? '1' : '0'); }
+        catch { /* 隐私模式 */ }
+    }
+
     /** 展开/收起托管设置面板（档位/不挖肉/离线）。 */
     _toggleAutoMenu() {
         if (!this._autoMenuEl) return;
@@ -846,15 +877,55 @@ export class PlayScene extends Scene {
 
     _toggleAutopilot() {
         if (!this._auto) return;
-        if (this._auto.active) this.conn.send('autopilot', { action: 'off' });
-        else this.conn.send('autopilot', { action: 'on', preset: this._auto.preset,
-                                           noButch: this._auto.noButch });
+        // item 11（2026-11-28 平板/微信「一托管就没生效」主嫌）：按钮文案要等
+        // autopilotState 回包才翻转，弱网 RTT 下玩家连点两下 = on 后立刻 off。
+        // 连点去抖 600ms + 本地立即乐观翻转（回包仍是权威态，会被纠正）。
+        const now = Date.now();
+        if (now - (this._autoToggleAt || 0) < 600) return;
+        this._autoToggleAt = now;
+        const turningOn = !this._auto.active;
+        if (turningOn) {
+            this._auto.active = true;
+            this._auto.status = '启动中…';
+            this._auto.reason = '';
+            this._saveAutoWant(true);     // item 11：记录托管意图，断线重进续开
+        } else {
+            this._auto.active = false;
+            this._auto.status = '已停止';
+            this._saveAutoWant(false);
+        }
+        this._autoResumeTried = true;     // 玩家亲手操作，本场景不再自动续开
+        let sent;
+        if (turningOn) {
+            sent = this.conn.send('autopilot', { action: 'on', preset: this._auto.preset,
+                                                 noButch: this._auto.noButch });
+        } else {
+            sent = this.conn.send('autopilot', { action: 'off' });
+        }
+        if (!sent) {
+            // 连接已死：send 静默失败必须可见（旧实现毫无反馈=「没生效」）
+            this._auto.active = false;
+            this._auto.status = '';
+            this._auto.reason = '连接已断开';
+            this._saveAutoWant(false);
+            this._renderAuto();
+            this._log('[托管] 连接已断开，无法操作托管，请重新进入', '#c04040');
+        }
     }
 
     /** 一键维护：发 maint 动作（服务端未开托管会先开再维护）。 */
     _startMaint() {
         if (!this._auto) return;
-        this.conn.send('autopilot', { action: 'maint' });
+        if (!this.conn.send('autopilot', { action: 'maint' })) {
+            this._log('[维护] 连接已断开，无法开始维护', '#c04040');
+        }
+    }
+
+    _startClean() {
+        if (!this._auto) return;
+        if (!this.conn.send('autopilot', { action: 'clean' })) {
+            this._log('[清理] 连接已断开，无法开始清理', '#c04040');
+        }
     }
 
     _changeNoButch(on) {
@@ -901,6 +972,17 @@ export class PlayScene extends Scene {
             for (const pr of msg.presets) a.presetNames[pr.id] = pr.name;
         }
         if (msg.ok === false && msg.reason) this._log(`[托管] ${msg.reason}`, '#c04040');
+        // item 11：掉线重进续开——上次是「开着托管」时被踢线的（localStorage
+        // 记了意图），而服务端回包说现在没有托管在跑（重进后必如此），自动
+        // 重新开启一次。玩家在本场景亲手点过按钮就不再抢意图。
+        if (!a.active && !this._autoResumeTried && this._loadAutoWant()) {
+            this._autoResumeTried = true;
+            this._saveAutoWant(false);   // 意图消费一次，失败不再循环重试
+            if (this.conn.send('autopilot', { action: 'on', preset: a.preset,
+                                              noButch: a.noButch })) {
+                this._log('[托管] 检测到掉线前托管开启，已自动续开', '#9fb08a');
+            }
+        }
         this._saveAutoPreset(a.preset);
         this._saveAutoNoButch(a.noButch);
         this._renderAuto();
@@ -914,9 +996,14 @@ export class PlayScene extends Scene {
         this._autoSel.value = a.preset;
         if (this._autoNoButch) this._autoNoButch.checked = a.noButch;
         const maintOn = !!(a.maint && a.maint.running);
+        const cleanOn = maintOn && a.maint.mode === 'clean';
         if (this._maintBtn) {
-            this._maintBtn.textContent = maintOn ? '维护中…' : '修装备·卖肉';
-            this._maintBtn.style.color = maintOn ? '#9fd09f' : '#ffe9a8';
+            this._maintBtn.textContent = (maintOn && !cleanOn) ? '维护中…' : '修装备';
+            this._maintBtn.style.color = (maintOn && !cleanOn) ? '#9fd09f' : '#ffe9a8';
+        }
+        if (this._cleanBtn) {
+            this._cleanBtn.textContent = cleanOn ? '清理中…' : '清理背包';
+            this._cleanBtn.style.color = cleanOn ? '#9fd09f' : '#ffe9a8';
         }
         const fallback = { safe: '安全', balanced: '均衡', efficient: '效率' };
         const name = a.presetNames[a.preset] || fallback[a.preset] || a.preset;
@@ -928,8 +1015,9 @@ export class PlayScene extends Scene {
         }
         // 维护条独立显示（维护与托管是两回事，可能只有维护没有托管）
         if (maintOn) {
+            const tag = cleanOn ? '清理' : '维护';
             text = (text ? text + '　|　' : '')
-                + `维护中 · ${(a.maint.status || '').replace(/^维护\s*·\s*/, '') || '进行中'} · 手动操作自动中断`;
+                + `${tag}中 · ${(a.maint.status || '').replace(/^(维护|清理)\s*·\s*/, '') || '进行中'} · 手动操作自动中断`;
         }
         if (text) {
             this._autoStatusEl.textContent = text;
@@ -1398,6 +1486,9 @@ export class PlayScene extends Scene {
                 return;
             }
         }
+        // 未绑任何技能时不再静默（用户 2026-11-28「GM 按烈火没反应」）：
+        // 最常见原因是技能学了两套号但 F11 技能页没绑键，或按的是空槽。
+        this._log(`F${fkey} 没有绑定技能（F11 技能页 → 点技能 → 设快捷键）`, '#c9a24a');
     }
 
     _castMagic(magicId) {
@@ -1766,15 +1857,16 @@ export class PlayScene extends Scene {
                 this.conn.send('npcTalk', { npcId: npc.id });
                 return;
             }
-            // 其他玩家（原版：点击玩家 = 攻击，与怪物同；排除自己，原版 IsSelectMyself 判断）
+            // 其他玩家（用户 2026-11-28「误点玩家就砍过去」修正）：原版
+            // ClMain.pas:2554-2572 点玩家**只选中不攻击也不追击**——AttackTarget
+            // 的守卫是 `(Race<>0 and …) or ssShift or (NameColor=ENEMYCOLOR=69)`，
+            // Race=0 的普通玩家只有按住 Shift 强制或行会敌对红名才会挨刀。
+            // 旧实现直接 chaseTargetId=player → 自动追上去砍，误点即结仇。
+            // 强制攻击走 Shift+左键分支（上方），与本服「正当防卫/红名」PK 语义配合。
             const player = this._actorAtScreen(mx, my, 'player');
             if (player && player.id !== this.self.id) {
-                const pd = this._dist(this.self, player);
-                this.castTarget = player.id;
-                this.chaseTargetId = player.id;  // 锁定（原版 TargetCret）
-                if (pd <= 1 || (pd === 2 && this.self._longHit)) {
-                    this._tryAttack(player.id);
-                }
+                this.castTarget = player.id;     // 仅锁定目标（原版 TargetCret := target）
+                this.chaseTargetId = null;       // 不追击（原版 TargetX := -1）
                 return;
             }
             const { tx, ty } = this._gridFromMouse(e);
@@ -2009,10 +2101,22 @@ export class PlayScene extends Scene {
                         if (msg.dir != null && msg.dir !== e.dir) this._queueAction(e, { dir: msg.dir });
                         break;
                     }
-                    // 记录移动起点（非 self 实体走动画过渡用：从旧格滑到新格）
-                    e._fromX = e.x; e._fromY = e.y;
+                    // 记录移动起点（非 self 实体走动画过渡用：从旧格滑到新格）。
+                    // item 5（2026-11-28 多人「跳着走」）：旧实现插值恒 720ms，
+                    // 远端玩家跑 360/走 540ms 一步——新步到达时上一段没播完，
+                    // 残余偏移被直接丢弃 → 视觉瞬移。改为按该步实际步长插值，
+                    // 且新步把上一段的「当前视觉位置」并入新起点（连走不跳变）。
+                    const isSelfEnt = (e === this.self || (this.self && e.id === this.self.id));
+                    let fromX = e.x, fromY = e.y;
+                    if (!isSelfEnt && e._moveAt != null && e._fromX != null) {
+                        const pt = Math.min(1, (Date.now() - e._moveAt)
+                            / (e._stepDur || MONSTER_MOVE_DUR));
+                        fromX = e._fromX + (e.x - e._fromX) * pt;
+                        fromY = e._fromY + (e.y - e._fromY) * pt;
+                    }
+                    e._fromX = fromX; e._fromY = fromY;
                     e.x = msg.x; e.y = msg.y; e.dir = msg.dir;
-                    if (e === this.self || (this.self && e.id === this.self.id)) {
+                    if (isSelfEnt) {
                         // 镜头追赶速度跟**这一步实际的步长**走。旧实现读 _mouseRun（玩家
                         // 自己是否按右键），托管/自动寻路跑步时它恒为 false → 按走速
                         // 540ms/格追 360ms/格的跑步，每步落后 1/3 格，实测最大落后 5.7 格，
@@ -2028,6 +2132,12 @@ export class PlayScene extends Scene {
                             e._action = action;
                             e._actionAt = Date.now();
                         }
+                        // item 5：每实体记录本步插值时长。远端「玩家」按协议
+                        // run/rush 标志取 360/540（与服务端步频一致）；怪物/NPC
+                        // 维持 720（walk 动画周期，服务端怪走速更慢，无跳步问题）。
+                        e._stepDur = (e.type === 'player')
+                            ? (msg.rush ? RUSH_INTERVAL : (msg.run ? RUN_INTERVAL : WALK_INTERVAL))
+                            : MONSTER_MOVE_DUR;
                         e._lastMoveAt = Date.now();   // 停止超时回 stand 用
                         e._moveAt = Date.now();
                     }
@@ -2923,27 +3033,31 @@ export class PlayScene extends Scene {
         const title = document.createElement('div');
         title.style.cssText = 'height:26px;line-height:26px;padding-left:10px;font-size:14px;'
             + 'color:#ffe9a8;background:#241d12;border-bottom:1px solid #8a7448;';
-        title.textContent = '地图';
+        title.textContent = '';
+        // 标题拆两个 span：主体名由 _renderBigMap 每帧重写，悬停坐标读数单独
+        // 右对齐——若都写 title.textContent 会互相覆盖（用户 2026-11-28 item 8）。
+        const nameLabel = document.createElement('span');
+        nameLabel.textContent = '地图';
+        title.appendChild(nameLabel);
+        const readout = document.createElement('span');
+        readout.style.cssText = 'float:right;font-size:12px;color:#9fb08a;';
+        title.appendChild(readout);
         p.appendChild(title);
-        this._bigMapTitle = title;
+        this._bigMapTitle = nameLabel;
+        this._bigMapReadout = readout;
 
         const cv = document.createElement('canvas');
         cv.width = 580;
         cv.height = 350;
+        // touch-action:none：平板在画布上拖动不再触发浏览器滚动/缩放（用户 2026-11-28 平板体验）
         cv.style.cssText = 'position:absolute;left:8px;top:34px;width:580px;height:350px;'
-            + 'background:#0b0d0a;image-rendering:pixelated;';
+            + 'background:#0b0d0a;image-rendering:pixelated;touch-action:none;';
         p.appendChild(cv);
         this._bigMapCanvas = cv;
-        // 点击大地图（坐标换算是点位变换的逆变换）：
-        // - GM 账号点击 = 直接传送（发 @移动 命令，服务端校验 is_gm；
-        //   平板无法组合 Ctrl，2026-11-28 改为免 Ctrl，Ctrl+点击同样有效）；
-        // - 普通玩家点击 = 自动导航寻路走过去（走本图 A*，不跨图）。
-        cv.addEventListener('mousedown', (e) => {
-            e.stopPropagation();
-            e.preventDefault();
-            if (e.button !== 0 && e.button !== 2) return;
+        // 指针 → 地图格换算（点位变换的逆变换），点击与悬停读数共用（item 8）。
+        const eventToGrid = (e) => {
             const g = this._bigMapGeom;
-            if (!g || !this.self) return;
+            if (!g || !this.self) return null;
             const rect = cv.getBoundingClientRect();
             const scale = BIGMAP_W / rect.width;   // 屏幕像素 → 大地图逻辑像素（位图是物理分辨率）
             const px = (e.clientX - rect.left) * scale;
@@ -2952,17 +3066,74 @@ export class PlayScene extends Scene {
                 Math.floor((px - g.bx) / ((g.kx || 1.5) * (g.k || 1)))));
             const gy = Math.max(0, Math.min(g.mapH - 1,
                 Math.floor((py - g.by) / ((g.ky || 1.0) * (g.k || 1)))));
+            return { gx, gy };
+        };
+        // 悬停/触摸拖动：标题实时显示指针所在坐标（item 8）。
+        // 用 pointermove 统一鼠标与触屏——平板手指按住拖动即可"预览"落点。
+        const moveReadout = (e) => {
+            const r = eventToGrid(e);
+            if (!r) return;
+            if (this._bigMapReadout) {
+                this._bigMapReadout.textContent = `指针 (${r.gx},${r.gy})`;
+            }
+        };
+        cv.addEventListener('pointermove', (e) => {
+            e.stopPropagation();
+            moveReadout(e);
+        });
+        // 画布上的按下不透传（否则先触发面板 mousedown 关闭，平板 tap 的
+        // 合成 mousedown 会在 click 之前把面板关掉）
+        cv.addEventListener('mousedown', (e) => {
+            e.stopPropagation();
+        });
+        // 点击大地图（触屏 tap 也会合成 mousedown，鼠标/平板同链路）：
+        // - GM 账号点击 = 直接传送（发 @移动 命令，服务端校验 is_gm；
+        //   平板无法组合 Ctrl，2026-11-28 改为免 Ctrl，Ctrl+点击同样有效）；
+        // - 普通玩家点击 = 自动导航寻路走过去（走本图 A*，不跨图）。
+        // 按住拖动（平板「看坐标再决定」预览手势）不触发：位移超阈值的
+        // pointerup 不算点击——mousedown 记账、pointerup 判定。
+        const act = (e) => {
+            const g = this._bigMapGeom;
+            const r = eventToGrid(e);
+            if (!g || !r || !this.self) return;
+            moveReadout(e);
             if (this.self && this.self.gm) {
                 this._cancelNav();
-                this.conn.send('say', { text: `@移动 ${g.mapName} ${gx} ${gy}` });
+                this.conn.send('say', { text: `@移动 ${g.mapName} ${r.gx} ${r.gy}` });
             } else {
-                this._startAutoNav(gx, gy);
+                this._startAutoNav(r.gx, r.gy);
+            }
+        };
+        cv.addEventListener('mousedown', (e) => {
+            e.stopPropagation();
+            if (e.button !== 0 && e.button !== 2) return;
+            // 触摸 tap 后浏览器会补发兼容 mousedown——刚在 pointerup 处理过就跳过
+            if (Date.now() - lastTouchAct < 700) return;
+            e.preventDefault();
+            act(e);
+        });
+        // 触屏专用：pointerdown 记起点，pointerup 位移 < 12px 才算点按（防手指
+        // 拖动画布查看坐标时松手误出发）；鼠标走上面的 mousedown。
+        let pdX = 0, pdY = 0, pdOn = false, lastTouchAct = 0;
+        cv.addEventListener('pointerdown', (e) => {
+            if (e.pointerType !== 'touch') return;
+            e.stopPropagation();
+            pdX = e.clientX; pdY = e.clientY; pdOn = true;
+        });
+        cv.addEventListener('pointerup', (e) => {
+            if (e.pointerType !== 'touch' || !pdOn) return;
+            e.stopPropagation();
+            pdOn = false;
+            if (Math.hypot(e.clientX - pdX, e.clientY - pdY) < 12) {
+                lastTouchAct = Date.now();
+                act(e);
             }
         });
+        cv.addEventListener('pointercancel', () => { pdOn = false; });
 
         const tip = document.createElement('div');
         tip.style.cssText = 'position:absolute;left:10px;top:392px;font-size:11px;color:#9fb08a;';
-        tip.textContent = '白=自己  红=怪物  黄=NPC  蓝=玩家  |  点击地图自动寻路  |  Tab/Esc/点击面板关闭'
+        tip.textContent = '白=自己  红=怪物  黄=NPC  蓝=玩家  |  点击地图自动寻路（平板手指拖动看坐标，点按出发）  |  Tab/Esc 关闭'
             + (this.self && this.self.gm ? '   |   GM:点击地图直接传送' : '');
         p.appendChild(tip);
         p.addEventListener('mousedown', (e) => {
@@ -3029,6 +3200,52 @@ export class PlayScene extends Scene {
             else dot(e.x, e.y, '#7dd3fc');
         }
         dot(this.self.x, this.self.y, '#ffffff');
+        // 队友定位（用户 2026-11-28 item 10）：partyInfo 每 500ms 带成员坐标
+        // （world_extra.party_snapshot_msg）。同图 = 绿色菱形点 + 名字；
+        // 异图 = 按方位在图缘画箭头指引（原版没有，平板找人刚需）。
+        const party = this.tradePartyUI && this.tradePartyUI.party;
+        if (party && party.members) {
+            for (const m of party.members) {
+                if (m.id === this.self.id) continue;
+                if (m.map === this._bigMapGeom.mapName) {
+                    const dx = Math.round(bx + m.x * kx * k);
+                    const dy = Math.round(by + m.y * ky * k);
+                    ctx.fillStyle = '#4ade80';
+                    ctx.beginPath();
+                    ctx.moveTo(dx, dy - 4); ctx.lineTo(dx + 4, dy);
+                    ctx.lineTo(dx, dy + 4); ctx.lineTo(dx - 4, dy);
+                    ctx.closePath(); ctx.fill();
+                    ctx.strokeStyle = '#14532d';
+                    ctx.lineWidth = 1;
+                    ctx.stroke();
+                    ctx.font = '10px SimSun,serif';
+                    ctx.fillStyle = '#bbf7d0';
+                    ctx.fillText(m.name, dx + 6, dy - 3);
+                } else if (m.online) {
+                    // 异图方位指引：从自己出发按 (m.x,m.y) 方向射到图缘的箭头
+                    const ang = Math.atan2((m.y || 0) - this.self.y, (m.x || 0) - this.self.x);
+                    const rx = w / 2 - 10, ry = h / 2 - 10;
+                    const cx = bx + w / 2, cy = by + h / 2;
+                    const sc = Math.min(Math.abs(rx / Math.cos(ang)) || rx,
+                                        Math.abs(ry / Math.sin(ang)) || ry);
+                    const ax = cx + Math.cos(ang) * sc, ay = cy + Math.sin(ang) * sc;
+                    ctx.save();
+                    ctx.translate(ax, ay);
+                    ctx.rotate(ang);
+                    ctx.fillStyle = '#a3e635';
+                    ctx.beginPath();
+                    ctx.moveTo(7, 0); ctx.lineTo(-4, -5); ctx.lineTo(-4, 5);
+                    ctx.closePath(); ctx.fill();
+                    ctx.restore();
+                    ctx.font = '10px SimSun,serif';
+                    ctx.fillStyle = '#a3e635';
+                    const mt = (this._mapTitles && this._mapTitles[m.map]) || m.map || '?';
+                    ctx.fillText('◇' + m.name + '(' + mt + ')',
+                        Math.max(4, Math.min(BIGMAP_W - 120, ax - 30)),
+                        Math.max(10, Math.min(BIGMAP_H - 4, ay + (ay < cy ? -8 : 14))));
+                }
+            }
+        }
         // 自动导航路线：当前位置 → 剩余 A* 路径画绿折线，终点画圆圈标记。
         // 导航中途按 Tab 打开大地图也能看到剩余路线（导航继续跑，不中断）。
         if (this._navCells && this._navCells.length && this._navGoal) {
@@ -3100,7 +3317,13 @@ export class PlayScene extends Scene {
         }
         return e._moveAt != null && e._fromX != null
             && (e._fromX !== e.x || e._fromY !== e.y)
-            && now - e._moveAt < MONSTER_MOVE_DUR;
+            && now - e._moveAt < (e._stepDur || MONSTER_MOVE_DUR);
+    }
+
+    /** item 5：非 self 实体的本步插值时长（远端玩家=实际步长 360/540，
+     * 怪物/NPC 回落 MONSTER_MOVE_DUR=720，即 walk 动画周期）。 */
+    _stepDurOf(e) {
+        return e._stepDur || MONSTER_MOVE_DUR;
     }
 
     /**
@@ -3193,6 +3416,10 @@ export class PlayScene extends Scene {
             this._navStuck = 0;
             this._navPrev = null;
             this._navStepAt = 0;
+            this._navStepCell = null;
+            this._navStepDir = null;
+            this._navWaitSince = 0;
+            this._navWaitLogged = false;
             this._navBgStop();
             if (!silent) this._log('[导航] 已停止', '#9fb08a');
         }
@@ -3262,7 +3489,13 @@ export class PlayScene extends Scene {
         }
         let path;
         try {
-            path = findPath(this.mapActor.map, sx, sy, landing.x, landing.y);
+            // item 14：把活体实体占格喂给 A*（NPC/怪/玩家），初始路径即绕行
+            path = findPath(this.mapActor.map, sx, sy, landing.x, landing.y,
+                            this._navBlockedFn());
+            if (!path) {
+                // 被怪墙暂时围死也要能出发（怪会移动，卡步逻辑负责等待/绕行）
+                path = findPath(this.mapActor.map, sx, sy, landing.x, landing.y);
+            }
         } catch (_) {
             path = null;
         }
@@ -3281,6 +3514,10 @@ export class PlayScene extends Scene {
         this._navStuck = 0;
         this._navPrev = null;
         this._navStepAt = 0;
+        this._navStepCell = null;      // item 14：当前步目标格/方向
+        this._navStepDir = null;
+        this._navWaitSince = 0;        // item 14：贴身挡路等待起点
+        this._navWaitLogged = false;
         this._closeBigMap();           // 开始走就关掉地图，露出游戏画面
         this._log(`[导航] 前往 (${landing.x}, ${landing.y})，共 ${path.length} 步`, '#9fb08a');
     }
@@ -3298,6 +3535,26 @@ export class PlayScene extends Scene {
         return cells;
     }
 
+    /** item 14（2026-11-28）：活体实体占格集合，键 "x,y"。对齐服务端
+     * try_move 的 occupied 拒绝（world.py:1712 + GameMap.occupied 的
+     * `a.alive` 判定——尸体不挡路）：怪物/宝宝/其他玩家/**NPC**（Npc 也经
+     * gm.add 进 by_pos，world_extra.py:448，站立即占位）所站的格子 A* 绕行。 */
+    _navBlockedSet() {
+        const occ = new Set();
+        for (const e of this.entities.values()) {
+            if (e.dead || e._corpse || e.alive === false) continue;
+            if (this.self && e.id === this.self.id) continue;
+            occ.add(e.x + ',' + e.y);
+        }
+        return occ;
+    }
+
+    /** 占格集合 → findPath 的 blocked 回调（终点豁免在 findPath 内部）。 */
+    _navBlockedFn() {
+        const occ = this._navBlockedSet();
+        return (x, y) => occ.has(x + ',' + y);
+    }
+
     /** 主循环调用：按跑速节流，沿 A* 路径一步一步发 move；到达/卡住/手动操作即停。 */
     _tickAutoNav(now) {
         if (!this._navPath || !this.self || this._selfDead) return;
@@ -3311,37 +3568,82 @@ export class PlayScene extends Scene {
         if (this._holding || this.chaseTargetId != null) { this._cancelNav(true); return; }
         // 卡步判定（按步不按帧）：发出一步后等服务端 echo 落地（NAV_STUCK_MS）
         // 再核对位置——60fps 下 3 帧仅 ~50ms，网络往返稍大就会被误判「前方受阻」
-        // 中断导航（旧实现按帧计数，正是「寻路很容易中断」的主因）。挡路是瞬态
-        // 的（怪走开/可绕行）：原地重算 A*，重算 NAV_REPATH_MAX 次仍无路才放弃。
+        // 中断导航（旧实现按帧计数，正是「寻路很容易中断」的主因）。
+        // item 14（2026-11-28 重做）：旧版重算用纯地形 A*，得到的还是同一条
+        // 穿怪路径，重算 3 次照样卡死。现在：
+        //   ① 挡路格（刚发出的那一步的目标格）被活体实体占住 → 原地重发同步
+        //      等它走开（最多 NAV_BLOCK_GRACE_MS），超时才带占格重算绕行；
+        //   ② 挡路格已空（怪挪开了/只是网络慢）→ 重发同一步续走，不耗绕行额度；
+        //   ③ 绕行仍无路（被怪墙彻底围死）才放弃。
+        let resendStep = false;
         if (this._navStepAt && now - this._navStepAt >= NAV_STUCK_MS) {
             const moved = this.self.x !== this._navPrev?.x
                 || this.self.y !== this._navPrev?.y;
             if (!moved && this._navGoal && this.mapActor && this.mapActor.map) {
-                let repath = null;
-                try {
-                    repath = findPath(this.mapActor.map, this.self.x, this.self.y,
-                                      this._navGoal.x, this._navGoal.y);
-                } catch (_) { repath = null; }
-                this._navStuck++;
-                if (repath && repath.length && this._navStuck <= NAV_REPATH_MAX) {
-                    this._navPath = repath;
-                    this._navCells = this._navDirsToCells(this.self.x, this.self.y, repath);
-                    this._log('[导航] 前方受阻，重算路径', '#e0a060');
-                } else if (this._navStuck > NAV_REPATH_MAX) {
-                    this._log('[导航] 多次受阻，已停止', '#e0a060');
-                    this._cancelNav(true);
-                    return;
+                const occ = this._navBlockedSet();
+                // 挡路格 = 刚发出那一步的目标格（_navStepCell，发送时记录；
+                // _navCells[0] 在 shift 后已是下一步，不能用）
+                const stepCell = this._navStepCell;
+                const blockedHere = !!(stepCell && occ.has(stepCell.x + ',' + stepCell.y));
+                if (blockedHere && !this._navWaitSince) this._navWaitSince = now;
+                const waited = this._navWaitSince ? now - this._navWaitSince : 0;
+                if (!blockedHere) {
+                    // 路让开了（或本就非实体占位，如网络慢）：重发同一步
+                    this._navWaitSince = 0;
+                    this._navWaitLogged = false;
+                    resendStep = true;
+                } else if (waited < NAV_BLOCK_GRACE_MS) {
+                    // 前方被活体挡住：原地等它走开（重发同一步维持朝向；
+                    // 服务端拒绝移动无副作用）
+                    if (!this._navWaitLogged) {
+                        this._log('[导航] 前方被挡住，等待让路…', '#e0a060');
+                        this._navWaitLogged = true;
+                    }
+                    resendStep = true;
+                } else {
+                    // 等待超时仍被堵 → 带实体占格重算，绕开所有挡路者
+                    let repath = null;
+                    try {
+                        repath = findPath(this.mapActor.map, this.self.x, this.self.y,
+                                          this._navGoal.x, this._navGoal.y,
+                                          this._navBlockedFn());
+                    } catch (_) { repath = null; }
+                    this._navStuck++;
+                    this._navWaitSince = 0;
+                    this._navWaitLogged = false;
+                    if (repath && repath.length && this._navStuck <= NAV_REPATH_MAX) {
+                        this._navPath = repath;
+                        this._navCells = this._navDirsToCells(this.self.x, this.self.y, repath);
+                        this._log('[导航] 前方受阻，绕行', '#e0a060');
+                    } else if (this._navStuck > NAV_REPATH_MAX) {
+                        this._log('[导航] 被围死，无法绕行，已停止', '#e0a060');
+                        this._cancelNav(true);
+                        return;
+                    }
                 }
             } else if (moved) {
                 this._navStuck = 0;
+                this._navWaitSince = 0;
+                this._navWaitLogged = false;
             }
             this._navStepAt = 0;   // 本步判定完毕（发出下一步时重新计时）
         }
+        if (resendStep) {
+            // 重发卡住的那一步（方向在 _navStepDir 里，路径序列未消费新步）
+            if (this._navStepDir == null || now - this._navLastAt < RUN_INTERVAL) return;
+            this._navPrev = { x: this.self.x, y: this.self.y };
+            this._navLastAt = now;
+            this._navStepAt = now;
+            this.conn.send('move', { dir: this._navStepDir, run: true });
+            return;
+        }
         if (now - this._navLastAt < RUN_INTERVAL) return;
         const dir = this._navPath.shift();
-        this._navCells && this._navCells.shift();
+        const cell = this._navCells ? this._navCells.shift() : null;
         const d = NAV_DIRS[dir];
         if (!d) { this._cancelNav(true); return; }
+        this._navStepCell = cell;     // item 14：本步目标格（卡步时查挡路者用）
+        this._navStepDir = dir;       // item 14：本步方向（重发同一步用）
         this._navPrev = { x: this.self.x, y: this.self.y };
         this._navLastAt = now;
         this._navStepAt = now;
@@ -4751,8 +5053,10 @@ export class PlayScene extends Scene {
         this.shopSel = -1;      // 选中商品全局索引
         const gui = this.manager.winManager.container;
         const panel = document.createElement('div');
+        // z-index 抬高到 NPC 对话/背包层之上，属性框挂面板下缘不再被遮盖
+        // （用户 2026-11-28 item 9：浮动 tips 层级不够会被盖、平板悬停不可用）
         panel.style.cssText = 'position:absolute;left:0;top:176px;width:308px;height:205px;'
-            + 'pointer-events:auto;font-family:SimSun,serif;color:#e8d9b0;';
+            + 'z-index:78;pointer-events:auto;font-family:SimSun,serif;color:#e8d9b0;';
         this.shopPanel = panel;
         this._makeWindowDraggable(panel);
         this._libUrl('prguse', 385).then((url) => {
@@ -4782,6 +5086,16 @@ export class PlayScene extends Scene {
         this.shopListEl.style.cssText = 'position:absolute;left:19px;top:30px;width:270px;height:138px;'
             + 'font-size:12px;line-height:13px;text-shadow:1px 1px 0 #000;';
         panel.appendChild(this.shopListEl);
+        // 属性说明框：选中行即显示（平板点按=选中=看属性，取代跟随鼠标的
+        // tips——悬停在触屏不存在，且旧 tips z-index 不够会被上层窗体遮盖。
+        // 用户 2026-11-28 item 9）。挂在 panel 内跟随拖拽，超出窗底画在空地上。
+        const desc = document.createElement('div');
+        desc.style.cssText = 'position:absolute;left:8px;top:208px;width:296px;'
+            + 'min-height:54px;box-sizing:border-box;padding:4px 7px;font-size:12px;line-height:16px;'
+            + 'background:rgba(0,0,0,.9);border:1px solid #6b5636;color:#fff;'
+            + 'white-space:pre-wrap;pointer-events:none;';
+        panel.appendChild(desc);
+        this.shopDescEl = desc;
         // 热区按钮（背景 385 已画正常态：箭头/买入/关闭；img 为按下态，按下显示抬起隐藏）
         const mkBtn = (idx, x, y, w, h, cb) => {
             const b = document.createElement('div');
@@ -4827,13 +5141,40 @@ export class PlayScene extends Scene {
                 + `<span style="position:absolute;left:222px;color:#fff;">-</span>`;
             // 原版点商品行播 s_glass_button_click(105)（FState.pas:5177）
             row.dataset.sfx = String(SFX.buttonGlass);
-            row.addEventListener('click', () => { this.shopSel = idx; this._renderBuyList(); });
-            // 增强：悬停商品行 → 浮动属性提示（原版 DMenuDlg 只有价格列，
-            // 属性靠玩家问人；本项目直接给 GetMouseItemInfo 同款说明，
-            // 药品/装备/技能书都走 _itemDesc 口径）
-            row.addEventListener('mousemove', (e) => this._showHint(e, g));
-            row.addEventListener('mouseleave', () => this._hideHint());
+            row.addEventListener('click', () => {
+                this.shopSel = idx;
+                this._renderBuyList();
+                this._showShopDesc(g);   // 选中即看属性（item 9，代替悬停 tips）
+            });
             this.shopListEl.appendChild(row);
+        }
+        if (this.shopDescEl) {
+            const cur = this.shopSel >= 0 && this.shopSel < goods.length
+                ? goods[this.shopSel] : null;
+            if (!cur) this.shopDescEl.textContent = '点击商品查看属性';
+            else this._showShopDesc(cur);
+        }
+    }
+
+    /** 商店属性说明（item 9）：内容走 _itemDesc（GetMouseItemInfo 口径），
+     *  写入窗体自带的固定说明框——不再是跟随鼠标的浮动 tips。 */
+    _showShopDesc(g) {
+        const el = this.shopDescEl;
+        if (!el) return;
+        const d = this._itemDesc(g);
+        el.innerHTML = '';
+        const nm = document.createElement('span');
+        nm.style.color = '#ffff00';
+        nm.textContent = d.name;
+        el.appendChild(nm);
+        const price = document.createElement('span');
+        price.style.color = '#9fe08a';
+        price.textContent = '  ' + g.price + ' 金币';
+        el.appendChild(price);
+        for (const line of [d.line1, d.line2, d.line3]) {
+            if (!line) continue;
+            el.appendChild(document.createElement('br'));
+            el.appendChild(document.createTextNode(line));
         }
     }
 
@@ -4975,6 +5316,7 @@ export class PlayScene extends Scene {
     _closeShopPanel() {
         if (this.shopPanel) { this.shopPanel.remove(); this.shopPanel = null; }
         if (this.shopBagListEl) { this.shopBagListEl.remove(); this.shopBagListEl = null; }
+        this.shopDescEl = null;   // 说明框是 panel 子节点，随 panel 移除（item 9）
         this._clearPicked();    // 清两段式选中态（黄框），避免关窗后残留
         this.shopGoldEl = null;
         this.shopSellMode = false;
@@ -5116,8 +5458,9 @@ export class PlayScene extends Scene {
         this.storageNpcId = msg.npcId != null ? msg.npcId : this.storageNpcId;
         const gui = this.manager.winManager.container;
         const panel = document.createElement('div');
+        // z-index 与商店面板一致（item 9 同因：默认层级会被上层窗体遮盖）
         panel.style.cssText = 'position:absolute;left:0;top:176px;width:308px;height:205px;'
-            + 'pointer-events:auto;font-family:SimSun,serif;color:#e8d9b0;';
+            + 'z-index:78;pointer-events:auto;font-family:SimSun,serif;color:#e8d9b0;';
         this.shopPanel = panel;
         this._makeWindowDraggable(panel);
         this._libUrl('prguse', 385).then((url) => {
@@ -5142,6 +5485,7 @@ export class PlayScene extends Scene {
         panel.appendChild(this.storageListEl);
         this.storageTakeItems = msg.items || [];
         this.storageTakeSel = -1;
+        this.storageTakePage = 0;
         // 热区按钮（背景 385 已画正常态：箭头/买入/关闭；img 为按下态）
         const mkBtn = (idx, x, y, w, h, cb) => {
             const b = document.createElement('div');
@@ -5161,9 +5505,23 @@ export class PlayScene extends Scene {
             });
             panel.appendChild(b);
         };
+        // 翻页热区与商店列表同位（用户 2026-11-28 item 13：仓库物品超 10 件溢出，
+        // 原版 Dialog 同样有上下箭头翻页，此处对齐 buy 面板口径）
+        mkBtn(388, 43, 175, 24, 24, () => this._storagePageTurn(-9));
+        mkBtn(387, 90, 175, 24, 24, () => this._storagePageTurn(9));
         mkBtn(386, 215, 171, 44, 16, () => this._confirmStorageTake());
         mkBtn(64, 291, 0, 16, 23, () => this._closeShopPanel());
         gui.appendChild(panel);
+        this._renderStorageTakeList();
+    }
+
+    _storagePageTurn(delta) {
+        const max = 10;
+        const np = (this.storageTakePage || 0) + delta;
+        if (np < 0) return;
+        if (np >= (this.storageTakeItems || []).length) return;
+        this.storageTakePage = np;
+        // 选中项若不在新页可见范围，保持数据不丢但不高亮（与 shop 页一致行为）
         this._renderStorageTakeList();
     }
 
@@ -5171,15 +5529,19 @@ export class PlayScene extends Scene {
         if (!this.storageListEl) return;
         this.storageListEl.innerHTML = '';
         const items = this.storageTakeItems || [];
-        for (let i = 0; i < items.length; i++) {
-            const it = items[i];
-            const sel = i === this.storageTakeSel;
+        const max = 10;
+        const start = this.storageTakePage || 0;
+        for (let i = 0; i < max; i++) {
+            const idx = start + i;
+            if (idx >= items.length) break;
+            const it = items[idx];
+            const sel = idx === this.storageTakeSel;
             const row = document.createElement('div');
             row.style.cssText = `position:relative;height:13px;cursor:pointer;color:${sel ? '#ff4444' : '#fff'};`;
             row.innerHTML = `<span style="position:absolute;left:0;">${sel ? '▶' : ''}${it.name}</span>`
                 + `<span style="position:absolute;left:143px;">${Math.round((it.durability || 0) / 1000)}/${Math.round((it.durabilityMax || 0) / 1000)}</span>`;
             row.dataset.sfx = String(SFX.buttonGlass);
-            row.addEventListener('click', () => { this.storageTakeSel = i; this._renderStorageTakeList(); });
+            row.addEventListener('click', () => { this.storageTakeSel = idx; this._renderStorageTakeList(); });
             this.storageListEl.appendChild(row);
         }
     }
@@ -5355,10 +5717,14 @@ export class PlayScene extends Scene {
                 e._action = 'death';
                 e._dieUntil = 0;
             }
-            // 移动停止超时回站立（所有实体：连续移动动画循环，停止后归位 stand）
+            // 移动停止超时回站立（所有实体：连续移动动画循环，停止后归位 stand）。
+            // item 5：余量跟该实体本步插值时长走——远端玩家跑一步 360ms，
+            // 固定 600ms 只留 240ms 网络容差，丢包/抖动一步就误切站姿再切回，
+            // 看起来「有时看着不动」。改 步长+260ms。
             const stillScrolling = (e.id === this.self.id) && selfCatchingUp;
+            const stopTimeout = (e._stepDur || WALK_INTERVAL) + 260;
             if (!stillScrolling && (e._action === 'walk' || e._action === 'run')
-                && (now - (e._lastMoveAt || 0)) > 600) {
+                && (now - (e._lastMoveAt || 0)) > stopTimeout) {
                 e._action = 'stand';
             }
             // 挂起的原地动作/转向：画面站定（或超时）后补播（§126，含 §114 施法排队）
@@ -5380,7 +5746,7 @@ export class PlayScene extends Scene {
                 oy = (this._viewY - e.y) * 32;
             } else if (e._moveAt != null && e._fromX != null) {
                 // 怪物/NPC 移动过渡：从旧格滑到新格（时长对齐 walk 动画周期）
-                const t = (now - e._moveAt) / MONSTER_MOVE_DUR;
+                const t = (now - e._moveAt) / (e._stepDur || MONSTER_MOVE_DUR);
                 if (t < 1) {
                     ox = (e._fromX - e.x) * 48 * (1 - t);
                     oy = (e._fromY - e.y) * 32 * (1 - t);
@@ -5675,7 +6041,7 @@ export class PlayScene extends Scene {
                 ox = (this._viewX - e.x) * 48;
                 oy = (this._viewY - e.y) * 32;
             } else if (e._moveAt != null && e._fromX != null) {
-                const t = (now - e._moveAt) / MONSTER_MOVE_DUR;
+                const t = (now - e._moveAt) / (e._stepDur || MONSTER_MOVE_DUR);
                 if (t < 1) {
                     ox = (e._fromX - e.x) * 48 * (1 - t);
                     oy = (e._fromY - e.y) * 32 * (1 - t);
@@ -5699,7 +6065,7 @@ export class PlayScene extends Scene {
                 ox = (this._viewX - e.x) * 48;
                 oy = (this._viewY - e.y) * 32;
             } else if (e._moveAt != null && e._fromX != null) {
-                const t = (now - e._moveAt) / MONSTER_MOVE_DUR;
+                const t = (now - e._moveAt) / (e._stepDur || MONSTER_MOVE_DUR);
                 if (t < 1) {
                     ox = (e._fromX - e.x) * 48 * (1 - t);
                     oy = (e._fromY - e.y) * 32 * (1 - t);
@@ -5724,7 +6090,7 @@ export class PlayScene extends Scene {
                 ox = (this._viewX - e.x) * 48;
                 oy = (this._viewY - e.y) * 32;
             } else if (e._moveAt != null && e._fromX != null) {
-                const t = (now - e._moveAt) / MONSTER_MOVE_DUR;
+                const t = (now - e._moveAt) / (e._stepDur || MONSTER_MOVE_DUR);
                 if (t < 1) {
                     ox = (e._fromX - e.x) * 48 * (1 - t);
                     oy = (e._fromY - e.y) * 32 * (1 - t);
@@ -6099,6 +6465,7 @@ export class PlayScene extends Scene {
         this.storageListEl = null;  // 仓库取回列表容器
         this.storageTakeItems = null;   // 取回列表数据（选中行才发 storageTake）
         this.storageTakeSel = -1;
+        this.storageTakePage = 0;
         this.shopGoldEl = null;
         this.shopSellItem = null;
         this.pickedItem = null;
