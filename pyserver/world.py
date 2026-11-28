@@ -278,13 +278,23 @@ def filter_show_name(name: str) -> str:
     return name
 
 
-# 0版精英（用户 2026-11-27）：掉落表被 scripts/bake_rare_mob_drops.py 按
-# rareMob.dropMult ×10 烘焙过的稀有怪（模板名，含尾部「0」——显示名会被
-# FilterShowName 截成基名，前端无法自行分辨，必须服务端下发 rare 标记）。
-# 与 BAKE_MAP 键保持同步；改名/换怪要两边一起改。
+# 黄圈精英（用户 2026-11-27 设立，2026-11-29 定名+扩充）：掉落表已按基名 ×10
+# 烘焙（或本服自定义高爆表）的稀有怪。显示名会被 FilterShowName 截成基名
+# （骷髅战将0→显示「骷髅战将」），前端无法自行分辨，必须服务端下发 rare 标记
+# 画脚下金色光环。**与程序 5% 精英掷骰（绿圈）互斥**——_is_rare_variant 把
+# 名单和「X0 系」一并排除在精英加成外，防止 10×5 叠乘。
+# 名单与 bake_rare_mob_drops.py BAKE_MAP 保持同步（骷髅精灵是 176/本服自定义
+# 高爆表例外，不走烘焙脚本）；改名/换怪要两边一起改。
 RARE_MOBS = frozenset({
     "骷髅0", "骷髅战士0", "掷斧骷髅0",
     "僵尸10", "僵尸20", "僵尸30", "僵尸40", "僵尸50",
+    # 骷髅战将0（用户 2026-11-29）：MonItems 已重写为骷髅战将 ×10（ce60adc），
+    # 同属黄圈体系；cc4c70b 当时漏加（名字不在表里，黄圈从未在它身上亮过）。
+    "骷髅战将0",
+    # 骷髅精灵（用户 2026-11-29 核实）：176 原表自带强效太阳水×2+1/1×3 等
+    # 高爆行，本服按「boneelite」自定义重写（10 行强效太阳水/1/1、2 本技能书
+    # 等），掉落口径与 0 版同级 → 黄圈标记。
+    "骷髅精灵",
 })
 
 
@@ -1033,7 +1043,9 @@ class Monster(Actor):
     butch_count: int = 0
     skeleton: bool = False
     # 精英怪（用户 2026-11-23 新增，原版无此机制）：天然刷怪按 elite.rate 概率
-    # 生成，HP/DC/经验按配置倍率加成，名字绿色+「精英」前缀（前端按此字段着色）。
+    # 生成，HP/DC/经验按配置倍率加成。2026-11-29 定稿口径：绿圈精英——脚下
+    # 绿色光环+绿名，**名字不带任何前缀**；与黄圈精英（RARE_MOBS，数据层
+    # ×10 烘焙）互斥，0版/名单怪不参与本掷骰（_spawn_monster）。
     elite: bool = False
     # 0版精英（用户 2026-11-27）：模板名以「0」结尾的稀有怪（骷髅0/僵尸10 等 8 只，
     # 掉落表已被 bake_rare_mob_drops.py ×10 烘焙）。纯数据层方案：不改属性、不改
@@ -1113,12 +1125,13 @@ class Monster(Actor):
         # 骨架帧（Actor.pas:2124 GetDefaultFrame 骷髅走 ActDeath.start 不带方向），
         # 否则玩家走远再回来尸体「变回」未挖状态——挖过肉的尸体重复可挖。
         o["skeleton"] = bool(self.skeleton)
-        # 精英怪（用户 2026-11-23）：前端据此把名字染绿 + 加「精英」前缀。
+        # 绿圈精英（用户 2026-11-23）：前端据此把名字染绿 + 画脚下绿色光环
+        # （2026-11-29 起不再加「精英·」前缀）。
         o["elite"] = bool(self.elite)
-        # 0版精英（用户 2026-11-27）：按模板名判定（掉落表已 ×10 烘焙的 8 只），
+        # 黄圈精英（用户 2026-11-27）：RARE_MOBS 名单（0版烘焙系 + 骷髅精灵），
         # 不改名字不改属性，前端画脚下金色光环。构造点多（spawn/respawn/GM 刷怪），
-        # 在出口判定比逐处设字段可靠——名字即身份，烘焙映射（bake_rare_mob_drops
-        # .py BAKE_MAP）改了这里要同步改。
+        # 在出口判定比逐处设字段可靠——名字即身份，名单（上方 RARE_MOBS）改了
+        # 要同步核对 bake_rare_mob_drops.py BAKE_MAP。
         o["rare"] = self.name in RARE_MOBS
         return o
 
@@ -1480,6 +1493,16 @@ class GameWorld(WorldExtra):
                 return x, y
         return None
 
+    def _is_rare_variant(self, name: str) -> bool:
+        """黄圈高爆怪判定（用户 2026-11-29）：RARE_MOBS 名单，或「名以 0 结尾
+        且去掉尾 0 后的基名存在怪物模板」（骷髅战将0→骷髅战将、僵尸10→僵尸1、
+        祖玛卫士00→祖玛卫士0）。这类怪 MonItems 已按 ×10 烘焙（或本服自定义
+        高爆表），不得再叠加程序侧 5% 精英（否则 10×5=50 倍、周末再 ×2=100 倍，
+        正是玩家反馈「比 10 倍感觉高很多」的根因）。"""
+        if name in RARE_MOBS:
+            return True
+        return name.endswith("0") and (name[:-1] in self.monster_templates)
+
     def _spawn_monster(self, game_map: GameMap, t, x: int, y: int,
                        respawn_interval_ms: int = 0, allow_elite: bool = True,
                        spawn_area: int = 0) -> Monster:
@@ -1487,8 +1510,14 @@ class GameWorld(WorldExtra):
         # 精英怪（用户 2026-11-23 新增，原版无）：天然刷怪按 elite.rate 掷骰。
         # 只作用于「有战斗力的怪」——血量<=0 / 经验<=0 的摆设怪（练功师等）
         # 变精英毫无意义，还会污染 HUD，直接跳过。
+        # 0版稀有怪（用户 2026-11-29）：掉落表已按 ×10 烘焙（或 176 原表自带
+        # 高爆），若再中 5% 精英会被 elite.dropMult 叠乘（10×5=50 倍，周末
+        # 活动再 ×2=100 倍），爆率口径彻底失真。0版怪一律不参与精英掷骰——
+        # 判定「名以 0 结尾且去 0 基名存在模板」（骷髅战将0→骷髅战将、
+        # 僵尸10→僵尸1），比逐名列举可靠。
         elite = bool(allow_elite and cfg and getattr(cfg, "elite_rate", 0) > 0
                      and t.hp > 0 and t.exp > 0
+                     and not self._is_rare_variant(t.name)
                      and random.random() < float(cfg.elite_rate))
         hp = t.hp
         exp = t.exp

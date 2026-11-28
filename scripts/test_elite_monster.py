@@ -34,10 +34,12 @@ def check(name, cond, detail=""):
 
 def make_fake(config):
     """最小 world 桩：只实现 _spawn_monster 依赖的方法。"""
-    fw = SimpleNamespace(config=config, _next_id=1000, added=[])
+    fw = SimpleNamespace(config=config, _next_id=1000, added=[],
+                         monster_templates={"骷髅战将": object(), "僵尸1": object()})
     fw.new_id = lambda: (setattr(fw, "_next_id", fw._next_id + 1) or fw._next_id)
     fw.add_actor = lambda m, gm=None: fw.added.append(m)
     fw._init_race_traits = world_mod.GameWorld._init_race_traits
+    fw._is_rare_variant = lambda name: world_mod.GameWorld._is_rare_variant(fw, name)
     return fw
 
 
@@ -137,6 +139,22 @@ check(f"精英爆率约为基础×5（{base} vs {el}）",
       base > 0 and abs(el - 5 * base) < 400, f"base={base} elite={el}")
 boosted = drop_count(replace(cfg, elite_drop_mult=1.0), elite=True)
 check("dropMult=1 时精英与普通一致", abs(boosted - base) < 80, f"{boosted} vs {base}")
+
+print("\n[7] 黄圈稀有怪与绿圈精英互斥（用户 2026-11-29：防 10×5 叠乘）")
+t0 = MonsterTemplate(name="骷髅战将0", race=12, raceImg=18, appr=18, level=30,
+                     exp=100, hp=200, mp=0, dc=5, maxDc=10)
+m = spawn(cfg_always, t0)
+check("X0 系稀有怪不参与精英掷骰", m.elite is False)
+check("HP 未被精英加成", m.max_hp == 200, str(m.max_hp))
+t10 = MonsterTemplate(name="僵尸10", race=12, raceImg=18, appr=18, level=30,
+                      exp=100, hp=200, mp=0, dc=5, maxDc=10)
+check("僵尸10 同样排除（基名僵尸1在模板表）",
+      spawn(cfg_always, t10).elite is False)
+t_spirit = MonsterTemplate(name="骷髅精灵", race=12, raceImg=18, appr=18, level=30,
+                           exp=100, hp=200, mp=0, dc=5, maxDc=10)
+check("名单内骷髅精灵排除（不以0结尾,走 RARE_MOBS）",
+      spawn(cfg_always, t_spirit).elite is False)
+check("普通怪不受影响仍可变精英", spawn(cfg_always, t).elite is True)
 
 print(f"\n结果: {P} PASS / {F} FAIL")
 sys.exit(1 if F else 0)

@@ -67,7 +67,7 @@ function check(name, cond, detail = '') {
     const elite = { ...baseMonster, elite: true };
     const { texts } = capture(elite, 'original');
     const name = texts.find(t => t.text.includes('稻草人'));
-    check('原版·精英怪名字带前缀', name && name.text.startsWith('精英·'), name?.text);
+    check('原版·精英怪名字无前缀（2026-11-29 改口径：绿圈不带「精英·」）', name && name.text === '稻草人', name?.text);
     check('原版·精英怪名字绿色', name && name.fill === '#5ef08a', name?.fill);
 }
 {

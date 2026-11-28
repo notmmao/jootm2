@@ -1,9 +1,13 @@
 # -*- coding: utf-8 -*-
-"""0版精英怪数据层烘焙回归（程序侧零改动的验证）。
+"""0版精英怪（黄圈）数据层+标记回归（Python 3.10）。
 
-设计原则（用户 2026-11-27 三轮拍板定稿）：×10 爆率**只写在 MonItems txt
-数据层**（概率分母÷10，封顶 1/1），程序侧不做任何 rare 特判——
-0版怪在程序眼里与普通怪完全一样。
+设计原则（用户 2026-11-27 定、2026-11-29 补互斥）：
+- ×10 爆率**只写在 MonItems txt 数据层**（概率分母÷10，封顶 1/1），
+  程序不改任何掉落倍率——黄圈怪在掉落计算里与普通怪一样。
+- 程序侧只做两件事：① brief_json 按 RARE_MOBS 名单下发 rare 标记，
+  前端画脚下金色光环；② _is_rare_variant 把黄圈怪排除出 5% 精英
+  掷骰（防 elite.dropMult 叠乘 10×50=50 倍，即 item18 根因）。
+- 绿圈 = 程序 5% 精英（test_elite_monster.py 覆盖），两圈互斥。
 
 运行: D:/Python310/python.exe scripts/test_rare_mob.py
 """
@@ -52,7 +56,7 @@ for r, b in (("白野猪", "白野猪0"), ("红野猪0", "红野猪"), ("黑野�
              ("黑锷蜘蛛0", "黑锷蜘蛛"), ("黑色恶蛆0", "黑色恶蛆")):
     check(f"txt {r} 保持原表(≠{b},待filter换表)", KEY(t.get(r, [])) != KEY(t.get(b, [])))
 
-# ---- 2) 程序侧零改动：无 rare_mob 模块、无 rareMob 配置、Monster 无 rare 字段 ----
+# ---- 2) 程序侧仅标记+互斥，不改掉落：无 rare_mob 模块、无 rareMob 配置、无 rare 属性字段 ----
 import pyserver.config as cfg_mod
 check("pyserver 无 rare_mob 模块", not (ROOT / "pyserver" / "rare_mob.py").exists())
 check("config DEFAULTS 无 rareMob.*", not any(str(k).startswith("rareMob") for k in cfg_mod.DEFAULTS))
@@ -61,17 +65,35 @@ from pyserver.config import load
 c2 = load()
 check("config 实例无 rare_mob_drop_mult", not hasattr(c2, "rare_mob_drop_mult"))
 
-from pyserver.world import Monster
+from pyserver.world import Monster, RARE_MOBS, GameWorld
 m = Monster(id=1, name="骷髅0", x=0, y=0, dir=4, hp=10, max_hp=10, mp=0, max_mp=0,
             level=1, race=1, race_img=1, appr=1, template=None, spawn_x=0, spawn_y=0)
-check("Monster 无 rare 字段", not hasattr(m, "rare"))
+check("Monster 无 rare 实例字段（出口按名单判定）", "rare" not in m.__dataclass_fields__)
 b = m.brief_json()
-check("brief_json 不下发 rare（保留 elite）", "rare" not in b and "elite" in b)
+check("brief_json 下发 rare=True 且保留 elite",
+      b.get("rare") is True and "elite" in b)
+m2 = Monster(id=2, name="稻草人", x=0, y=0, dir=4, hp=10, max_hp=10, mp=0, max_mp=0,
+             level=1, race=1, race_img=1, appr=1, template=None, spawn_x=0, spawn_y=0)
+check("普通怪 brief_json rare=False", m2.brief_json().get("rare") is False)
 
-# 前端无 rare 残留
-for f in ("frontend/map/MapActor.mjs", "frontend/scene/PlayScene.mjs"):
-    text = (ROOT / f).read_text(encoding="utf-8")
-    check(f"{f} 无 rare 残留", "e.rare" not in text and "rare:" not in text)
+# 2026-11-29 新增名单成员（骷髅战将0 补录、骷髅精灵自定义高爆）
+check("RARE_MOBS 含骷髅战将0/骷髅精灵",
+      {"骷髅战将0", "骷髅精灵"} <= set(RARE_MOBS))
+
+# _is_rare_variant：名单外但 X0 系且基名有模板 → 也判稀有（防精英叠乘）
+_gw = GameWorld.__new__(GameWorld)
+_gw.monster_templates = {"骷髅战将": object(), "僵尸1": object()}
+check("_is_rare_variant 名单命中", _gw._is_rare_variant("骷髅精灵"))
+check("_is_rare_variant X0 系（基名存在）", _gw._is_rare_variant("僵尸10"))
+check("_is_rare_variant 尾0 基名不存在 → False",
+      not _gw._is_rare_variant("稻草人0"))
+check("_is_rare_variant 普通怪 → False", not _gw._is_rare_variant("稻草人"))
+
+# 前端：rare 画黄圈、elite 画绿圈、精英名无前缀
+amap = (ROOT / "frontend/map/MapActor.mjs").read_text(encoding="utf-8")
+check("MapActor rare 黄圈/elite 绿圈",
+      "e.rare" in amap and "e.elite" in amap and "#ffd24a" in amap and "#3ecf6a" in amap)
+check("MapActor 精英名前无「精英·」拼接", "精英·${" not in amap)
 
 # ---- 3) 高爆黑名单仍为 5 条（骷髅/僵尸系已移出）----
 import json
