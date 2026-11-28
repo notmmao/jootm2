@@ -1696,3 +1696,10 @@ corpse=False，即站立），证明用例有效。`test_corpse_fx.py` 8 PASS �
 - **验证**：`ast.parse` / `node --check` / `git diff --check` 通过；Playwright 实测首页三行初始属性齐全、经验表 101 行折叠展开正常、地图标签 171/244、物品「首饰」109 件。全量重建 EXIT=0。
 - **脚本化重建（用户要求：下次改数据由脚本生成，不靠 AI 改页面）**：新增 `scripts/rebuild_wiki.py`，一条命令串起 `gen_website.py`（数据树/原版公式生成）→ `compress_website.py`（无损调色板压缩）→ `publish.py --name mir2-wiki`；`--skip-existing-maps` 仅同树快速重建可用。`gen_website.py` 的经验表改为从 `world.py` 的 `NEED_EXPS` 字面量用 AST 读取，不再 import `pyserver.world`，避免并行未提交模块阻断重建。坑：批量删除阈值必须写进脚本进程自己的 `os.environ`，只传子进程 env 不生效；压缩清 383 个孤儿文件时会拦截。
 - **提交/发布**：jootm2 `0b3e26a [文档] wiki 脚本化重建与首页职业数据`（仅 4 个 wiki 文件；HANDOFF 因含并行会话 §184 内容未一并提交）。list2 `e2980ae`，550 文件仅 `mir2-wiki/`，线上 16 个抽样页全 200，地址 https://list.notmmao.com/mir2-wiki/ 。
+
+## §186 GM 三件套：传送丢权限修复 + 洗红名 + 大地图直传（2026-11-28）
+- **传送丢 GM 权限根因**（用户反馈「GM 传送后要重登才有权限」）：`changeMap` 快照走 `to_player_json`，此前**不带 gm 字段**，前端 `case 'changeMap'` 里 `this.self = msg.player` 整体替换 → `self.gm` 变 undefined，大地图 Ctrl 传送入口和 GM 辅助菜单全部消失（`send_stats` 一直带 `gm=`，只有登录/换图快照缺，两出口不一致）。修复：`to_player_json` 补 `"gm": self.is_gm`（world.py）。
+- **@洗红 [角色名]**（service.py `_gm_command`）：清 `pk_point`/`pk_decay_at`/`illegal_attack_until`。在线目标：`broadcast_entity_add`（周围名字色红/黄/灰→白）+ `send_stats(nameColor)`（本人实体被 entityAdd 跳过，需 stats 刷）+ `persist` 立即落库；离线目标：只 `save_pk_point(id, 0)` 改库存，下次登录生效；空参数=洗自己。原版无此命令（靠 2 分钟/点在线衰减），属 GM 运营特权。
+- **大地图 GM 直接传送**（PlayScene.mjs）：mousedown 判据 `e.ctrlKey` → `this.self.gm`（平板组合键不可用）。GM 点击=取消导航+发 `@移动 地图 x y`；非 GM 仍走本图 A*。权限仍由服务端 `is_gm` 校验，前端只是入口。提示文案「GM:点击地图直接传送」。GM 辅助菜单快捷分区加「洗自己的红名」按钮与「角色名(空=自己)+洗红名」行。
+- **验证**：test_gm_rescue 新增 §6（洗红在线/离线/自身/不存在角色 + map_snapshot gm 标记）26/26；test_bigmap_nav [3]/[4] 改按 GM/非 GM 断言 19/19（Playwright）；test_pyserver 132/132；test_all_messages 92P/3F 与 HEAD 基线一致（预存失败，非本次引入）。
+- **提交/部署**：7946cd1 `[修复]`、da99bb0 `[逻辑]`、2fd0b7f `[前端]`；deploy_image.sh 一把过，线上 version=2fd0b7f、/api/status 200（部署时 5 真人在线，自动重连）。
