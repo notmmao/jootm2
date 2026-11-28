@@ -744,7 +744,7 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         return None
 
     _GM_HELP = ("GM命令: @移动 [地图] x y  @金 数量  @等级 n  "
-                "@制造 物品名 [数量]  @刷怪 怪名 [数量]  @满  "
+                "@制造 物品名 [数量]  @刷怪 怪名 [数量]  @满  @洗红 [角色名]  "
                 "@托管 [安全|均衡|效率]  "
                 "@离线 grant 角色名 分钟 | @离线 watch [角色名] | @离线 list  "
                 "@解卡 角色名 | @卡死扫描 | @解卡 all  "
@@ -842,6 +842,34 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         if cmd in ("满", "full"):
             p.hp, p.mp = p.max_hp, p.max_mp
             w.send_stats(p)
+            return
+        if cmd in ("洗红", "cleanpk"):
+            # 洗红名：恶意值归零、灰名清除（原版靠在线衰减 DecPkPoint，无此
+            # 命令；此为 GM 特权运营手段）。空参数=洗自己，带角色名=洗目标，
+            # 在线直接清并即时落库，离线改库存（登录时 load_pk_point 生效）。
+            name = args[0] if args else ""
+            target = p if not name else w.player(name)
+            if target is not None:
+                target.pk_point = 0
+                target.pk_decay_at = 0
+                target.illegal_attack_until = 0
+                # 名字颜色（红/黄/灰→白）：周围玩家走 entityAdd（本人实体会被
+                # 前端跳过），本人自己走 stats.nameColor（PlayScene stats 分支）。
+                w.broadcast_entity_add(target)
+                if target.session is not None:
+                    w.send_stats(target, {"nameColor": target.name_color()})
+                    self.persist(target)
+                if target is not p:
+                    w.send_system(target, "[GM] 你的红名已被清除。")
+                w.send_system(p, f"已清除 {target.name} 的红名（恶意值归零）。")
+                return
+            rec = self.db.find_character(name) if name else None
+            if rec is None:
+                w.send_system(p, f"找不到角色 {name}。" if name
+                              else "用法: @洗红 [角色名]（不填=洗自己）")
+                return
+            self.db.save_pk_point(rec["id"], 0)
+            w.send_system(p, f"已清除离线角色 {name} 的红名（下次登录生效）。")
             return
         if cmd in ("托管", "auto", "autopilot"):
             cur = self.autopilot.get(p)
