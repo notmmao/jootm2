@@ -106,10 +106,62 @@ SUPPLY_SELL_FOR_ROOM = True
 # 高价但无商人收的（罕见：任务物品/特殊杂物）不丢——留着进城卖或玩家自己处理。
 # 肉(StdMode 40) 不在此列（交给 _clean_meat 的 MEAT_KEEP 逻辑）。
 SUPPLY_JUNK_MAX_PRICE = 100
-# 错药清理（用户 2026-11-27）：战士不耗蓝→蓝药全卖；法/道红药是保命底牌，
-# 保留 POTILE_KEEP 小量卖掉打怪爆的/买多的剩余，腾格子换金币。
-SUPPLY_KEEP_HP_POTIONS = 4     # 法/道背包至少留几瓶红药
-# 战士的红药保留量：战士靠红吃饭，红药=主消耗品，不该在卖货循环里动。
+# 三职业药水保留线上限（用户 2026-11-27 错药清理 → 2026-11-29 扩到三职业
+# 全类「药水太满也要清，不然捡不了装备」）：各类药超出保留线即视为过剩，
+# 卖货/丢弃两条链路都清到 keep 线；买药封顶也是 keep 线（见 _supply_buy），
+# 同趟进城不会先卖后买亏差价。
+# 旧口径只清「战士蓝药 / 法道 4 瓶以上红药」，战士整包红药、法师整包蓝药
+# 永远不清——满包时宁可停拾取也不动药，装备掉在地上捡不了。现在各类药
+# 超出保留线就清（弱药先出手），卖不掉（商人拒收/无商人）则满包时丢弃。
+#   战士：红=主消耗品留 20（背包 46 的近半，靠红吃饭）；蓝不耗 → 0（全清）。
+#   法师：蓝=输出命脉留 18；红=保命底牌 6（多一个都占格）。
+#   道士：治愈术续航，红蓝各留 10 对半。
+POTION_KEEP = {0: (20, 0), 1: (6, 18), 2: (10, 10)}   # job → (红, 蓝)
+
+
+def potion_keep(job: int) -> tuple[int, int]:
+    """该职业的红/蓝药保留线上限（超出即为可清的过剩药）。"""
+    return POTION_KEEP.get(job, POTION_KEEP[0])
+
+
+def excess_potion_cands(w, p) -> list:
+    """按 ``POTION_KEEP`` 保留线列出全部**过剩**药水，弱药排前。
+
+    返回 [(item, tpl), ...]，已按出手优先级排序（先职业最不在乎的药类，
+    同类先弱药）。卖货/丢弃两条链路共用（口径必须一致，否则一边算过剩
+    一边当物资保着）。count_potions 各类超出 keep 多少瓶即列多少瓶。
+    """
+    hp_keep, mp_keep = potion_keep(p.job)
+    hp_have, mp_have = count_potions(w, p)
+    hp_pool, mp_pool = [], []      # (回复量小=先出手, item, tpl)
+    for it in p.bag:
+        t = w.item_templates.get(int(it.get("index", 0)))
+        if t is None or t.stdMode != 0:
+            continue
+        if t.acMin > 0:
+            hp_pool.append((t.acMin, it, t))
+        if t.macMin > 0:
+            mp_pool.append((t.macMin, it, t))
+    hp_pool.sort(key=lambda c: c[0])
+    mp_pool.sort(key=lambda c: c[0])
+    # 过剩部分 = 每类从弱端起数 (have - keep) 瓶
+    hp_excess = hp_pool[:max(0, len(hp_pool) - hp_keep)]
+    mp_excess = mp_pool[:max(0, len(mp_pool) - mp_keep)]
+    # 药类出手优先级：战士蓝最无用、法师红冗余 → prio 小先丢
+    job_hp_prio = {1: 0, 2: 1, 0: 2}[p.job]
+    job_mp_prio = 0 if p.job == 0 else 1
+    merged = [(job_hp_prio, w_, it, t) for w_, it, t in hp_excess] \
+        + [(job_mp_prio, w_, it, t) for w_, it, t in mp_excess]
+    merged.sort(key=lambda c: (c[0], c[1]))
+    return [(it, t) for _, _, it, t in merged]
+
+
+def pick_excess_potion(w, p, skip_mi=frozenset()) -> tuple | None:
+    """过剩药水挑第一件可出手的（makeIndex 不在 ``skip_mi`` 黑名单）。"""
+    for it, t in excess_potion_cands(w, p):
+        if int(it.get("makeIndex", 0)) not in skip_mi:
+            return it, t
+    return None
 
 
 def supply_gate_route(gates_by_src: dict, src_map: str,
@@ -415,14 +467,19 @@ class OfflinePilot(AutoPilot):
         不绕过校验），一次一件、间隔 2s，避免 100ms tick 内刷屏清包。
 
         保护名单：高价物品（> 阈值——那是玩家的钱，留着进城卖或玩家自己
-        处理）、药品/卷轴/符（补给物资）、肉（交给 _clean_meat 的
-        MEAT_KEEP 逻辑）、正在修理流程中的装备（maint_mi）。
+        处理）、卷轴/符（补给物资）、保留线内的药水（用户 2026-11-29：
+        超出 POTION_KEEP 的过剩药水可丢，keep 线内保住）、肉（交给
+        _clean_meat 的 MEAT_KEEP 逻辑）、正在修理流程中的装备（maint_mi）。
         """
         if now - self.last_clean_at < CLEAN_INTERVAL_MS:
             return
         # 修理流程进行中绝不清包：待修装备正躺在背包里
         if self.maint_stage or (self.maint_slot >= 0 and self.maint_mi):
             return
+        # 过剩药水集合先算好（弱药排前），与低价垃圾共用一次一件的节奏；
+        # keep 线内的药水绝不白丢——那是补给刚买的保命物资。
+        excess = {int(it.get("makeIndex", 0)): (it, t)
+                  for it, t in excess_potion_cands(w, p)}
         for it in list(p.bag):
             t = w.item_templates.get(int(it.get("index", 0)))
             if t is None:
@@ -430,16 +487,32 @@ class OfflinePilot(AutoPilot):
             mi = int(it.get("makeIndex", 0))
             if mi not in self.supply_unsellable or mi == self.maint_mi:
                 continue
-            if t.stdMode in (0, 3, 25, 40, 4, 41) or t.price > SUPPLY_JUNK_MAX_PRICE:
-                continue          # 药/卷轴/符/肉/技能书是物资；高价货不丢
+            if t.stdMode in (3, 25, 40, 4, 41) or t.price > SUPPLY_JUNK_MAX_PRICE:
+                continue          # 卷轴/符/肉/技能书是物资；高价货不丢
+            if t.stdMode == 0 and mi not in excess:
+                continue          # 药水只丢超出三职业保留线的过剩部分
             self.last_clean_at = now
             self.junk_dropped = True
             srv._drop(p.session, {"type": "drop", "makeIndex": mi})
-            self.set_status(f"背包已满 · 丢弃垃圾 {t.name}", now, force=True)
+            self.set_status(f"背包已满 · 丢弃{'过剩药水' if t.stdMode == 0 else '垃圾'} {t.name}", now, force=True)
             self.manager._log_event(self, p, "junk_drop", name=t.name,
                                     price=t.price, gold=p.gold,
                                     bag=len(p.bag))
             return                 # 一次一件，下个 CLEAN_INTERVAL 再评估
+        # 黑名单里没有可丢的低价垃圾 → 丢过剩药水（用户 2026-11-29：药水
+        # 太满也要腾格捡装备）。注意过剩药通常商人肯收、走的是卖货循环，
+        # 只有卖不动（商人不在/没钱收）才会漏到这里。
+        for mi, (it, t) in excess.items():
+            if mi == self.maint_mi:
+                continue
+            self.last_clean_at = now
+            self.junk_dropped = True
+            srv._drop(p.session, {"type": "drop", "makeIndex": mi})
+            self.set_status(f"背包已满 · 丢弃过剩药水 {t.name}", now, force=True)
+            self.manager._log_event(self, p, "junk_drop", name=t.name,
+                                    price=t.price, gold=p.gold,
+                                    bag=len(p.bag))
+            return
         self.junk_dropped = False
 
     def _clean_meat(self, srv, w, p, now: int) -> None:
@@ -492,15 +565,22 @@ class OfflinePilot(AutoPilot):
             why = "背包将满"
         elif p.level >= SUPPLY_POTION_MIN_LEVEL:
             hp, mp = count_potions(w, p)
-            # 药水不足提前补（用户 2026-11-27）：喝光才进城太晚——回城路上
-            # 可能就断药了。触发线取目标量一半（60 分钟计划→12 瓶目标→
-            # 剩 6 瓶就提前补），随剩余修炼时长自适应。
+            # 药水不足提前补（用户 2026-11-27，2026-11-29 触发线改挂
+            # POTION_KEEP）：喝光才进城太晚——回城路上可能就断药了。
+            # 触发线 = 该职业该类药的保留线一半（买货封顶就是保留线，
+            # 若沿用旧的时长估计一半会出现「补满仍低于触发线」的每 10s
+            # 无限进城死循环——法师红 keep 6 < 旧阈值 12 即中招）。
             # 法/道任一类见底都算（蓝是输出、红是保命）；战士只看红。
-            threshold = max(2, self._supply_potion_target() // 2)
+            # 触发线 = min(时长目标, keep) // 2：买货封顶就是 min(est,keep)，
+            # 触发线必须不高于它，否则短会话（est<keep）补满仍触发 → 死循环。
+            hp_keep, mp_keep = potion_keep(p.job)
+            est = self._supply_potion_target()
+            hp_trig = max(2, min(est, hp_keep) // 2)
+            mp_trig = max(2, min(est, mp_keep) // 2)
             if p.job in (1, 2):
-                if hp == 0 or mp == 0 or hp < threshold or mp < threshold:
+                if hp == 0 or mp == 0 or hp < hp_trig or (mp_keep and mp < mp_trig):
                     why = "药水不足"
-            elif hp < threshold:
+            elif hp < hp_trig:
                 why = "药水不足"
         if not why:
             # 身上的武器/衣服磨到阈值以下也该补给一次（否则只有「背包满/药尽」
@@ -827,33 +907,23 @@ class OfflinePilot(AutoPilot):
         AutoPilot._ensure_equipment(self, srv, w, p, now)
 
     def _wrong_potion_to_sell(self, w, p):
-        """错药清理（用户 2026-11-27）：挑一件该卖的药，返回 (item, tpl) 或 None。
+        """过剩药水清理（用户 2026-11-27 设立，2026-11-29 扩到三职业全类）：
+        挑一件超出 ``POTION_KEEP`` 保留线的药水去卖，返回 (item, tpl) 或 None。
 
-        * **战士**（job 0）：蓝药全卖——战士不耗蓝，蓝药纯占格；打怪爆的/
-          早期买错的一律清掉换金币。
-        * **法师/道士**（job 1/2）：红药保留 ``SUPPLY_KEEP_HP_POTIONS`` 瓶
-          保命，多余的全卖——红药是底牌不能清光，但整包红药（打怪爆的+
-          新手城买的）既占格又压死蓝药采购空间。
+        * **战士**（job 0）：蓝药保留线 0 → 全卖（不耗蓝）；红药留 20，
+          打怪爆多了也照样清——旧口径红药完全不动，战士捡一堆小蓝+爆的
+          红照样满包捡不了装备。
+        * **法师**（job 1）：红药超 6 瓶、蓝药超 18 瓶的部分逐瓶卖。
+        * **道士**（job 2）：红蓝各超 10 瓶的部分卖。
 
-        只在补给卖货阶段调用（人在商人旁/进城路上），一次选一件，配合
-        SUPPLY_ACT_MS 节拍逐瓶走协议，与卖杂物同一套寻路/交易链路。
-        金创药(小量) 这类 acMin>0 / 魔法药 macMin>0 的判定与 count_potions
-        一致（StdMode 0 分桶）。
+        同类先卖**弱药**（回复量小的），把强药留在身上。只在补给卖货
+        阶段调用（人在商人旁/进城路上），一次选一件，配合 SUPPLY_ACT_MS
+        节拍逐瓶走协议，与卖杂物同一套寻路/交易链路。买药目标与触发线
+        引用同一张表（见 _supply_buy / _supply_check_trigger），卖到 keep
+        线、买到 keep 线，不会同趟先卖后买亏差价。
         """
-        hp_have, mp_have = count_potions(w, p)
-        for it in p.bag:
-            t = w.item_templates.get(int(it.get("index", 0)))
-            if t is None or t.stdMode != 0:
-                continue
-            mi = int(it.get("makeIndex", 0))
-            if mi in self.supply_unsellable:
-                continue
-            if p.job == 0 and t.macMin > 0:
-                return it, t          # 战士：蓝药全卖
-            if p.job in (1, 2) and t.acMin > 0 and hp_have > SUPPLY_KEEP_HP_POTIONS:
-                hp_have -= 1          # 法/道：超出保留线的红药逐瓶卖
-                return it, t
-        return None
+        exc = pick_excess_potion(w, p, skip_mi=self.supply_unsellable)
+        return exc
 
     def _supply_sell(self, srv, w, p, now: int) -> None:
         """逐个卖掉肉（StdMode 40）与杂物；卖空转买药。
@@ -867,8 +937,9 @@ class OfflinePilot(AutoPilot):
         * **就地顺手卖**（锚点图）：维持旧口径 price≤100，不为高价货
           绕远（补给占时是挂机头号敌人，实测曾占 74%）。
 
-        药(StdMode 0) 的处置走错药清理（用户 2026-11-27）：战士蓝药全卖
-        （不耗蓝）；法/道红药保留 ``SUPPLY_KEEP_HP_POTIONS`` 瓶卖多余。
+        药(StdMode 0) 的处置走过剩药水清理（用户 2026-11-27 设立，
+        2026-11-29 扩到三职业）：各类药超出 ``POTION_KEEP`` 保留线的部分
+        逐瓶卖（弱药先出手），keep 线内保住——战士蓝 keep=0 等于全卖。
         卷轴(3)/符(25) 两种口径下都绝不卖（补给物资）。
         """
         # 已经脱下的装备必须**优先**修完穿回：这时它躺在背包里，若继续走卖货
@@ -1402,25 +1473,27 @@ class OfflinePilot(AutoPilot):
         return offers
 
     def _supply_buy(self, srv, w, p, now: int) -> None:
-        """按职业口径补药到目标（用户 2026-11-27 药水不足自动补药）：
+        """按职业口径补药（用户 2026-11-27 设立，2026-11-29 统一到 POTION_KEEP）：
 
-        * **战士**：红药补到 target（红=唯一消耗品，满额）；
-        * **法师/道士**：蓝药（输出药）补到 target；红药（保命药）只补到
-          ``SUPPLY_KEEP_HP_POTIONS`` 保命线——整包红药既占格又压死蓝药
-          采购空间，挂机打怪主要耗蓝。
+        各类药的**买入封顶 = min(按时长粗估的目标, 该职业保留线)**——保留线
+        同时是卖货下限与买货上限，进城一趟不会先卖后买亏差价。战士蓝药
+        keep=0 → 永不回购；法/道红药只补到保命线（6/10），蓝是主消耗补到
+        时长目标与 keep 的较小值。
 
         金币不够一瓶 → 熔断计失败。
         """
-        want_mp = p.job in (1, 2)
+        hp_keep, mp_keep = potion_keep(p.job)
+        want_mp = mp_keep > 0
         offers = self._supply_potion_offers(srv, w, p, want_mp)
         hp_offers = [o for o in offers if o[2].acMin > 0]
         mp_offers = [o for o in offers if want_mp and o[2].macMin > 0]
         hp_have, mp_have = count_potions(w, p)
-        target = self._supply_potion_target()
-        hp_target = (SUPPLY_KEEP_HP_POTIONS if want_mp else target)
-        if mp_have < target and mp_offers:
+        est = self._supply_potion_target()
+        hp_target = min(est, hp_keep) if hp_keep > 0 else 0
+        mp_target = min(est, mp_keep) if want_mp else 0
+        if mp_have < mp_target and mp_offers:
             offer = self._supply_pick_offer(w, p, mp_offers)
-            if self._supply_buy_once(srv, w, p, now, offer, target - mp_have):
+            if self._supply_buy_once(srv, w, p, now, offer, mp_target - mp_have):
                 return
         if hp_have < hp_target and hp_offers:
             offer = self._supply_pick_offer(w, p, hp_offers)
