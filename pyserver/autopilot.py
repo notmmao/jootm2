@@ -547,6 +547,7 @@ MAINT_REPAIR_DURA_PCT = 50       # 耐久低于上限该比例才修（与离线
 
 MAINT_SELL = "sell"
 MAINT_REPAIR = "repair"
+MAINT_CLEAN = "clean"          # 「清理背包」模式的唯一阶段（item 4）
 
 
 @dataclass(slots=True)
@@ -572,10 +573,12 @@ class MaintenanceFlow:
     """
     started_at: int
     stage: str = MAINT_SELL
+    mode: str = "maint"          # "maint"=卖肉+修装备；"clean"=清理背包（item 4）
     npc_id: int = 0
     leg_try: int = 0
     last_act_at: int = 0
     sold: int = 0
+    dropped: int = 0
     repaired: int = 0
     skipped: int = 0             # 没有可修商人的件数（状态文案用）
     r_slot: int = -1             # 当前修理槽（-1 = 没有进行中的件）
@@ -590,6 +593,9 @@ class MaintenanceFlow:
         if now - self.started_at > MAINT_TOTAL_TIMEOUT_MS:
             self._finish(drv, srv, w, p, now, "维护超时，提前收尾")
             return
+        if self.mode == "clean":
+            self._clean_step(drv, srv, w, p, now)
+            return
         if self.r_off or self.r_slot >= 0:
             self._repair_step(drv, srv, w, p, now)
             return
@@ -597,6 +603,86 @@ class MaintenanceFlow:
             self._sell_step(drv, srv, w, p, now)
         else:
             self._repair_pick(drv, srv, w, p, now)
+
+    # ---- 清理背包（用户 2026-11-28 item 4：照搬离线挂机 _supply_sell /
+    # _drop_junk_when_full 的判定口径，但只在**当前地图**就地交易，不跨图）----
+    def _clean_step(self, drv, srv, w, p, now: int) -> None:
+        from .afk import (SUPPLY_JUNK_MAX_PRICE, SUPPLY_KEEP_HP_POTIONS,
+                          SUPPLY_SELL_MAX_PRICE, count_potions)
+        # 1) 错药优先（战士蓝药全卖；法/道红药保留 4 瓶卖多余）
+        hp_have = count_potions(w, p)[0]
+        cand = cand_t = None
+        reason = ""
+        for it in p.bag:
+            t = w.item_templates.get(int(it.get("index", 0)))
+            if t is None or t.stdMode != 0:
+                continue
+            mi = int(it.get("makeIndex", 0))
+            if mi in self.unsellable:
+                continue
+            if p.job == 0 and t.macMin > 0:
+                cand, cand_t, reason = it, t, "蓝药"
+                break
+            if p.job in (1, 2) and t.acMin > 0 and hp_have > SUPPLY_KEEP_HP_POTIONS:
+                cand, cand_t, reason = it, t, "多余红药"
+                break
+        # 2) 肉 3) 低价杂物（口径同锚点图就地卖：price≤100 才卖，
+        #    药/卷轴/符保护；「专程进城全清」不适用于在线就地清理）
+        if cand is None:
+            for it in p.bag:
+                t = w.item_templates.get(int(it.get("index", 0)))
+                if t is None:
+                    continue
+                mi = int(it.get("makeIndex", 0))
+                if mi in self.unsellable:
+                    continue
+                if t.stdMode == 40:
+                    cand, cand_t, reason = it, t, "肉"
+                    break
+                if (t.stdMode not in (0, 3, 25)
+                        and t.price <= SUPPLY_SELL_MAX_PRICE):
+                    cand, cand_t, reason = it, t, getattr(t, "name", t.stdMode)
+                    break
+        if cand is not None:
+            npc = self._buy_back_npc(srv, w, p, cand_t, cand)
+            if npc is None:
+                self.unsellable.add(int(cand.get("makeIndex", 0)))
+                return
+            self.npc_id = npc.id
+            if max(abs(p.x - npc.x), abs(p.y - npc.y)) > 12:
+                if not self._walk(drv, srv, w, p, npc, now):
+                    self.unsellable.add(int(cand.get("makeIndex", 0)))
+                return
+            if now - self.last_act_at < MAINT_ACT_MS:
+                return
+            self.last_act_at = now
+            srv._sell_item(p.session, {"type": "sellItem", "npcId": npc.id,
+                                       "makeIndex": int(cand.get("makeIndex", 0))})
+            self.sold += 1
+            drv.set_status(f"清理 · 卖掉{reason} {self.sold} 件", now)
+            return
+        # 4) 卖得掉的都清完了 → 丢商人不肯收的低价垃圾（一次一件，保护
+        #    药/卷轴/符/肉与高价货；离线版只在满包时丢，在线按钮是主动
+        #    清包指令，垃圾直接丢不必等满包）
+        if now - self.last_act_at < MAINT_ACT_MS:
+            return
+        for it in list(p.bag):
+            t = w.item_templates.get(int(it.get("index", 0)))
+            if t is None:
+                continue
+            mi = int(it.get("makeIndex", 0))
+            if mi not in self.unsellable:
+                continue
+            if t.stdMode in (0, 3, 25, 40) or t.price > SUPPLY_JUNK_MAX_PRICE:
+                continue
+            self.last_act_at = now
+            self.dropped += 1
+            srv._drop(p.session, {"type": "drop", "makeIndex": mi})
+            drv.set_status(f"清理 · 丢弃垃圾 {getattr(t, 'name', t.stdMode)}", now)
+            return
+        # 没有可卖/可丢的 → 完成
+        self._finish(drv, srv, w, p, now,
+                     f"背包清理完成：卖掉 {self.sold} 件，丢弃垃圾 {self.dropped} 件")
 
     def abort(self, drv, srv, w, p) -> None:
         """中断兜底：装备躺在背包里没穿回时，立刻穿回（防死亡掉落前裸装）。"""
@@ -1517,7 +1603,7 @@ class AutoPilot:
             # 距离 ≤2 就能挖（ObjBase.pas:17470），不必站上尸体格。
             if self._butch_corpses(srv, w, p, cfg, now):
                 return
-            far = self._nearest_monster(w, p, cfg, now)
+            far = self._nearest_monster(w, p, cfg, now, route)
             if far is None:
                 self.set_status("附近没有可打的怪 · 等待刷新", now)
                 return
@@ -1738,7 +1824,11 @@ class AutoPilot:
             # 怪物模板 level 主要用于经验惩罚，并不代表强度（1 级新手打
             # 的就是 10 级稻草人）。危险度按攻击力/血量判，等级差只做降权，
             # 不能硬过滤——否则新手开托管会一只怪都选不到，直到熔断停机。
-            if t.dc > cfg["max_target_dc"]:
+            # 路线推荐怪放宽 DC 线（用户 2026-11-28「托管不打黑野猪」）：
+            # 26-35 级路线就是石墓黑野猪 DC20，均衡档硬线 18 会把它整个
+            # 过滤掉——路线说该打这图这怪，选怪却说太危险，自相矛盾。
+            # 命中 route.monsters 的怪按 +10 DC 容忍；不命中维持原线。
+            if t.dc > cfg["max_target_dc"] + (10 if self._route_match(route, a) else 0):
                 continue
             if t.hp > max(120, p.max_hp * 5) and lv > p.level + 10:
                 continue
@@ -1758,7 +1848,12 @@ class AutoPilot:
                 best, best_score = a, score
         return attacker or best
 
-    def _nearest_monster(self, w, p, cfg, now: int):
+    @staticmethod
+    def _route_match(route: dict, a) -> bool:
+        """怪名命中当前等级段路线推荐（选怪 DC 放宽与加权共用口径）。"""
+        return bool(route["monsters"]) and any(k in a.name for k in route["monsters"])
+
+    def _nearest_monster(self, w, p, cfg, now: int, route: dict | None = None):
         best, best_d = None, 10 ** 9
         gm = p.map
         if gm is None:
@@ -1775,7 +1870,11 @@ class AutoPilot:
             if any(k in a.name for k in AVOID_NAMES):
                 continue
             t = a.template
-            if t.dc > cfg["max_target_dc"]:
+            # 与 _choose_target 同款：路线推荐怪放宽 +10 DC（否则石墓「等待
+            # 刷新」分支永远看不到黑野猪，与选怪口径不一致）。
+            dc_cap = cfg["max_target_dc"] + (
+                10 if route is not None and self._route_match(route, a) else 0)
+            if t.dc > dc_cap:
                 continue
             if t.hp > max(120, p.max_hp * 5) and max(1, t.level) > p.level + 10:
                 continue
@@ -2012,8 +2111,13 @@ class AutoPilotManager:
         drv = self._maints.get(player_id)
         return drv is not None and drv.maint is not None
 
-    def start_maint(self, p) -> tuple[bool, str]:
-        """启动一键维护；返回 (ok, 说明)。不需要托管开启。"""
+    def start_maint(self, p, mode: str = "maint") -> tuple[bool, str]:
+        """启动一键维护/清理背包；返回 (ok, 说明)。不需要托管开启。
+
+        mode="maint"（默认）= 卖肉 + 修身上装备；mode="clean" = 按离线
+        挂机算法清背包（错药→肉→低价杂物→丢垃圾）。互斥：同一时刻只跑
+        一种流程（同一 MaintDriver.maint 槽位）。
+        """
         if p is None or p.session is None:
             return False, "角色不在线"
         if self.maint_busy(p.id):
@@ -2021,6 +2125,35 @@ class AutoPilotManager:
         w = self.service.world
         if getattr(p, "dead", False) or not p.alive:
             return False, "角色已死亡"
+        if mode == "clean":
+            # 清包：背包里有可卖（肉/错药/低价杂物）或可丢（此前卖不掉的
+            # 概念在流程内动态形成，这里只做「完全干净」的早退：空包）
+            if not p.bag:
+                return False, "背包是空的，无需清理"
+            stamp = now_ms()
+            drv = self._maints.get(p.id)
+            if drv is None:
+                drv = MaintDriver(self, p.id, last_progress_at=stamp)
+                self._maints[p.id] = drv
+            drv.maint = MaintenanceFlow(started_at=stamp, mode="clean")
+            drv.status = "清理中"
+            drv.pushed_status = ""
+            drv.path.clear()
+            drv.path_key = ()
+            drv.plan = None
+            drv.target_id = 0
+            drv.loot_id = 0
+            drv.blocked_steps = 0
+            drv.unreachable.clear()
+            pilot = self._pilots.get(p.id)
+            if pilot is not None:
+                pilot.path.clear()
+                pilot.path_key = ()
+                pilot.plan = None
+                pilot.target_id = 0
+                pilot.loot_id = 0
+            drv.set_status(f"清理背包 · 背包 {len(p.bag)} 件", stamp, force=True)
+            return True, f"开始清理背包：{len(p.bag)} 件物品（本图商人，卖不掉判垃圾丢）"
         meat = sum(1 for it in p.bag
                    if (t := w.item_templates.get(int(it.get("index", 0))))
                    is not None and t.stdMode == 40)
@@ -2097,7 +2230,8 @@ class AutoPilotManager:
                                 pilot.preset if pilot else DEFAULT_PRESET,
                                 now=now)
         state["maint"] = {"running": drv.maint is not None,
-                          "status": drv.status}
+                          "status": drv.status,
+                          "mode": drv.maint.mode if drv.maint else ""}
         p.session.send_json(state)
 
     def discard(self, player_id: int) -> None:
@@ -2229,8 +2363,9 @@ class AutoPilotManager:
             "route": route_for(p.level if p is not None else 1)["note"],
             "presets": [{"id": k, "name": v["name"], "desc": v["desc"]}
                         for k, v in PRESETS.items()],
-            # 维护状态（独立于托管）：前端据此渲染「修装备·卖肉」进度。
-            "maint": ({"running": drv.maint is not None, "status": drv.status}
+            # 维护状态（独立于托管）：前端据此渲染「修装备」「清理背包」进度。
+            "maint": ({"running": drv.maint is not None, "status": drv.status,
+                       "mode": drv.maint.mode if drv.maint else ""}
                       if (drv := self._maints.get(p.id if p is not None else 0))
                       is not None else None),
         }

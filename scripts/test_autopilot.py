@@ -362,6 +362,38 @@ def main() -> int:
               and not chicken2.bag_looted,
               f"butch={sum(1 for m in s.messages if m.get('type') == 'butch')}")
         srv.autopilot.disable(p2, "测试结束")
+
+        # === 路线怪 DC 放宽（用户 2026-11-28「托管不打黑野猪」）===========
+        # 黑野猪 DC20 > 均衡档硬线 18，但它在 26-35 级路线推荐名单里，
+        # 应被选中；名单外高 DC 怪（蝎蛇 DC22 在名单内，用它做名单内例；
+        # 名单外对照用「钳虫」）仍按原线过滤。
+        print("\n=== 15. 路线推荐怪放宽 DC 线 ===")
+        from pyserver.autopilot import AutoPilot, route_for as _route_for
+        p7 = login(srv, FakeSession(), "RouteDC7")
+        w7 = srv.world
+        clear_monsters(srv, p7)
+        p7.level = 30            # 落入 26-35 路线段（石墓 · 野猪蝎蛇）
+        p7.recompute(w7)
+        p7.hp = p7.max_hp = 600
+        route7 = _route_for(30)
+        check("30 级路线含黑野猪", "黑野猪" in route7["monsters"])
+        boar = spawn(srv, p7, 4, 0, hp=200, name="黑野猪")
+        cfg7 = PRESETS["balanced"]
+        t_boar = w7.monster_templates.get("黑野猪")
+        check("黑野猪 DC 超均衡硬线", t_boar is not None
+              and t_boar.dc > cfg7["max_target_dc"], f"dc={t_boar.dc if t_boar else '?'}")
+        pilot7 = AutoPilot(srv.autopilot, p7.id, preset="balanced")
+        tgt = pilot7._choose_target(w7, p7, cfg7, route7, _now_ms())
+        check("均衡档能选中路线怪黑野猪", tgt is not None and tgt.id == boar.id,
+              f"tgt={getattr(tgt, 'name', None)}")
+        # _nearest_monster 兜底路径同口径
+        far = pilot7._nearest_monster(w7, p7, cfg7, _now_ms(), route7)
+        check("兜底索敌也能选黑野猪", far is not None and far.id == boar.id)
+        # 名单外：把 p7 移出路线段（route 给 101 段 = monsters 空），应过滤
+        route_x = _route_for(100)
+        tgt_x = pilot7._choose_target(w7, p7, cfg7, route_x, _now_ms())
+        check("路线外高DC怪仍被过滤", tgt_x is None,
+              f"tgt={getattr(tgt_x, 'name', None)}")
     finally:
         db.close()
         for suffix in ("", "-wal", "-shm"):

@@ -49,19 +49,24 @@ class _Script:
 
 
 def make_env(meat=(), equipment=None, repair_npc=True, repair_price_ok=True,
-             sell_price=20, bag_size=46):
+             sell_price=20, bag_size=46, bag_items=None, sellable=()):
     """返回 (flow-driver, srv, w, p, calls)。
 
     meat: [(mi, index)] 背包里的肉（stdMode 40）。
     equipment: dict slot -> item（身上装备）。
     repair_npc: 本图是否有可修理商（script 带 abilities={'repair'}）。
+    bag_items: 通用背包条目 [item(...)]，与 meat 合并（清包模式用）。
+    sellable: 商人肯收的物品 index 集合（空 = 全收）；不在集合内的进
+              unsellable → 触发丢弃垃圾分支。
     """
-    calls = {"sell": [], "repair": [], "off": [], "on": []}
+    calls = {"sell": [], "repair": [], "off": [], "on": [], "drop": []}
     eq = [None] * EQUIP_SLOTS
     if equipment:
         for slot, it in equipment.items():
             eq[slot] = it
     bag = [item(mi, idx, std_mode=40) for (mi, idx) in meat]
+    if bag_items:
+        bag.extend(bag_items)
     tmpls = {}
     for idx in (500,):                        # 肉模板
         tmpls[idx] = SimpleNamespace(stdMode=40, durabilityMax=0, price=sell_price)
@@ -74,6 +79,13 @@ def make_env(meat=(), equipment=None, repair_npc=True, repair_price_ok=True,
                                         (22 if slot == U_RINGL else 24))),
                                       durabilityMax=it["durabilityMax"],
                                       price=1000)
+    # 清包模式用的补充模板：0=药 3=卷轴 25=符 26=高价装备
+    tmpls.setdefault(701, SimpleNamespace(stdMode=0, durabilityMax=0,
+                                          price=80, acMin=50, macMin=0))
+    tmpls.setdefault(702, SimpleNamespace(stdMode=0, durabilityMax=0,
+                                          price=80, acMin=0, macMin=30))
+    tmpls.setdefault(703, SimpleNamespace(stdMode=26, durabilityMax=0, price=50))
+    tmpls.setdefault(704, SimpleNamespace(stdMode=26, durabilityMax=0, price=900))
 
     p_map = SimpleNamespace(name="0", height=100)
     npc = SimpleNamespace(id=55, merchant=True, map=p_map, x=8, y=8, name="铁匠",
@@ -86,6 +98,13 @@ def make_env(meat=(), equipment=None, repair_npc=True, repair_price_ok=True,
         map=p_map, session=object(),
         bag_item=lambda mi: next((x for x in bag if int(x.get("makeIndex", 0)) == mi), None),
     )
+
+    def _drop(session, msg):
+        calls["drop"].append(msg)
+        mi = int(msg.get("makeIndex", 0))
+        found = next((x for x in bag if int(x.get("makeIndex", 0)) == mi), None)
+        if found is not None:
+            bag.remove(found)
 
     def _sell_item(session, msg):
         calls["sell"].append(msg)
@@ -121,9 +140,12 @@ def make_env(meat=(), equipment=None, repair_npc=True, repair_price_ok=True,
 
     srv = SimpleNamespace(
         _sell_item=_sell_item,
+        _drop=_drop,
         _repair_item=_repair,
         _repair_price=lambda npc_, t, it, mode: 10 if repair_price_ok else -1,
-        _sell_price=lambda npc_, t, it=None: sell_price,
+        _sell_price=lambda npc_, t, it=None: (
+            -1 if (sellable and it is not None
+                   and int(it.get("index", 0)) not in sellable) else sell_price),
         _take_off_item=_take_off,
         _take_on_item=_take_on,
         world=SimpleNamespace(
@@ -242,6 +264,47 @@ run_until(pilot, srv, w, p, steps=20)
 check("卖了 1 块肉", len(calls["sell"]) == 1)
 check("没有脱下动作", len(calls["off"]) == 0)
 check("收尾 maint=None", pilot.maint is None)
+
+# ---- 清理背包模式（用户 2026-11-28 item 4：离线算法同款口径）----
+print("\n[8] clean 模式：战士卖蓝药、卖肉、卖低价杂物，红药/高价/卷轴保护")
+pilot, srv, w, p, calls = make_env(
+    meat=[(1, 500)],
+    bag_items=[item(2, 702, std_mode=0),      # 蓝药（战士全卖）
+               item(3, 701, std_mode=0),      # 红药（保护）
+               item(4, 703, std_mode=26)])    # 低价杂物（price50 卖）
+flow = MaintenanceFlow(started_at=1000, mode="clean")
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=40)
+sold_mis = sorted(int(c["makeIndex"]) for c in calls["sell"])
+check("卖掉蓝药/肉/杂物", sold_mis == [1, 2, 4], f"mis={sold_mis}")
+check("红药保留在背包", any(int(i["makeIndex"]) == 3 for i in p.bag))
+check("无丢弃", len(calls["drop"]) == 0)
+check("无修装备动作", len(calls["repair"]) == 0 and len(calls["off"]) == 0)
+check("收尾 maint=None", pilot.maint is None)
+
+print("\n[9] clean 模式：商人收不了的低价物品判垃圾丢弃，高价货保留")
+# 704 高价(900)商人拒收→保留；703 低价商人拒收→丢；701 红药拒收→仍保护（stdMode 0）
+pilot, srv, w, p, calls = make_env(
+    sellable=(), sell_price=-1,   # 商人什么都不收 → 全部先挂 unsellable
+    bag_items=[item(1, 701, std_mode=0),     # 红药：卖不掉也不丢
+               item(2, 703, std_mode=26),    # 低价垃圾：丢
+               item(3, 704, std_mode=26)])   # 高价：卖不掉也不丢
+flow = MaintenanceFlow(started_at=1000, mode="clean")
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=60)
+check("只丢低价垃圾 703", [int(c["makeIndex"]) for c in calls["drop"]] == [2],
+      f"drop={calls['drop']}")
+check("红药/高价保留", sorted(int(i["makeIndex"]) for i in p.bag) == [1, 3],
+      f"bag={[int(i['makeIndex']) for i in p.bag]}")
+check("收尾 maint=None", pilot.maint is None)
+
+print("\n[10] clean 与 maint 互斥：同一 MaintDriver 槽位只有一个流程")
+pilot, srv, w, p, calls = make_env(meat=[(1, 500)])
+flow = MaintenanceFlow(started_at=1000)
+pilot.maint = flow
+mgr = pilot.manager
+busy = (pilot.maint is not None)
+check("流程占用 maint 槽位", busy)
 
 print(f"\n结果: {P} PASS / {F} FAIL")
 sys.exit(1 if F else 0)

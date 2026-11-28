@@ -549,6 +549,12 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         world.update_sight(p)
         gate = world.gate_at(p.map.name if p.map else "", p.x, p.y)
         if gate is not None:
+            # 残影修复（A2）：先确认目标地图能加载，**再**发离场 remove。
+            # 旧顺序在 change_map 失败（地图缺失）时人已留下，但周围玩家
+            # 收到过 remove → 永久残影/失踪。remove 走 broadcast_around 的
+            # entityRemove seen 定向分支：凡见过 p 的人都收到，不看半径。
+            if world.get_or_load_map(gate.dst_map) is None:
+                return
             world.broadcast_around(p.map, {"type": "entityRemove", "id": p.id},
                                    p.x, p.y, SIGHT_RANGE)
             target = world.change_map(p, gate.dst_map, gate.dst_x, gate.dst_y)
@@ -568,6 +574,11 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         cur = self.autopilot.get(p)
         if action in ("off", "stop") or (action == "toggle" and cur is not None
                                          and cur.active):
+            if cur is None:
+                # item 11（2026-11-28）：无 pilot 也要回一份状态（active=False），
+                # 否则「服务端已停但前端以为在跑」的失同步永远纠正不了
+                self.autopilot.push_state(p, reason="托管未在运行")
+                return
             self.autopilot.disable(p, "已手动关闭托管")
             return
         if action == "pause":
@@ -579,6 +590,14 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             ok_m, why_m = self.autopilot.start_maint(p)
             if not ok_m:
                 self.world.send_system(p, f"[维护] {why_m}。")
+            self.autopilot.push_state(p)
+            return
+        if action == "clean":
+            # 清理背包（用户 2026-11-28 item 4）：同一 MaintDriver 槽位的
+            # "clean" 模式，离线挂机同款算法就地清包。
+            ok_c, why_c = self.autopilot.start_maint(p, mode="clean")
+            if not ok_c:
+                self.world.send_system(p, f"[清理] {why_c}。")
             self.autopilot.push_state(p)
             return
         if action == "status":
