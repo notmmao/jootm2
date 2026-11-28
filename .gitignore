@@ -31,3 +31,12 @@ __pycache__/
 
 # 生成的版本信息（部署前由 scripts/gen_version.py 写出，不提交）
 pyserver/version.json
+
+# --- Android APK（基础 WebView 壳，2026-11-29）---
+# 源码在 apk/app/src/main/{java,AndroidManifest.xml,res}；以下均为构建产物/本地资源副本，不入库：
+apk/build/
+apk/app/src/main/assets/
+*.apk
+# 安全扫描 / 外部工具的临时文件（非本项目产物）
+.security/
+.security_*.tmp
