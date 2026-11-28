@@ -1703,3 +1703,49 @@ corpse=False，即站立），证明用例有效。`test_corpse_fx.py` 8 PASS �
 - **大地图 GM 直接传送**（PlayScene.mjs）：mousedown 判据 `e.ctrlKey` → `this.self.gm`（平板组合键不可用）。GM 点击=取消导航+发 `@移动 地图 x y`；非 GM 仍走本图 A*。权限仍由服务端 `is_gm` 校验，前端只是入口。提示文案「GM:点击地图直接传送」。GM 辅助菜单快捷分区加「洗自己的红名」按钮与「角色名(空=自己)+洗红名」行。
 - **验证**：test_gm_rescue 新增 §6（洗红在线/离线/自身/不存在角色 + map_snapshot gm 标记）26/26；test_bigmap_nav [3]/[4] 改按 GM/非 GM 断言 19/19（Playwright）；test_pyserver 132/132；test_all_messages 92P/3F 与 HEAD 基线一致（预存失败，非本次引入）。
 - **提交/部署**：7946cd1 `[修复]`、da99bb0 `[逻辑]`、2fd0b7f `[前端]`；deploy_image.sh 一把过，线上 version=2fd0b7f、/api/status 200（部署时 5 真人在线，自动重连）。
+
+## §187 多人同步残影+平板交互批量修复（2026-11-28，items 1-16）
+**本轮按用户要求只提交不部署。** 全程本地起服验证（`CLAUDE.md` 新增强制工作规则三条）。
+
+### item 1（核实类，无代码改动）
+半兽人古墓黄圈怪聚堆/掉一地：对比阿里云与本地 MonGen/MonItems 无差异，聚堆假说不成立（刷怪半径 200 分散）；「掉一地」根因是**线上 MonItems 烘焙表过期**（§184 稀有化只改了本地）。线上表同步与否待用户拍板。附带补修 MonGen.txt L243/258/262 三行骷髅战将0 间隔 10→120（cc4c70b 漏改）。
+
+### item 2 药店大瓶药
+9 个药店 Market_Def 各追加 `强效太阳水 100 3`；沙巴克 4Adu 另加 `万年雪霜 100 3`（对照原版货架）。`[goods]` 行第二列是库存非价格。
+
+### item 3 托管不打黑野猪
+属实：黑野猪 DC20 > 均衡档 max_target_dc 18。修复：ROUTES 推荐路线内的怪 DC 上限放宽 +10（`autopilot._route_match`；`_choose_target`/`_nearest_monster` 同口径）。test_autopilot §15 5 断言，45/45。
+
+### item 4 清理背包独立化
+`MaintDriver` 增加 `mode`（maint=卖肉修装备 / clean=清包）；clean 走离线挂机 SUPPLY_* 同款算法（错药→肉→低价杂物→丢 unsellable 垃圾，保护药/卷轴/高价）。service.py `autopilot action=clean`；前端「修装备」「清理背包」双按钮。test_autopilot_maint §8-10，34/34。
+
+### item 5 多人「跳着走/残影」（重要）
+**服务端（agent 完成）**：`broadcast_around` 按消息类型维护观察者 `o.seen` —— move/entityAdd/digUp 入半径记账、怪/人走出静止观察者视野**定向补发 entityRemove**（旧实现 update_sight 只在观察者自己移动时跑，是残影根因）；entityRemove 半径外 seen 命中也定向送达（下线/过门/传送/尸体过期全走这一函数受益）；`space_move`/过门先 `get_or_load_map` 成功才发 remove（失败传送不再制造永久残影）；net.py `WsSession` 队列 Queue→deque，队满优先牺牲最旧 **move** 帧（绝对坐标可被覆盖），关键帧（entityRemove 等）永不主动丢。新增 `scripts/test_multiplayer_sync.py` 35/35（HEAD 基线同脚本 12 FAIL 证明实测到修复点）。
+**前端（本会话）**：非 self 实体按**本步实际步长**插值（远端玩家 move 带 run/rush 标志→360/540ms，怪保持 720 walk 周期）；新步到达时把上一段当前视觉位置并入新起点（残余偏移不再丢弃=跳步根因）；停止超时 `600ms` 改 `_stepDur+260`。
+
+### item 6 强制工作规则
+CLAUDE.md 新增三条：修 bug 必须本地起服务验证（3.10 起服+3.9 Playwright 实测贴断言）；多 Agent 并行按文件冲突分派；未经授权不部署服务器。
+
+### items 7-10
+7 点玩家只选中不攻击不追击（原版 ClMain.pas:2554-2572 守卫：Race=0 需 ssShift 或敌对行会红名才可自动打）；Shift+左键保留强制攻击。8 大地图悬停坐标读数 + pointer 触摸链路（12px 位移阈值防拖误触发、touch-action:none）。9 商店改「选中行→固定属性说明框」（去跟随 tips，z-index:78 防遮盖，平板点按可用）。10 partyInfo 下发成员 x/y/map（world_extra `party_snapshot_msg`）+ 大地图画队友绿菱形/异图方向箭头。Playwright 探针 **16/16** 全绿（真实双人登录端到端：点玩家不发 attack/仅选中 castTarget/B HP 不掉/组队 partyInfo 带坐标）。
+
+### item 11 微信平板「一托管就没生效」
+根因链（探针复现）：游戏内无周期性客户端帧，微信后台 rAF 冻结+网络静默挂起 → 服务端 WS_IDLE_TIMEOUT=45s 踢线丢托管 → 前端回登录，玩家重进发现托管没了、且开按钮时 send 静默失败毫无反馈。修复：①`Connection` 应用级心跳（15s `{"type":"ping"}`，pong 已有；后台恢复 visibilitychange 立即补发；50s 无 pong 判半开主动 close）②`_toggleAutopilot` 乐观翻转+600ms 连点去抖+send 失败可见提示（弱网连点 on→off 反向切换是「点了没生效」另一主嫌）③**托管意图 localStorage**（jootm2.autopilotWant）：开着托管掉线重进自动续开一次；手动关闭清意图；移动接管（paused）不清。服务端 `action=off` 无 pilot 时也回状态包（纠正失同步）。探针 9/9（断线→重进续开/手动关不复活/静置 20s 连接保持）。
+
+### item 12 战士烈火（结论：非 bug）
+烈火剑法=magic 26 手动蓄力型（fire_hit_on→下一命中消耗加成），GM 号未学技能/未绑 F 键，前端 `_castFromSlot` 空槽静默。已加「F{n} 没有绑定技能」提示；技能页施放入口与托管自动烈火待用户确认。
+
+### item 13 仓库取回列表溢出
+`_showStorageTakeList` 与商店同构修复：storageTakePage 分页（每页 10 行，388/387 翻页热区同 buy 面板），面板 z-index:78。
+
+### item 14 大地图导航被怪/NPC 挡路卡住
+根因：客户端 A* 只判静态地形，服务端 `try_move` 还拒 occupied（活体占格，Npc 也在 by_pos）→ 撞怪后「重算」得到同一条穿怪路径，3 次耗尽放弃。修复：`findPath(map,...,blocked)` 支持实体占格回调（终点豁免）；PlayScene `_navBlockedSet/_navBlockedFn`（entities 中 alive 非尸体非 NPC?——NPC 服务端同样占位，一并绕）；卡步分三支：挡路格已空→重发同步续走；被活体挡住→原地等最多 12s（怪会走开）；超时→带占格重算绕行，仍无路（围死）才停。初始寻路被围死时回退纯地形先出发。test_bigmap_nav 19/19 + node 单测（绕行/终点豁免/围死 null）。
+
+### item 15（核实类，误报）
+「离线计划不开托管不会打怪」=误报：离线代理与托管解耦（OfflinePilot 直调 AutoPilot._tick_combat），13 项断言复现字面场景 800 tick kills=120。玩家坑=在线时看面板没动静（设计如此：下线才跑）。「拖管」为手写误字；离线入口挂在托管菜单内是误解结构根源。建议面板补文案（未实施）。
+
+### item 16 骷髅战将0 爆率
+属实（旧表首饰 60 倍/药品 4 倍不齐）。重写为骷髅战将.txt 整体 ×10（分母÷10，金创药 2/5，金币封顶 1/1 数量 600）。解析器级断言 34 条目全 10.0 倍 PASS。
+
+### 回归汇总
+test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_autopilot_maint 34/0；test_afk_offline 57/0、test_afk_supply 43/0、test_afk_maintain 46/0、test_afk_log 47/0；test_gm_rescue 26/0；test_bigmap_nav 19/0；test_multiplayer_features 32/0；test_multiplayer_ui 13/16（3 FAIL 与 HEAD 基线一致=预存）；test_all_messages 92/3（同基线）。
