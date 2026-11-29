@@ -65,7 +65,7 @@ class BotPilot(AutoPilot):
     avoid_real_targets: bool = True     # 类级默认（slots dataclass 字段默认值）
 
     def adjust_cfg(self, cfg: dict) -> dict:
-        adjusted = dict(cfg)
+        adjusted = AutoPilot.adjust_cfg(self, cfg)
         adjusted["loot_sight"] = 2      # Bot 捡东西很随意（氛围优先）
         adjusted["pickup_min_price"] = 0
         return adjusted

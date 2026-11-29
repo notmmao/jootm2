@@ -5,8 +5,9 @@
 """
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -64,6 +65,11 @@ DEFAULTS: dict[str, str] = {
     "ops.logDir": "data/ops-logs",
     "ops.gmLogEnabled": "1",
     "ops.dropLogEnabled": "1",
+    # ---- 托管动态 DC 容忍线（2026-11-29）----
+    # JSON 覆盖三档系数；缺省用 autopilot.DC_TUNING。示例：
+    #   autopilot.dcTuning={"balanced":{"base":18,"hpFactor":0.04,"hi":32}}
+    # 可改字段：base/hp_ref/hp_factor/ac_factor/potion_bonus/lo/hi（驼峰亦可）。
+    "autopilot.dcTuning": "",
     # ---- 周末双倍活动（用户新增功能，全部可配）----
     "weekend.enabled": "1",            # 总开关
     "weekend.expRate": "2.0",          # 击杀经验倍率
@@ -160,6 +166,8 @@ class ServerConfig:
     pk_decay_interval_ms: int = 15_000
     # 在线托管满包行为：0=继续打怪、停止拾取（新默认）；1=回城停机（旧行为）。
     autopilot_bag_full_stop: int = 0
+    # 动态 DC 线系数覆盖：{preset: {base, hp_ref/hpFactor, ...}}，空=用代码默认。
+    autopilot_dc_tuning: dict = field(default_factory=dict)
     # ---- 周末双倍活动 ----
     weekend_enabled: int = 1
     weekend_exp_rate: float = 2.0
@@ -272,6 +280,17 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         raw = val(prop, None, None, default).strip()
         return tuple(m.strip() for m in raw.split(",") if m.strip())
 
+    def _dc_tuning() -> dict:
+        """autopilot.dcTuning：JSON 对象，坏配置直接忽略（不拖垮服务器启动）。"""
+        raw = val("autopilot.dcTuning", None, None, "").strip()
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+        return data if isinstance(data, dict) else {}
+
     def _weekday_tuple(prop: str, default: str) -> tuple[int, ...]:
         out: list[int] = []
         for part in _maps(prop, default):
@@ -335,6 +354,7 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         ops_drop_log_enabled=max(0, as_int("ops.dropLogEnabled", None, None, 1)),
         pk_decay_interval_ms=max(1, as_int("pk.decayIntervalSec", None, None, 15)) * 1000,
         autopilot_bag_full_stop=as_int("autopilot.bagFullStop", None, None, 0),
+        autopilot_dc_tuning=_dc_tuning(),
         weekend_enabled=max(0, as_int("weekend.enabled", None, None, 1)),
         weekend_exp_rate=max(0.0, as_float("weekend.expRate", None, None, 2.0)),
         weekend_drop_rate=max(0.0, as_float("weekend.dropRate", None, None, 2.0)),

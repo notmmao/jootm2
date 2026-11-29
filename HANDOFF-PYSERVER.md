@@ -1820,3 +1820,10 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **修复**（`frontend/scene/PlayScene.mjs`）：①「修装备」「清理背包」由纵向堆叠改为横向并排同一行（平板 MB_W=76、MB_T1=MB_T2=168，MB_X2=MB_L+MB_W+2），占 x640~794,y168~208，与触屏列 y222 起留 14px 间隔；桌面端坐标不变。②展开面板平板下 `right:158px` 向左弹出，右缘 636 收在维护按钮左缘 640 之前，整块落在触屏列左侧。
 - **验证**：重跑量测——默认态与展开态均只剩父子包含关系误报（autoPilotBar⊃MenuBtn、autoPilotMenu⊃afkBtn），跨组重叠全为 0；截图 `D:/tmp/touch_ui_default.png` 视觉确认四圆钮与托管按钮完全分开、文字完整；`node --check` + `git diff --check` 通过。
 - **状态**：仅改 `frontend/scene/PlayScene.mjs`（+11/-5），已提交（`[渲染]`），未部署（线上仍是 8aaec66 的旧布局）。
+
+## §195 托管动态 DC 阈值替代硬线 / 路线 +10（2026-11-29，已提交并部署）
+- **用户诉求与依据**：「托管打红猪不打黑猪」根因是均衡档 `max_target_dc=18` 写死（红猪 DC18 卡线、黑猪 DC20 被拒），旧 `路线命中 +10` 只覆盖部分等级段、与选怪口径打架。方案先出 `docs/AUTOPILOT_DYNAMIC_DC_PLAN.md` 供确认，本轮按方案实施。
+- **实现**：`pyserver/autopilot.py` 新增三档 `DC_TUNING` 与 `dynamic_dc_cap()`：`cap = clamp(base + max(0,maxHP-hp_ref)*hp_factor + acMax*ac_factor + 有回血药?potion_bonus:0, lo, hi)`；`AutoPilot.adjust_cfg` 每 tick 注入 `cfg["dc_cap"]`，`_choose_target`（含 600ms 缓存复核）与 `_nearest_monster` 统一使用，删掉路线 +10（路线仍保留 1.5 倍加权）。`OfflinePilot`/`BotPilot` 先调 `AutoPilot.adjust_cfg` 再叠加各自拾取视野逻辑（3.10 slots 子类禁用零参 `super()`）。
+- **配置**：`pyserver/config.py` 新增 `autopilot.dcTuning`（JSON 覆盖三档 7 个系数，支持驼峰键、坏值忽略）；不写配置时用代码默认（safe 12~20 / balanced 18~32 / efficient 22~42）。
+- **实测**（3.10）：Lv20 战士无药 cap21.8 能打黑猪；Lv20 法师无药 cap18.4 只打红猪、带药 20.4 解锁黑猪；Lv30 战士带药 cap32 能打白猪（DC30）；BOSS 仍按 `AVOID_NAMES` 排除。新增 `scripts/test_autopilot_dc.py` 20/20；`test_autopilot` §15 改口径后 47/47；afk maintain 46 / supply 52 / offline 57 / log 47、ops_log 25 全绿。
+- **状态**：改动 `autopilot.py`、`afk.py`、`bots.py`、`config.py`、`scripts/test_autopilot.py`、新回归脚本、方案文档；已按 `[托管]` 提交并部署到阿里云。

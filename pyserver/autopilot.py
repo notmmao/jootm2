@@ -155,6 +155,65 @@ DEFAULT_PRESET = "balanced"
 PRESET_ALIASES = {"安全": "safe", "均衡": "balanced", "效率": "efficient",
                   "safe": "safe", "balanced": "balanced", "efficient": "efficient"}
 
+# ---- 动态 DC 容忍线（2026-11-29）----------------------------------------
+# 旧版 max_target_dc 是写死硬线：红野猪 DC18 刚好能打，黑野猪 DC20 在任何等级
+# 都被挡在门外；路线命中时的 +10 只对部分等级段生效，口径互相打架。改为按角色
+# 真实承压能力（血量 / 防御 / 是否有回血药）算出 dc_cap，参数按档可调。
+# config/server.properties 的 autopilot.dcTuning 可用 JSON 覆盖任一档任一系数：
+#   autopilot.dcTuning={"balanced":{"base":18,"hpFactor":0.04,"hi":32}}
+DC_TUNING: dict[str, dict] = {
+    "safe": {"base": 14, "hp_ref": 150, "hp_factor": 0.020,
+             "ac_factor": 0.1, "potion_bonus": 1, "lo": 12, "hi": 20},
+    "balanced": {"base": 18, "hp_ref": 150, "hp_factor": 0.040,
+                 "ac_factor": 0.2, "potion_bonus": 2, "lo": 18, "hi": 32},
+    "efficient": {"base": 22, "hp_ref": 150, "hp_factor": 0.055,
+                  "ac_factor": 0.3, "potion_bonus": 3, "lo": 22, "hi": 42},
+}
+
+
+def _has_heal_potion(w, p) -> bool:
+    """背包里有回血药（StdMode 0 且 AC>0）——与 afk.count_potions 同口径。
+
+    这里不直接 import afk（afk 反过来 import autopilot，会形成循环导入）。
+    只看背包，不看仓库：托管当前能喝到的才算数。
+    """
+    templates = getattr(w, "item_templates", None)
+    if templates is None:
+        return False
+    for it in getattr(p, "bag", ()) or ():
+        t = templates.get(int(it.get("index", 0)))
+        if t is not None and t.stdMode == 0 and t.acMin > 0:
+            return True
+    return False
+
+
+def dynamic_dc_cap(p, preset: str, srv=None, w=None) -> float:
+    """当前角色能容忍的怪物攻击下限（怪模板 dc 字段，不是玩家 DC）。"""
+    params = dict(DC_TUNING.get(preset) or DC_TUNING[DEFAULT_PRESET])
+    cfg = getattr(getattr(srv, "config", None), "autopilot_dc_tuning", None)
+    if isinstance(cfg, dict) and isinstance(cfg.get(preset), dict):
+        alias = {"hpref": "hp_ref", "hpfactor": "hp_factor",
+                 "acfactor": "ac_factor", "potionbonus": "potion_bonus"}
+        for k, v in cfg[preset].items():
+            key = alias.get(str(k).lower(), k)
+            if key in params:
+                params[key] = v
+    try:
+        base = float(params["base"])
+        hp_ref = float(params["hp_ref"])
+        hp_factor = float(params["hp_factor"])
+        ac_factor = float(params["ac_factor"])
+        potion_bonus = float(params["potion_bonus"])
+        lo, hi = float(params["lo"]), float(params["hi"])
+        max_hp = int(getattr(p, "max_hp", 0) or 0)
+        combat = getattr(p, "combat", None) or {}
+        ac = int(combat.get("acMax", 0) or 0)
+        bonus = potion_bonus if _has_heal_potion(w, p) else 0.0
+        cap = base + max(0, max_hp - hp_ref) * hp_factor + ac * ac_factor + bonus
+        return max(lo, min(hi, cap))
+    except (TypeError, ValueError, KeyError, AttributeError):
+        return float(DC_TUNING.get(preset, DC_TUNING[DEFAULT_PRESET])["base"])
+
 # 按等级段的练级路线：只用于选怪加权与 HUD 建议，不做跨图自动导航
 # （一期保持简单：托管只打当前地图，买卖/换图仍由玩家自己做）。
 ROUTES: tuple[dict, ...] = (
@@ -1018,8 +1077,15 @@ class AutoPilot:
             self.manager.push(self.player_id, now, force=force)
 
     def adjust_cfg(self, cfg: dict) -> dict:
-        """策略档微调钩子：在线托管原样返回；离线代理覆写以降低拾取视野。"""
-        return cfg
+        """按当前角色承压能力注入 ``dc_cap``（离线/AI Bot 在此基线上再微调）。"""
+        adjusted = dict(cfg)
+        srv = self.manager.service
+        try:
+            adjusted["dc_cap"] = dynamic_dc_cap(
+                srv.world.actor(self.player_id), self.preset, srv, srv.world)
+        except Exception:
+            adjusted["dc_cap"] = float(cfg.get("max_target_dc", 0))
+        return adjusted
 
     def on_disabled(self, reason: str) -> None:
         """停机回调钩子：在线托管无操作；离线代理用它结算报告。"""
@@ -1781,6 +1847,8 @@ class AutoPilot:
         return best
 
     def _choose_target(self, w, p, cfg, route, now: int):
+        # 动态 DC 线由 adjust_cfg 注入；直接调用（测试/内部）时用档位硬线兜底。
+        dc_cap = cfg.get("dc_cap", cfg.get("max_target_dc", 0))
         cached = w.actor(self.target_id)
         # Bot 被怪打必须「换手」：600ms 目标缓存不能压住正在攻击自己的怪，
         # 否则 Bot 会继续打远处高经验怪而站着挨打（用户 2026-11-18 反馈）。
@@ -1790,6 +1858,7 @@ class AutoPilot:
                               and cached.target_id == p.id)
         if (isinstance(cached, Monster) and cached.alive and cached.master_id < 0
                 and cached.map is p.map
+                and cached.template is not None and cached.template.dc <= dc_cap
                 and p.distance_to(cached) <= cfg["sight"] + 2
                 and self.unreachable.get(cached.id, 0) <= now
                 and now - self.last_scan_at < 600):
@@ -1823,17 +1892,16 @@ class AutoPilot:
             # 怪物模板 level 主要用于经验惩罚，并不代表强度（1 级新手打
             # 的就是 10 级稻草人）。危险度按攻击力/血量判，等级差只做降权，
             # 不能硬过滤——否则新手开托管会一只怪都选不到，直到熔断停机。
-            # 路线推荐怪放宽 DC 线（用户 2026-11-28「托管不打黑野猪」）：
-            # 26-35 级路线就是石墓黑野猪 DC20，均衡档硬线 18 会把它整个
-            # 过滤掉——路线说该打这图这怪，选怪却说太危险，自相矛盾。
-            # 命中 route.monsters 的怪按 +10 DC 容忍；不命中维持原线。
-            if t.dc > cfg["max_target_dc"] + (10 if self._route_match(route, a) else 0):
+            # 动态 DC 线（2026-11-29）：随角色血量/防御/回血药变化，
+            # 不再按等级段路线额外 +10——两套口径会互相打架。路线命中
+            # 仍保留下面的 1.5 倍选怪加权。
+            if t.dc > dc_cap:
                 continue
             if t.hp > max(120, p.max_hp * 5) and lv > p.level + 10:
                 continue
             d = p.distance_to(a)
             score = max(1, t.exp) / (1.0 + d * 0.8)
-            if route["monsters"] and any(k in a.name for k in route["monsters"]):
+            if self._route_match(route, a):
                 score *= 1.5
             if lv > p.level + cfg["level_delta"]:
                 score *= 0.5
@@ -1869,11 +1937,8 @@ class AutoPilot:
             if any(k in a.name for k in AVOID_NAMES):
                 continue
             t = a.template
-            # 与 _choose_target 同款：路线推荐怪放宽 +10 DC（否则石墓「等待
-            # 刷新」分支永远看不到黑野猪，与选怪口径不一致）。
-            dc_cap = cfg["max_target_dc"] + (
-                10 if route is not None and self._route_match(route, a) else 0)
-            if t.dc > dc_cap:
+            # 与 _choose_target 共用同一条动态 DC 线（route 参数保留兼容）。
+            if t.dc > cfg.get("dc_cap", cfg.get("max_target_dc", 0)):
                 continue
             if t.hp > max(120, p.max_hp * 5) and max(1, t.level) > p.level + 10:
                 continue

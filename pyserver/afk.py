@@ -355,9 +355,10 @@ class OfflinePilot(AutoPilot):
     travel_grace: int = 0         # 「正在长途奔袭」顺延熔断的次数
 
     def adjust_cfg(self, cfg: dict) -> dict:
+        # 先走 AutoPilot 的动态 DC 线（3.10 slots 子类禁用零参数 super()）。
+        adjusted = AutoPilot.adjust_cfg(self, cfg)
         # 拾取视野减半：给在线玩家留捡漏空间（§3.3，可配 lootSightCut）。
         cut = float(getattr(self.manager.service.config, "afk_loot_sight_cut", 0.5))
-        adjusted = dict(cfg)
         adjusted["loot_sight"] = max(1, int(cfg.get("loot_sight", 8) * cut))
         return adjusted
 

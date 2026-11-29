@@ -363,11 +363,10 @@ def main() -> int:
               f"butch={sum(1 for m in s.messages if m.get('type') == 'butch')}")
         srv.autopilot.disable(p2, "测试结束")
 
-        # === 路线怪 DC 放宽（用户 2026-11-28「托管不打黑野猪」）===========
-        # 黑野猪 DC20 > 均衡档硬线 18，但它在 26-35 级路线推荐名单里，
-        # 应被选中；名单外高 DC 怪（蝎蛇 DC22 在名单内，用它做名单内例；
-        # 名单外对照用「钳虫」）仍按原线过滤。
-        print("\n=== 15. 路线推荐怪放宽 DC 线 ===")
+        # === 动态 DC 线（用户 2026-11-28「托管不打黑野猪」）===============
+        # 黑野猪 DC20 > 均衡档旧硬线 18；2026-11-29 起按角色血量/防御/药水
+        # 算 dc_cap，不再按路线名单 +10。血厚的 30 级战士路线内外都能选。
+        print("\n=== 15. 动态 DC 线选怪 ===")
         from pyserver.autopilot import AutoPilot, route_for as _route_for
         p7 = login(srv, FakeSession(), "RouteDC7")
         w7 = srv.world
@@ -380,20 +379,28 @@ def main() -> int:
         boar = spawn(srv, p7, 4, 0, hp=200, name="黑野猪")
         cfg7 = PRESETS["balanced"]
         t_boar = w7.monster_templates.get("黑野猪")
-        check("黑野猪 DC 超均衡硬线", t_boar is not None
+        check("黑野猪 DC 超均衡旧硬线", t_boar is not None
               and t_boar.dc > cfg7["max_target_dc"], f"dc={t_boar.dc if t_boar else '?'}")
         pilot7 = AutoPilot(srv.autopilot, p7.id, preset="balanced")
-        tgt = pilot7._choose_target(w7, p7, cfg7, route7, _now_ms())
+        dyn7 = pilot7.adjust_cfg(cfg7)
+        check("血厚角色动态 DC 线解禁黑猪", dyn7["dc_cap"] >= t_boar.dc,
+              f"cap={dyn7['dc_cap']:.1f}")
+        tgt = pilot7._choose_target(w7, p7, dyn7, route7, _now_ms())
         check("均衡档能选中路线怪黑野猪", tgt is not None and tgt.id == boar.id,
               f"tgt={getattr(tgt, 'name', None)}")
         # _nearest_monster 兜底路径同口径
-        far = pilot7._nearest_monster(w7, p7, cfg7, _now_ms(), route7)
+        far = pilot7._nearest_monster(w7, p7, dyn7, _now_ms(), route7)
         check("兜底索敌也能选黑野猪", far is not None and far.id == boar.id)
-        # 名单外：把 p7 移出路线段（route 给 101 段 = monsters 空），应过滤
+        # 路线名单不再参与 DC 判据：路线外同一只怪照样能打
         route_x = _route_for(100)
-        tgt_x = pilot7._choose_target(w7, p7, cfg7, route_x, _now_ms())
-        check("路线外高DC怪仍被过滤", tgt_x is None,
+        tgt_x = pilot7._choose_target(w7, p7, dyn7, route_x, _now_ms())
+        check("路线外不再额外压低 DC 线", tgt_x is not None and tgt_x.id == boar.id,
               f"tgt={getattr(tgt_x, 'name', None)}")
+        # 把 cap 手动压回旧硬线，黑野猪应被过滤（证明判据只看 cap）
+        cfg_old = dict(dyn7, dc_cap=18)
+        tgt_old = pilot7._choose_target(w7, p7, cfg_old, route7, _now_ms())
+        check("低 dc_cap 仍会过滤黑野猪", tgt_old is None,
+              f"tgt={getattr(tgt_old, 'name', None)}")
     finally:
         db.close()
         for suffix in ("", "-wal", "-shm"):
