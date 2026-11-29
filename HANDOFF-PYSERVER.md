@@ -1806,4 +1806,10 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **顺手修真 bug**：`roll_butch_loot` 原 `send_stats(p, extras={"gold"})` 传 set，`dict.update(set)` 必抛 ValueError（挖到金币即崩）→ 改为 `extras={"gold": p.gold}`。
 - **配置**：`ops.logEnabled`(1) / `ops.logDir`(data/ops-logs) / `ops.gmLogEnabled`(1) / `ops.dropLogEnabled`(1)，总开关与分项开关独立，关闭时不建目录、不写文件。
 - **验证**：新增 `scripts/test_ops_log.py` 25/25（缓冲/立即落盘/跨文件隔离/IO 降级/两路 GM 调用/越权/快照/掉落/挖肉/开关）；既有 test_gm_rescue 26、test_pyserver 132、test_afk_stall_recovery 18、offline 57、supply 52、maintain 46、log 47、dashboard 24、autopilot 45 全绿，test_all_messages 92/3 与基线一致（预存）。本地 3.10 起服 18082 + 真实 WS：GM @金 777 落 `gm/`（金币 0→777、回执完整），托管打怪落 `drop/`（鸡/鸡肉 butch），两类无混写，`_tmp_live_ops_check.py` ALL PASS。
-- **状态**：改动 `pyserver/ops_log.py`（新）、`config.py`、`service.py`、`world_extra.py`、新回归脚本；已提交（`[运维]`），未部署。
+- **状态**：改动 `pyserver/ops_log.py`（新）、`config.py`、`service.py`、`world_extra.py`、新回归脚本；已提交（`[运维]`），已随 8aaec66 部署上线（线上 drop 日志已落地）。
+
+## §193 离线修炼每图并发上限 2 → 10（2026-11-29，未部署）
+- **触发**：分析「测试1」今日未挂机时发现它卡在 D001 名额上限（当时 agents 已有叶奈法 + Garden，`perMapLimit=2`）；直接原因是余额耗尽（balance=0、今日 70/360 分、未领令牌），名额是第二道门槛。用户拍板：`perMapLimit` 放宽到 10，「怪不够再说」。
+- **改动**：`config/server.properties` 显式加 `afk.perMapLimit=10`；`pyserver/config.py` 三处默认值（DEFAULTS / dataclass / load 回退）由 2 同步改为 10，避免显式配置缺失时行为回退。全服上限 `maxAgents=10` 不变。
+- **验证**：本地 `load()` 读回 10；`test_afk_offline.py` 57/57 全绿（含名额闸门用例，它用显式 override 不受默认值影响）；`git diff --check` 通过。
+- **状态**：已提交（`[离线]`）、已部署；部署发生在提交前，镜像内容随工作区进包但版本号仍是当时的 HEAD 8aaec66 → 版本号无法区分这次部署。线上 `server.properties` 与 `/api/afk` 均读回 10，3 个会话重启后全部续挂（各补 60 分钟）。

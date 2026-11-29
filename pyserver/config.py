@@ -35,7 +35,7 @@ DEFAULTS: dict[str, str] = {
     # 测试期默认值调低方便体验；正式服建议 minLevel>=30、excludedMaps 加长。
     "afk.minLevel": "15",              # 开启离线修炼的等级门槛
     "afk.excludedMaps": "0",           # 黑名单地图（逗号分隔），默认只禁比奇省
-    "afk.perMapLimit": "2",            # 每张图离线代理并发上限，超出拒绝
+    "afk.perMapLimit": "10",           # 每张图离线代理并发上限，超出拒绝（2026-11-29 从 2 放宽）
     "afk.maxAgents": "10",             # 全服离线代理总量上限
     "afk.dailyMinutes": "360",         # 每角色每日修炼总时长（分钟）
     "afk.expRate": "0.7",              # 离线经验系数（掉落/金币不打折）
@@ -120,7 +120,7 @@ class ServerConfig:
     # ---- 离线修炼 ----
     afk_min_level: int = 15
     afk_excluded_maps: tuple[str, ...] = ("0",)
-    afk_per_map_limit: int = 2
+    afk_per_map_limit: int = 10
     afk_max_agents: int = 10
     afk_daily_minutes: int = 360
     afk_exp_rate: float = 0.7
@@ -304,7 +304,7 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         backlog=as_int("server.backlog", None, None, 256),
         afk_min_level=as_int("afk.minLevel", None, None, 15),
         afk_excluded_maps=_maps("afk.excludedMaps", "0"),
-        afk_per_map_limit=as_int("afk.perMapLimit", None, None, 2),
+        afk_per_map_limit=as_int("afk.perMapLimit", None, None, 10),
         afk_max_agents=as_int("afk.maxAgents", None, None, 10),
         afk_daily_minutes=as_int("afk.dailyMinutes", None, None, 360),
         afk_exp_rate=max(0.0, as_float("afk.expRate", None, None, 0.7)),

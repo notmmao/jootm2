@@ -209,7 +209,8 @@
   验收：`test_autopilot*` 全绿 + 60s 真实挂机数据不退化。
 - **阶段 1：离线挂机 MVP**
   OfflineSink + OfflineAgentManager + 生命周期（分叉点/登录接管/停机结算/**自动复活+连死熔断/
-  重启自动续挂**）+ 落库（afk_plan / afk_sessions / afk_reports / 余额三列 + 新号赠送）+
+  重启自动续挂**）+ 落库（afk_sessions / afk_reports / 余额三列 + 新号赠送；
+  在线设定的待生效计划 ``afk_plan`` 仅存角色内存对象、不落库，重启后需重新设定）+
   资源保护闸门（全部走 server.properties）+ 玛法领路人令牌领取（§3.6）+ 离线报告登录展示。
   v1 无补给闭环。
   验收：下线后经验继续增长、其他在线玩家能看到 TA 在打怪、
