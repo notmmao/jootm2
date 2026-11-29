@@ -19,6 +19,7 @@ import ast
 import collections
 import csv
 import html
+import math
 import re
 import struct
 import sys
@@ -943,6 +944,10 @@ def _map_overlay(d: Data, mid: str) -> str:
     # 同坐标多条会重叠，这是数据的真实形态（服务端也按每条记录各刷一群）。
     spawn_marks = []
     n_guard = 0
+    # 同坐标的多条记录会完全重叠（如 D003 的 13 条全在 200,200），最上层图标会把
+    # 其余全盖住，看起来像"只标了一种怪"。按坐标分组后做环形展开：每条记录仍保留
+    # 自己的图标与 tooltip，但都能露出来（偏移仅用于显示，tooltip 里仍是真实坐标）。
+    groups: dict[tuple[int, int], list[str]] = collections.defaultdict(list)
     for m, mon, cnt, x, y in d.spawns:
         if m != mid:
             continue
@@ -954,9 +959,22 @@ def _map_overlay(d: Data, mid: str) -> str:
         ap = i(mr['Appr']) if mr else 0
         icon = rel('assets/icons/mobs/' + str(ap) + '.png', 1) if ap in d.icons['mobs'] else None
         face = ('<img src="' + E(icon) + '" alt="">') if icon else '<b class="mk-dot"></b>'
-        spawn_marks.append(
-            '<span class="mk mk-spawn" data-layer="spawn" data-tip="' + E(tip) + '" '
-            + f'style="left:{_pct(x, w):.3f}%;top:{_pct(y, h):.3f}%">{face}</span>')
+        groups[(x, y)].append((tip, face))
+
+    for (x, y), items in groups.items():
+        n = len(items)
+        for k, (tip, face) in enumerate(items):
+            if n <= 1:
+                dx = dy = 0.0
+            else:
+                r = max(12.0, n * 17.0 / (2 * math.pi))
+                ang = 2 * math.pi * k / n - math.pi / 2
+                dx, dy = r * math.cos(ang), r * math.sin(ang)
+            shift = (f' translate({dx:.1f}px,{dy:.1f}px)' if (dx or dy) else '')
+            spawn_marks.append(
+                '<span class="mk mk-spawn" data-layer="spawn" data-tip="' + E(tip) + '" '
+                + f'style="left:{_pct(x, w):.3f}%;top:{_pct(y, h):.3f}%;'
+                + 'transform:translate(-50%,-50%)' + shift + '">' + face + '</span>')
 
     # 出入口：按本图坐标聚合（出口用 g[1],g[2]；入口用 g[4],g[5]）
     gates: dict[tuple[int, int], list[str]] = collections.defaultdict(list)
