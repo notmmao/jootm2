@@ -56,6 +56,14 @@ DEFAULTS: dict[str, str] = {
     "afk.logEnabled": "1",
     "afk.logDir": "data/afk-logs",
     "afk.logSampleMinutes": "1",       # 运行采样间隔（分钟），0=不采样只记关键事件
+    # ---- 服务器运维日志（JSONL，用户 2026-11-29 要求）----
+    # GM 操作 / 怪物掉落分两类文件写，路径 <ops.logDir>/<gm|drop>/<日期>.jsonl；
+    # 各自可单独关。设计目标：事后从日志分析服务器运维问题（谁在何时刷了什么、
+    # 哪张图掉率异常等）。IO 异常一律吞掉，绝不影响游戏主流程。
+    "ops.logEnabled": "1",
+    "ops.logDir": "data/ops-logs",
+    "ops.gmLogEnabled": "1",
+    "ops.dropLogEnabled": "1",
     # ---- 周末双倍活动（用户新增功能，全部可配）----
     "weekend.enabled": "1",            # 总开关
     "weekend.expRate": "2.0",          # 击杀经验倍率
@@ -141,6 +149,11 @@ class ServerConfig:
     afk_log_enabled: int = 1           # 总开关（0=完全不写日志）
     afk_log_dir: Path = PROJECT_ROOT / "data" / "afk-logs"
     afk_log_sample_minutes: int = 1    # 运行采样间隔（分钟），0=只记关键事件
+    # ---- 服务器运维日志（GM 操作 / 怪物掉落，分开存）----
+    ops_log_enabled: int = 1
+    ops_log_dir: Path = PROJECT_ROOT / "data" / "ops-logs"
+    ops_gm_log_enabled: int = 1
+    ops_drop_log_enabled: int = 1
     # PK 点衰减间隔（毫秒）。原版 ObjBase.pas:7719 是 2 分钟/点（黄名 200 分钟、
     # 红名 400 分钟清白），用户 2026-11-22 认为偏长，主动偏离改默认 15 秒/点。
     # 设回 120000 即恢复原版行为。
@@ -316,6 +329,10 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         afk_log_enabled=max(0, as_int("afk.logEnabled", None, None, 1)),
         afk_log_dir=_resolve(root, val("afk.logDir", None, None, "data/afk-logs")),
         afk_log_sample_minutes=max(0, as_int("afk.logSampleMinutes", None, None, 1)),
+        ops_log_enabled=max(0, as_int("ops.logEnabled", None, None, 1)),
+        ops_log_dir=_resolve(root, val("ops.logDir", None, None, "data/ops-logs")),
+        ops_gm_log_enabled=max(0, as_int("ops.gmLogEnabled", None, None, 1)),
+        ops_drop_log_enabled=max(0, as_int("ops.dropLogEnabled", None, None, 1)),
         pk_decay_interval_ms=max(1, as_int("pk.decayIntervalSec", None, None, 15)) * 1000,
         autopilot_bag_full_stop=as_int("autopilot.bagFullStop", None, None, 0),
         weekend_enabled=max(0, as_int("weekend.enabled", None, None, 1)),

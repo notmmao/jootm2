@@ -703,7 +703,23 @@ class WorldExtra:
                 dura = max(1, java_div(t.duraMax * (20 + int(random.random() * 81)), 100))
                 gi = GroundItem(self.new_id(), self.new_item_instance(t, dura), 0,
                                 pos[0], pos[1], now_ms(), m.map, owner_id)
-            self.add_ground_item(gi)
+            placed = self.add_ground_item(gi)
+            # 运维日志（2026-11-29）：每次实际落地一条，便于事后统计爆率、
+            # 谁捡到什么、哪张图掉落异常。日志异常由 OpsLog 吞掉。
+            log = getattr(self, "drop_log", None)
+            if log is not None:
+                item_name = e.item_name
+                is_gold = item_name == "金币"
+                log.event("drop",
+                          monster=mon, race=m.race, elite=bool(getattr(m, "elite", False)),
+                          map=m.map.name if m.map else "",
+                          x=m.x, y=m.y, dropX=pos[0], dropY=pos[1],
+                          item=item_name, gold=gi.gold if is_gold else 0,
+                          count=0 if is_gold else 1,
+                          groundId=gi.id, ownerId=owner_id,
+                          owner=(killer.name if killer is not None else ""),
+                          chance=f"{e.sel_point + 1}/{e.max_point}",
+                          boost=boost, placed=bool(placed))
 
     def roll_butch_loot(self, m, p) -> list[dict]:
         """挖肉产出：原版 ``TPlayObject.ClientGetButchItem``（ObjBase.pas:17491）
@@ -722,19 +738,33 @@ class WorldExtra:
         if getattr(m, "elite", False):
             boost *= max(0.0, float(getattr(self.config, "elite_drop_mult", 5.0)))
         out: list[dict] = []
+        log = getattr(self, "drop_log", None)
         for e in table:
             if not rates.hit(mon, e.item_name, e.sel_point + 1, e.max_point, boost):
                 continue
             if e.item_name == "金币":
                 gold = max(1, java_div(e.count, 2) + int(random.random() * e.count))
-                p.gold += int(gold * rates.amount(mon))
-                self.send_stats(p, extras={"gold"})
+                gold = int(gold * rates.amount(mon))
+                p.gold += gold
+                # 修正：extras 要 dict（send_stats 里 o.update(extras)），
+                # 原写法 {"gold"} 是 set，挖到金币时必抛 ValueError。
+                self.send_stats(p, extras={"gold": p.gold})
+                if log is not None:
+                    log.event("butch", monster=mon, map=m.map.name if m.map else "",
+                              x=m.x, y=m.y, item="金币", gold=gold,
+                              chance=f"{e.sel_point + 1}/{e.max_point}",
+                              boost=boost, by=p.name)
                 continue
             t = self.item_template_by_name(e.item_name)
             if t is None:
                 continue
             dura = max(1, java_div(t.duraMax * (20 + int(random.random() * 81)), 100))
             out.append(self.new_item_instance(t, dura))
+            if log is not None:
+                log.event("butch", monster=mon, map=m.map.name if m.map else "",
+                          x=m.x, y=m.y, item=e.item_name, gold=0,
+                          chance=f"{e.sel_point + 1}/{e.max_point}",
+                          boost=boost, by=p.name)
         return out
 
     def ground_items_json(self, p) -> list[dict]:

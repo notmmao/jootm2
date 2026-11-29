@@ -19,6 +19,7 @@ from .config import GM_ACCOUNTS, PROJECT_ROOT, ServerConfig
 from .db import Database
 from .afk import OfflineAgentManager
 from .bots import BotManager
+from .ops_log import OpsLog
 from .autopilot import (DEFAULT_PRESET, MANUAL_TYPES, PRESETS, AutoPilotManager,
                         normalize_preset)
 from .handlers_combat import COMBAT_TYPES, CombatHandlers
@@ -99,6 +100,13 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         self.config = config
         self.db = db
         self.world = GameWorld(config, db)
+        # 服务器运维日志（用户 2026-11-29）：GM 操作与怪物掉落分开存。
+        # 世界侧也挂同一份 drop 日志，掉落打点在 world_extra 里。
+        ops_on = getattr(config, "ops_log_enabled", 1)
+        self.gm_log = OpsLog(config.ops_log_dir, "gm",
+                             enabled=bool(ops_on and getattr(config, "ops_gm_log_enabled", 1)))
+        self.world.drop_log = OpsLog(config.ops_log_dir, "drop",
+                                     enabled=bool(ops_on and getattr(config, "ops_drop_log_enabled", 1)))
         self.started_at = now_ms()
         self.pending_hits: Counter[str] = Counter()
         self._reported_pending: set[str] = set()
@@ -667,9 +675,13 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         if text.startswith("@"):
             # 原版 TPlayObject.ProcessUserLineMsg：@ 开头走命令通道，不广播。
             if not p.is_gm:
+                self.gm_log.event("gm_denied", name=p.name, charId=p.character_id,
+                                  account=getattr(session, "account_name", ""),
+                                  command=text[:200], map=p.map.name if p.map else "",
+                                  x=p.x, y=p.y)
                 self.world.send_system(p, "你没有使用该命令的权限。")
                 return
-            self._gm_command(p, text[1:].strip())
+            self._gm_command(p, text[1:].strip(), session)
             return
         # 原版 ClMain.pas:3148-3153 / ObjBase.pas:11680-11691：
         # "/" 开头 = 密语，格式 "/玩家名 内容"，服务端 Say()→Whisper()→SM_WHISPER(103)。
@@ -772,7 +784,61 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                 "@解卡 角色名 | @卡死扫描 | @解卡 all  "
                 "@机器人 list|reload|名字 台词  @帮助")
 
-    def _gm_command(self, p, line: str) -> None:
+    def _gm_command(self, p, line: str, session: Any = None) -> None:
+        """GM 命令统一入口：执行前后快照 + 结果文本写运维日志（§6/ops）。
+
+        原先各分支直接 return，没有统一出口可打点；这里包一层，所有路径
+        （包括测试直接调用本方法）都会留下一条审计记录。日志失败由 OpsLog
+        内部吞掉，绝不影响命令执行。
+        """
+        raw = str(line or "")
+        parts = raw.split()
+        cmd = parts[0].lower() if parts else ""
+        args = parts[1:]
+        before = {"gold": p.gold, "level": p.level,
+                  "map": p.map.name if p.map else "", "x": p.x, "y": p.y,
+                  "bag": len(p.bag), "pk": p.pk_point}
+        replies: list[str] = []
+        orig_send = getattr(p.session, "send_json", None)
+        if callable(orig_send):
+            try:
+                def _spy(obj, _orig=orig_send, _out=replies):
+                    try:
+                        if isinstance(obj, dict) and obj.get("type") == "systemMessage":
+                            _out.append(str(obj.get("text", ""))[:200])
+                    except Exception:
+                        pass
+                    return _orig(obj)
+                p.session.send_json = _spy
+            except Exception:
+                orig_send = None
+        err = ""
+        try:
+            self._gm_command_impl(p, raw)
+        except Exception as e:
+            err = f"{type(e).__name__}: {e}"
+            raise
+        finally:
+            if orig_send is not None:
+                try:
+                    p.session.send_json = orig_send
+                except Exception:
+                    pass
+            if raw.strip():
+                after = {"gold": p.gold, "level": p.level,
+                         "map": p.map.name if p.map else "", "x": p.x, "y": p.y,
+                         "bag": len(p.bag), "pk": p.pk_point}
+                changed = {k: [before[k], after[k]] for k in before
+                           if before[k] != after[k]}
+                self.gm_log.event("gm_error" if err else "gm",
+                                  name=p.name, charId=p.character_id,
+                                  account=getattr(session, "account_name", ""),
+                                  command=raw[:300], cmd=cmd, args=args[:12],
+                                  map=before["map"], x=before["x"], y=before["y"],
+                                  before=before, changed=changed,
+                                  replies=replies[:16], error=err)
+
+    def _gm_command_impl(self, p, line: str) -> None:
         w = self.world
         parts = line.split()
         if not parts:
@@ -1185,6 +1251,8 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
     def tick(self) -> None:
         now = now_ms()
         self.world.tick(now)
+        # 运维日志批量缓冲的兜底刷盘（GM 关键事件已立即落盘）。
+        self.world.drop_log.flush()
         # 托管与共用同一个 now：动作节拍与怪物 AI / 回血在同一个 tick 内对齐。
         self.autopilot.tick(now)
         # 离线修炼代理：分钟记账（60s 节拍）、时长耗尽停机、周期落库。

@@ -1797,3 +1797,13 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **③ 赌博/彩票 NPC 连根拔**：content_policy.json npcs 加「彩票员」「赌徒」（此前只有老渔翁/地魔，彩票员×3 在比奇/盟重/毒蛇、赌徒×2 还在）。**根因坑**：`_load_npcs` 把 NPC 同时 `gm.add(npc)` 挂成地图静态 Actor，而 content_filter 只删 `world.npcs`/`npcs_by_map` 注册表——地图 actors 里还留着，`nearby`/map_snapshot 照样下发，游戏里看得见点得了（实测传送 298,317 仍见彩票员）。补刀：过滤时同步 `npc.map.remove(id)` + `world.actors.pop`。过滤后 205→200 NPC，游戏内视野扫描 0 赌博 NPC（截图 04_old_lottery_spot.png）。赌场地图（B01x/B107/8035…）与 9Ega 骰子脚本本就没在 MerChant/Npcs 出生表登记，无需处理。
 - **④ 成捆大瓶药查证（不死磕）**：结论=**原版没有「成捆卖超级药」这回事**。超级金创药/超级魔法药本身就是捆（StdMode 31，shape 100/101 → UnbindList 解开=强效金创/魔法药 x6，handlers_items._unbundle_item 已实现，右键可拆）；药店 [goods] 卖的就是这种捆（200 金币×倍率）。火炬源码 GB18030 全文检索「超级金创药/超级魔法药」0 命中，无捆装卖价/批量合成脚本；UnbindList 里 98/99（超强金创/魔法药）在本服 StdItems 没有对应 31 物品、也没有任何商店卖超强药。**没有可加的东西，维持现状**。
 - **状态**：改动 pyserver/afk.py、pyserver/autopilot.py、pyserver/content_filter.py、config/content_policy.json、frontend/core/orientation.mjs、frontend/main.mjs；§190 平板触屏改动仍未提交（等用户确认）。
+
+## §192 GM 操作与怪物掉落独立运维日志（2026-11-29）
+- **用户诉求**：GM 操作、怪物掉落都加入日志，分开存储，便于事后从日志分析服务器运维问题。
+- **实现**：新增 `pyserver/ops_log.py`（纯标准库 JSONL，按「类别/日期」分文件，缓冲 64 行/5 秒批量 flush，GM 关键事件立即落盘，IO 异常吞掉静默降级、跨零点自动切文件）。路径 `<ops.logDir>/<gm|drop>/<YYYY-MM-DD>.jsonl`，与 afk 日志完全隔离。
+- **GM 日志**：`service._gm_command` 改为薄包装 `_gm_command` + 原实现 `_gm_command_impl`，所有调用路径（WS @命令、测试/后台直调）统一留审计：`name/charId/account/command/cmd/args/map/x/y/before/changed/replies/error`；`changed` 是前后快照有差异的字段（如 `gold: [0,777]`），`replies` 抓发给操作者的 systemMessage 文本。越权 @命令另记 `gm_denied`。异常走 `gm_error` 且原样抛出。
+- **掉落日志**：`world_extra.drop_loot` 每条实际落地记一条 `drop`（怪名/race/elite/地图坐标/落点/物品/金币/groundId/归属/chance/boost/placed）；`roll_butch_loot` 记 `butch`。`service.tick` 每 tick 调 `drop_log.flush()` 兜底（GM 日志已即时落盘）。
+- **顺手修真 bug**：`roll_butch_loot` 原 `send_stats(p, extras={"gold"})` 传 set，`dict.update(set)` 必抛 ValueError（挖到金币即崩）→ 改为 `extras={"gold": p.gold}`。
+- **配置**：`ops.logEnabled`(1) / `ops.logDir`(data/ops-logs) / `ops.gmLogEnabled`(1) / `ops.dropLogEnabled`(1)，总开关与分项开关独立，关闭时不建目录、不写文件。
+- **验证**：新增 `scripts/test_ops_log.py` 25/25（缓冲/立即落盘/跨文件隔离/IO 降级/两路 GM 调用/越权/快照/掉落/挖肉/开关）；既有 test_gm_rescue 26、test_pyserver 132、test_afk_stall_recovery 18、offline 57、supply 52、maintain 46、log 47、dashboard 24、autopilot 45 全绿，test_all_messages 92/3 与基线一致（预存）。本地 3.10 起服 18082 + 真实 WS：GM @金 777 落 `gm/`（金币 0→777、回执完整），托管打怪落 `drop/`（鸡/鸡肉 butch），两类无混写，`_tmp_live_ops_check.py` ALL PASS。
+- **状态**：改动 `pyserver/ops_log.py`（新）、`config.py`、`service.py`、`world_extra.py`、新回归脚本；已提交（`[运维]`），未部署。
