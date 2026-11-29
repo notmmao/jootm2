@@ -1813,3 +1813,10 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **改动**：`config/server.properties` 显式加 `afk.perMapLimit=10`；`pyserver/config.py` 三处默认值（DEFAULTS / dataclass / load 回退）由 2 同步改为 10，避免显式配置缺失时行为回退。全服上限 `maxAgents=10` 不变。
 - **验证**：本地 `load()` 读回 10；`test_afk_offline.py` 57/57 全绿（含名额闸门用例，它用显式 override 不受默认值影响）；`git diff --check` 通过。
 - **状态**：已提交（`[离线]`）、已部署；部署发生在提交前，镜像内容随工作区进包但版本号仍是当时的 HEAD 8aaec66 → 版本号无法区分这次部署。线上 `server.properties` 与 `/api/afk` 均读回 10，3 个会话重启后全部续挂（各补 60 分钟）。
+
+## §194 平板 UI 重叠修复：托管维护按钮 vs 触屏「说/单/图/包」（2026-11-29，已提交）
+- **用户反馈**：上次 §190 平板调优放大托管系 UI 后，怀疑与触屏圆形按钮重叠，要求检查并修复。
+- **量测实证**（`scripts/_tmp_ui_overlap_check.py`，Playwright 3.9 + `?touch=1`，量 #stage 800×600 逻辑坐标两两相交）：确认存在——「清理背包」(x640~794,y214~254) 压住触屏「说/图」(y222~268)，各重叠 46×32=1472px²；展开托管设置面板 (x542~794,y161~295) 又压住「说/单/图/包」四个圆钮，并因触屏层 z-index6 截走点击。
+- **修复**（`frontend/scene/PlayScene.mjs`）：①「修装备」「清理背包」由纵向堆叠改为横向并排同一行（平板 MB_W=76、MB_T1=MB_T2=168，MB_X2=MB_L+MB_W+2），占 x640~794,y168~208，与触屏列 y222 起留 14px 间隔；桌面端坐标不变。②展开面板平板下 `right:158px` 向左弹出，右缘 636 收在维护按钮左缘 640 之前，整块落在触屏列左侧。
+- **验证**：重跑量测——默认态与展开态均只剩父子包含关系误报（autoPilotBar⊃MenuBtn、autoPilotMenu⊃afkBtn），跨组重叠全为 0；截图 `D:/tmp/touch_ui_default.png` 视觉确认四圆钮与托管按钮完全分开、文字完整；`node --check` + `git diff --check` 通过。
+- **状态**：仅改 `frontend/scene/PlayScene.mjs`（+11/-5），已提交（`[渲染]`），未部署（线上仍是 8aaec66 的旧布局）。

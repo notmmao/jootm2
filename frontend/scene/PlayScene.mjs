@@ -689,7 +689,10 @@ export class PlayScene extends Scene {
         // 折叠设置面板：默认收起，点 ▾ 展开；档位/不挖肉/离线都搬进来。
         const autoMenu = document.createElement('div');
         autoMenu.id = 'autoPilotMenu';
-        autoMenu.style.cssText = `position:absolute;right:0;top:${A_H + 1}px;width:${TP ? 252 : 212}px;`
+        // 平板：面板向左弹出——右侧 x676~776 是触屏「说/单/图/包」列（y222~320），
+        // 原 right:0 会让展开面板压住它们且被 z-index6 的触屏按钮截走点击。
+        // 右缘收到 636（维护按钮左缘 640 之前），整块面板落在触屏列左侧。
+        autoMenu.style.cssText = `position:absolute;right:${TP ? 158 : 0}px;top:${A_H + 1}px;width:${TP ? 252 : 212}px;`
             + `display:none;flex-direction:column;gap:${TP ? 8 : 5}px;padding:6px;box-sizing:border-box;`
             + 'background:rgba(12,12,12,.92);border:1px solid #8a7a4a;';
         this._autoMenuEl = autoMenu;
@@ -757,9 +760,12 @@ export class PlayScene extends Scene {
         //    本图商人就地交易，不跨图。
         // 维护与托管是两回事：不开托管也能点（执行全在服务端 MaintDriver，
         // action=maint/clean），手动操作自动中断。
-        // 触屏（平板）：整组按钮随托管条同步放大、下移避让。
-        const MB_W = TP ? 154 : 102, MB_L = TP ? 640 : 690;
-        const MB_T1 = TP ? 168 : 148, MB_T2 = TP ? 214 : 172, MB_H = A_H;
+        // 触屏（平板）：整组放大，但「修装备/清理背包」改成横向并排一行（top=168），
+        // 不再纵向堆到 top=214 —— 那里正好撞上触屏「说/图」按钮 (y222~268)。
+        // 并排后两个按钮占 x640~794,y168~208，与右侧触屏列 y222 起留出 14px 间隔。
+        const MB_W = TP ? 76 : 102, MB_L = TP ? 640 : 690;
+        const MB_T1 = TP ? 168 : 148, MB_T2 = TP ? 168 : 172, MB_H = A_H;
+        const MB_X2 = TP ? MB_L + MB_W + 2 : MB_L;
         this._maintBtn = document.createElement('div');
         this._maintBtn.id = 'autoPilotMaintBtn';
         this._maintBtn.style.cssText = `position:absolute;left:${MB_L}px;top:${MB_T1}px;`
@@ -774,7 +780,7 @@ export class PlayScene extends Scene {
 
         this._cleanBtn = document.createElement('div');
         this._cleanBtn.id = 'autoPilotCleanBtn';
-        this._cleanBtn.style.cssText = `position:absolute;left:${MB_L}px;top:${MB_T2}px;`
+        this._cleanBtn.style.cssText = `position:absolute;left:${MB_X2}px;top:${MB_T2}px;`
             + `width:${MB_W}px;height:${MB_H}px;box-sizing:border-box;line-height:${MB_H - 2}px;`
             + `text-align:center;cursor:pointer;color:#ffe9a8;font-size:${TP ? 15 : 12}px;`
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;'
