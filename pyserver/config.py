@@ -32,6 +32,9 @@ DEFAULTS: dict[str, str] = {
     "world.height": "200",
     "world.playerSpawnX": "100",
     "world.playerSpawnY": "100",
+    # 按地图覆盖刷怪倍率（JSON 对象，键为 MapInfo id，缺省 1；例 {"D022":3}）。
+    # 只作用在 MonGen 记录的数量栏，不改 gamedata，重启服务端生效。
+    "world.spawnRates": "{}",
     # ---- 离线修炼（docs/OFFLINE-AFK-PLAN.md §3.3/§3.6，全部可配）----
     # 测试期默认值调低方便体验；正式服建议 minLevel>=30、excludedMaps 加长。
     "afk.minLevel": "15",              # 开启离线修炼的等级门槛
@@ -127,6 +130,8 @@ class ServerConfig:
     world_height: int = 200
     player_spawn_x: int = 100
     player_spawn_y: int = 100
+    # 地图 id（不区分大小写）→ 刷怪数量倍率。空字典 = 全部按 MonGen 原值。
+    world_spawn_rates: dict[str, float] = field(default_factory=dict)
     backlog: int = 256
     # ---- 离线修炼 ----
     afk_min_level: int = 15
@@ -156,6 +161,8 @@ class ServerConfig:
     afk_gold_per_day: int = 5000       # 玛法领路人每日金币补助（用户 2026-11-18：金币紧张）
     afk_supply_repair: int = 1         # 补给时修理背包低持久装备（用户 2026-11-23）
     afk_supply_unbind: int = 1         # 补给时拆药水捆（用户 2026-11-23）
+    afk_supply_amulet: int = 1         # 道士回城补给时买护身符（用户 2026-11-29）
+    afk_supply_amulet_keep: int = 6    # 护身符保留张数（1 张=100 次施法）
     # ---- 离线修炼运行日志（JSONL）----
     afk_log_enabled: int = 1           # 总开关（0=完全不写日志）
     afk_log_dir: Path = PROJECT_ROOT / "data" / "afk-logs"
@@ -174,6 +181,7 @@ class ServerConfig:
     # 动态 DC 线系数覆盖：{preset: {base, hp_ref/hpFactor, ...}}，空=用代码默认。
     autopilot_dc_tuning: dict = field(default_factory=dict)
     autopilot_unbind: int = 1          # 在线托管缺药时自动拆药水捆
+    autopilot_taoist_support: int = 1  # 道士自动召唤骷髅 / 幽灵盾 / 神圣战甲（在线+离线）
     autopilot_rescue: int = 1          # 在线托管自动解困总开关
     autopilot_escape_scroll: int = 1   # 零进展时允许用随机/逃脱卷脱身
     # ---- 周末双倍活动 ----
@@ -299,6 +307,33 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
             return {}
         return data if isinstance(data, dict) else {}
 
+    def _spawn_rates() -> dict[str, float]:
+        """world.spawnRates：JSON 对象，如 ``{"D022": 3}``。
+
+        坏配置只忽略对应项，不让服务端启动失败；倍率上限 20 防误配把双核机器打爆。
+        """
+        raw = val("world.spawnRates", None, None, "{}").strip()
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            return {}
+        if not isinstance(data, dict):
+            return {}
+        out: dict[str, float] = {}
+        for map_id, rate in data.items():
+            key = str(map_id).strip().lower()
+            if not key or isinstance(rate, bool):
+                continue
+            try:
+                r = float(rate)
+            except (TypeError, ValueError):
+                continue
+            if 0 <= r <= 20:
+                out[key] = r
+        return out
+
     def _weekday_tuple(prop: str, default: str) -> tuple[int, ...]:
         out: list[int] = []
         for part in _maps(prop, default):
@@ -328,6 +363,7 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         world_height=as_int("world.height", None, None, 200),
         player_spawn_x=as_int("world.playerSpawnX", None, None, 100),
         player_spawn_y=as_int("world.playerSpawnY", None, None, 100),
+        world_spawn_rates=_spawn_rates(),
         backlog=as_int("server.backlog", None, None, 256),
         afk_min_level=as_int("afk.minLevel", None, None, 15),
         afk_excluded_maps=_maps("afk.excludedMaps", "0"),
@@ -353,6 +389,8 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         afk_gold_per_day=as_int("afk.goldPerDay", None, None, 5000),
         afk_supply_repair=max(0, as_int("afk.supplyRepair", None, None, 1)),
         afk_supply_unbind=max(0, as_int("afk.supplyUnbind", None, None, 1)),
+        afk_supply_amulet=max(0, as_int("afk.supplyAmulet", None, None, 1)),
+        afk_supply_amulet_keep=max(0, as_int("afk.supplyAmuletKeep", None, None, 6)),
         afk_log_enabled=max(0, as_int("afk.logEnabled", None, None, 1)),
         afk_log_dir=_resolve(root, val("afk.logDir", None, None, "data/afk-logs")),
         afk_log_sample_minutes=max(0, as_int("afk.logSampleMinutes", None, None, 1)),
@@ -364,6 +402,7 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         autopilot_bag_full_stop=as_int("autopilot.bagFullStop", None, None, 0),
         autopilot_dc_tuning=_dc_tuning(),
         autopilot_unbind=max(0, as_int("autopilot.unbind", None, None, 1)),
+        autopilot_taoist_support=max(0, as_int("autopilot.taoistSupport", None, None, 1)),
         autopilot_rescue=max(0, as_int("autopilot.rescue", None, None, 1)),
         autopilot_escape_scroll=max(0, as_int("autopilot.escapeScroll", None, None, 1)),
         weekend_enabled=max(0, as_int("weekend.enabled", None, None, 1)),

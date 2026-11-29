@@ -91,6 +91,13 @@ def make_env(meat=(), equipment=None, repair_npc=True, repair_price_ok=True,
                                           acMin=30, macMin=40, name="太阳水"))
     tmpls.setdefault(712, SimpleNamespace(stdMode=0, durabilityMax=0, price=2000,
                                           acMin=50, macMin=80, name="强效太阳水"))
+    # 回城卷(StdMode3/Shape3) 与其它卷轴：清理只碰前者且只卖超过 4 张的部分
+    tmpls.setdefault(720, SimpleNamespace(stdMode=3, shape=3, durabilityMax=0,
+                                          price=100, name="回城卷"))
+    tmpls.setdefault(721, SimpleNamespace(stdMode=3, shape=5, durabilityMax=0,
+                                          price=100, name="行会回城卷"))
+    tmpls.setdefault(722, SimpleNamespace(stdMode=3, shape=2, durabilityMax=0,
+                                          price=100, name="随机传送卷"))
 
     p_map = SimpleNamespace(name="0", height=100)
     npc = SimpleNamespace(id=55, merchant=True, map=p_map, x=8, y=8, name="铁匠",
@@ -404,6 +411,59 @@ check("太阳水/强效太阳水留在背包",
       sorted(int(i["makeIndex"]) for i in p.bag) == [5, 6, 7, 8, 61, 62],
       f"bag={[int(i['makeIndex']) for i in p.bag]}")
 check("收尾 maint=None", pilot.maint is None)
+
+# ---- 多余回城卷清理（用户 2026-11-29：保留 4 张，与补券互不混淆）----
+print("\n[15] 回城卷候选：只认 StdMode3/Shape3，>4 张才列多余的")
+from pyserver.afk import (TOWN_SCROLL_KEEP, excess_town_scroll_cands,  # noqa: E402
+                          is_town_scroll)
+_w_scroll = SimpleNamespace(item_templates={
+    720: SimpleNamespace(stdMode=3, shape=3),
+    721: SimpleNamespace(stdMode=3, shape=5),
+    722: SimpleNamespace(stdMode=3, shape=2),
+    723: SimpleNamespace(stdMode=31, shape=108)})
+check("保留线=4", TOWN_SCROLL_KEEP == 4)
+check("只认回城卷(3/3)", is_town_scroll(_w_scroll.item_templates[720])
+      and not any(is_town_scroll(_w_scroll.item_templates[i]) for i in (721, 722, 723)))
+_p_scroll = SimpleNamespace(bag=[item(i, 720, std_mode=3) for i in range(1, 6)]
+                                + [item(11, 721, std_mode=3), item(12, 722, std_mode=3)])
+check("5 张回城卷 → 只列 1 张多余的",
+      [int(i["makeIndex"]) for i in excess_town_scroll_cands(_w_scroll, _p_scroll)] == [1])
+_p_scroll.bag.pop(0)
+check("剩 4 张 → 一张不卖", len(excess_town_scroll_cands(_w_scroll, _p_scroll)) == 0)
+
+print("\n[16] clean 按钮：6 张回城卷卖到剩 4 张，行会/随机卷不动")
+pilot, srv, w, p, calls = make_env(
+    bag_items=[item(i, 720, std_mode=3) for i in range(1, 7)]
+              + [item(11, 721, std_mode=3), item(12, 722, std_mode=3)])
+flow = MaintenanceFlow(started_at=1000, mode="clean")
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=40)
+check("只卖 2 张回城卷", sorted(int(c["makeIndex"]) for c in calls["sell"]) == [1, 2],
+      f"sell={calls['sell']}")
+check("背包留 4 回城 + 行会 + 随机",
+      sorted(int(i["makeIndex"]) for i in p.bag) == [3, 4, 5, 6, 11, 12],
+      f"bag={[int(i['makeIndex']) for i in p.bag]}")
+check("没有丢弃回城卷", len(calls["drop"]) == 0)
+check("收尾 maint=None", pilot.maint is None)
+
+print("\n[17] clean 按钮：恰好 4 张回城卷时不卖，「补券」判定不受影响")
+pilot, srv, w, p, calls = make_env(
+    bag_items=[item(i, 720, std_mode=3) for i in range(1, 5)])
+flow = MaintenanceFlow(started_at=1000, mode="clean")
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=30)
+check("4 张一张不动", len(calls["sell"]) == 0 and len(calls["drop"]) == 0
+      and len(p.bag) == 4, f"sell={calls['sell']} drop={calls['drop']}")
+check("收尾 maint=None", pilot.maint is None)
+
+print("\n[18] clean 按钮：商人拒收回城卷时也不丢（卷轴属保护物资）")
+pilot, srv, w, p, calls = make_env(
+    sell_price=-1, bag_items=[item(i, 720, std_mode=3) for i in range(1, 8)])
+flow = MaintenanceFlow(started_at=1000, mode="clean")
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=40)
+check("7 张全留，无卖无丢", len(p.bag) == 7 and not calls["sell"] and not calls["drop"],
+      f"bag={len(p.bag)} sell={calls['sell']} drop={calls['drop']}")
 
 print(f"\n结果: {P} PASS / {F} FAIL")
 sys.exit(1 if F else 0)

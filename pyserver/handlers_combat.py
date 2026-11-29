@@ -1431,15 +1431,16 @@ class CombatHandlers:
             for nb in w.nearby(p.map, tx, ty, 3):
                 if not isinstance(nb, Player) or not nb.alive:
                     continue
-                # DefenceUp / MagDefenceUp：只延长不缩短，AC/MAC 上限 +2+等级/7
-                if nb.ac_buff_until < now + n * 1000:
-                    nb.ac_buff_until = now + n * 1000
-                    if magic_id == 15:
-                        nb.ac_buff_bonus = 2 + nb.level // 7
-                        nb.mac_buff_bonus = 0
-                    else:
-                        nb.mac_buff_bonus = 2 + nb.level // 7
-                        nb.ac_buff_bonus = 0
+                # 原版 STATE_DEFENCEUP / STATE_MAGDEFENCEUP 各自计时、可同时存在
+                # （ObjBase.pas:7171-7205、4811-4819）：15 神圣战甲加 AC，
+                # 14 幽灵盾加 MAC，互不覆盖；只延长不缩短（MagDefenceUp 语义）。
+                if magic_id == 15:
+                    until_attr, bonus_attr = "ac_buff_until", "ac_buff_bonus"
+                else:
+                    until_attr, bonus_attr = "mac_buff_until", "mac_buff_bonus"
+                if getattr(nb, until_attr) < now + n * 1000:
+                    setattr(nb, until_attr, now + n * 1000)
+                    setattr(nb, bonus_attr, 2 + nb.level // 7)
                     nb.recompute(w)
                     w.send_stats(nb)
                 buffed += 1

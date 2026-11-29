@@ -28,7 +28,8 @@ from .afk_log import AfkSessionLog
 from .autopilot import (CLEAN_INTERVAL_MS, DEFAULT_PRESET, PRESETS, STUCK_MS,
                         AutoPilot, _find_town_scroll, _template,
                         npc_really_repairs, attack_interval_ms, normalize_preset)
-from .util import RED_NAME_PK_POINT, SLOT_NAMES, U_DRESS, U_WEAPON
+from .util import (RED_NAME_PK_POINT, SLOT_NAMES, U_ARMRINGL, U_BUJUK,
+                   U_DRESS, U_WEAPON)
 from .world import BAG_SIZE, Monster, Player, now_ms
 
 
@@ -181,6 +182,51 @@ def excess_potion_cands(w, p) -> list:
         + [(job_mp_prio, w_, it, t) for w_, it, t in mp_excess]
     merged.sort(key=lambda c: (c[0], c[1]))
     return [(it, t) for _, _, it, t in merged]
+
+
+# 回城卷清理保留线（用户 2026-11-29）。**与补券是两件事**：
+# 清理只卖「超过 4 张的部分」（保留线内一张不动），补给买券仍是「不足 2 张
+# 才补买」——见 _supply_buy_town_scroll；两条链路互不引用，别把保留线改成
+# 买券目标，也别让清包把保命券卖光。
+TOWN_SCROLL_KEEP = 4
+
+
+def is_town_scroll(t) -> bool:
+    """精确识别**回城卷**（StdMode 3 / Shape 3）。
+
+    不能按名字模糊匹配「卷」：随机卷/逃脱卷是逃命物资，行会回城卷(Shape 5)
+    落点不同、回城卷包(StdMode 31)是可拆捆包，都不属于这里的清理对象。
+    """
+    return bool(t is not None and t.stdMode == 3
+                and getattr(t, "shape", -1) == 3)
+
+
+def excess_town_scroll_cands(w, p, keep: int = TOWN_SCROLL_KEEP) -> list:
+    """背包里超出保留线的回城卷（按背包顺序卖多出来的前几张）。
+
+    在线「清理背包」按钮与离线补给卖货共用同一判据（口径必须一致）：
+    ≤keep 张返回空列表，绝不动保命/回城用的那几张。
+    """
+    scrolls = []
+    for it in p.bag:
+        t = _template(w, it)
+        if is_town_scroll(t):
+            scrolls.append(it)
+    return scrolls[:max(0, len(scrolls) - max(0, keep))]
+
+
+def amulet_sheets(w, p) -> int:
+    """身上+背包的护身符总片数（1 片 = 100 耐久 = 1 次施法）。
+
+    原版 `CheckAmulet` 按 `durability // 100` 计张数（handlers_combat.py:1058），
+    这里沿用同口径，避免「身上一张满耐久护身符却判成 0 张」而反复进城采购。
+    """
+    total = 0
+    for it in list(p.equipment) + list(p.bag):
+        t = _template(w, it)
+        if t is not None and t.stdMode == 25 and getattr(t, "shape", -1) == 5:
+            total += int(it.get("durability", 0) or 0) // 100
+    return total
 
 
 def unbind_candidate(w, p, skip_mi=frozenset()):
@@ -368,6 +414,8 @@ class OfflinePilot(AutoPilot):
     supply_npc_id: int = 0        # 当前交易 NPC（调试观察用）
     supply_scroll_used: bool = False   # 本轮 GOTO_TOWN 是否已用过回城卷（防连发）
     supply_scroll_bought: bool = False # 本轮 BUY 阶段是否已尝试补买回城卷
+    supply_amulet_bought: bool = False # 本轮 BUY 阶段是否已尝试补买护身符
+    supply_amulet_try: int = 0    # 走向护身符商人连续受阻计数
     supply_scroll_try: int = 0    # 走向回城卷商人连续受阻计数
     supply_return_tries: int = 0  # 补给失败后「先回锚点」的连续尝试次数
     supply_defend_since: int = 0  # 赶路清挡路怪的起始时刻（>15s 放弃，防卡死）
@@ -947,6 +995,8 @@ class OfflinePilot(AutoPilot):
         self.supply_return_tries = 0
         self.supply_scroll_used = False    # 本轮补给用没用过回城卷（只用一次）
         self.supply_scroll_bought = False  # 本轮是否已补买回城卷
+        self.supply_amulet_bought = False  # 本轮是否已补买护身符
+        self.supply_amulet_try = 0
         self.supply_scroll_try = 0
         self.anchor_map = new_map
         self.anchor_x, self.anchor_y = self._safe_anchor(w, p, p.x, p.y)
@@ -1164,7 +1214,10 @@ class OfflinePilot(AutoPilot):
         药(StdMode 0) 的处置走过剩药水清理（用户 2026-11-27 设立，
         2026-11-29 扩到三职业）：各类药超出 ``POTION_KEEP`` 保留线的部分
         逐瓶卖（弱药先出手），keep 线内保住——战士蓝 keep=0 等于全卖。
-        卷轴(3)/符(25) 两种口径下都绝不卖（补给物资）。
+        卷轴(3)/符(25) 是补给物资，**只有回城卷例外**（用户 2026-11-29）：
+        超过 ``TOWN_SCROLL_KEEP``（4 张）的多余回城卷照卖，4 张及以内一张
+        不动。这与「不足 2 张才补买」的 ``_supply_buy_town_scroll`` 是两条
+        独立规则——清包只压上限，补券只兜下限，互不混淆。
         """
         # 已经脱下的装备必须**优先**修完穿回：这时它躺在背包里，若继续走卖货
         # 循环，最坏会被当杂物卖掉（备用武器 price 可能 ≤ 阈值）。所以流程
@@ -1202,7 +1255,14 @@ class OfflinePilot(AutoPilot):
                                        "makeIndex": int(cand.get("makeIndex", 0))})
             return
         cand = cand_t = None
-        for it in p.bag:
+        # 多余回城卷：与错药同优先级先出手，只有 >4 张才列候选。
+        for it in excess_town_scroll_cands(w, p):
+            mi = int(it.get("makeIndex", 0))
+            if mi in self.supply_unsellable:
+                continue
+            cand, cand_t = it, w.item_templates.get(int(it.get("index", 0)))
+            break
+        for it in (p.bag if cand is None else ()):
             t = w.item_templates.get(int(it.get("index", 0)))
             if t is None:
                 continue
@@ -1684,6 +1744,63 @@ class OfflinePilot(AutoPilot):
                     offers.append((npc, g, t))
         return offers
 
+    def _supply_buy_amulet(self, srv, w, p, now: int) -> bool:
+        """道士回城时顺手补护身符（用户 2026-11-29）。
+
+        与回城卷同属「便利性采购」：买不到（城里不卖/没钱/包满/够用）
+        就静默放弃，不熔断整轮补给。``keep`` 按**整张**算（1 张=100 次
+        施法）：火符+两盾长挂一小时可烧十几张，每趟只补 1 张根本撑不到
+        下一趟，默认补齐到 6 张。
+        """
+        if self.supply_amulet_bought:
+            return False
+        if p.job != 2 or not getattr(srv.config, "afk_supply_amulet", 1):
+            self.supply_amulet_bought = True
+            return False
+        keep = max(0, int(getattr(srv.config, "afk_supply_amulet_keep", 6)))
+        have_amulets = amulet_sheets(w, p) // 100
+        if have_amulets >= keep:
+            self.supply_amulet_bought = True
+            return False
+        offers = []
+        for npc in w.npcs_by_map.get(p.map.name if p.map else "", ()):
+            if not npc.merchant or npc.map is not p.map:
+                continue
+            for g in w.goods(npc):
+                t = w.item_templates.get(int(g["index"]))
+                if t is not None and t.stdMode == 25 and t.shape == 5:
+                    offers.append((npc, g, t))
+        if not offers:
+            self.supply_amulet_bought = True    # 城里不卖符：放弃
+            return False
+        npc, g, _t = min(offers, key=lambda o: max(abs(p.x - o[0].x),
+                                                   abs(p.y - o[0].y)))
+        if max(abs(p.x - npc.x), abs(p.y - npc.y)) > 12:
+            if self._step_to(srv, w, p, npc.x, npc.y, ("amulet_npc", npc.id),
+                             "补给 · 顺路补护身符", now):
+                self.supply_amulet_try = 0
+            else:
+                self.supply_amulet_try += 1
+                if self.supply_amulet_try >= 3:
+                    self.supply_amulet_try = 0
+                    self.supply_amulet_bought = True   # 够不着：放弃，别拖补给
+            return True
+        if now - self.supply_last_act_at < SUPPLY_ACT_MS:
+            return True
+        space = BAG_SIZE - len(p.bag)
+        affordable = p.gold // max(1, int(g["price"]))
+        need = max(0, keep - amulet_sheets(w, p) // 100)
+        n = max(0, min(need, space, affordable))
+        if n <= 0:
+            self.supply_amulet_bought = True    # 买不起/没格子：放弃
+            return False
+        self.supply_last_act_at = now
+        self.supply_amulet_bought = True
+        srv._buy_item(p.session, {"type": "buyItem", "npcId": npc.id,
+                                  "index": int(g["index"]), "count": n})
+        self.set_status(f"补给 · 买入护身符×{n}", now)
+        return True
+
     def _supply_buy(self, srv, w, p, now: int) -> None:
         """按职业口径补药（用户 2026-11-27 设立，2026-11-29 统一到 POTION_KEEP）：
 
@@ -1698,6 +1815,8 @@ class OfflinePilot(AutoPilot):
         手里有卷，下一趟才轮得到「卷轴优先」而不是又沿门链走路）。
         """
         if self._supply_buy_town_scroll(srv, w, p, now):
+            return
+        if self._supply_buy_amulet(srv, w, p, now):
             return
         hp_keep, mp_keep = potion_keep(p.job)
         want_mp = mp_keep > 0

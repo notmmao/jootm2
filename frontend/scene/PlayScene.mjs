@@ -145,6 +145,11 @@ const SWORD_SKILLS = new Set([25, 26, 27]);
 // 刺杀默认生效（服务端登录自动开启 longHitOn，见 doEnter），不占快捷键位
 const PASSIVE_MAGICS = new Set([3, 4, 7, 12]);
 
+// 自身/友方技能：不需要敌对目标怪，长按怪物菜单里不列出（ otherwise 点了也是空放）
+// 治愈术2 / 隐身18·19 / 召唤骷髅17 / 召唤神兽30 / 瞬息移动21 / 群体治愈29
+// 诱惑之光20 刻意不在此列——它是触屏菜单的核心用途。
+const SELF_MAGICS = new Set([2, 17, 18, 19, 21, 29, 30]);
+
 // ---- 技能特效帧（magic/magic2 库，对齐原版 EffectBase + EXPLOSIONBASE 简化映射）----
 // 每项 = 起始帧 + 连续帧数，动画帧间隔约 80ms（原版 NextFrameTime）。
 // 帧号对齐原版 EffectBase[Effect-1] 表：命中爆炸 = EffectBase + EXPLOSIONBASE(170)，
@@ -1526,7 +1531,7 @@ export class PlayScene extends Scene {
         this._log(`F${fkey} 没有绑定技能（F11 技能页 → 点技能 → 设快捷键）`, '#c9a24a');
     }
 
-    _castMagic(magicId) {
+    _castMagic(magicId, explicitTarget = null) {
         // 纯被动技能（基本剑术3/精神力战法4/攻杀7）不可施放
         if (PASSIVE_MAGICS.has(magicId)) return;
         // 原版 ClMain.pas:2421 施法前提是 CanNextAction（上一个动作播完）；
@@ -1546,9 +1551,17 @@ export class PlayScene extends Scene {
         // 法师/道士技能：朝鼠标位置释放（原版 UseMagic：MagicTarget=FocusCret，无则取鼠标格子坐标）
         const { tx, ty } = this._gridFromXY(this._lastMouse.mx, this._lastMouse.my);
         let targetId = 0, targX = tx, targY = ty;
-        const t = this.magicTarget;
-        if (t && t.id !== this.self.id) {
-            targetId = t.id;       // 悬停在目标上：以目标为落点
+        // 目标优先级：显式目标（触屏菜单点选）> 鼠标悬停 > 触屏锁定的 castTarget。
+        // 触屏没有 hover，magicTarget 永远为 null；若不回退 castTarget，
+        // targetId=0 → 服务端 CastTarget=nil → 诱惑之光/施毒等目标技能全部失效。
+        let t = explicitTarget || this.magicTarget;
+        if ((!t || t.id === this.self.id || t.hp <= 0 || t.dead)
+                && this.touch && this.touch.enabled && this.castTarget != null) {
+            const locked = this.entities.get(this.castTarget);
+            if (locked && locked.id !== this.self.id && locked.hp > 0 && !locked.dead) t = locked;
+        }
+        if (t && t.id !== this.self.id && t.hp > 0 && !t.dead) {
+            targetId = t.id;       // 以目标为落点
             targX = t.x; targY = t.y;
         }
         this.conn.send('castMagic', { magicId, targetX: targX, targetY: targY, targetId });
@@ -1784,6 +1797,12 @@ export class PlayScene extends Scene {
             if (this._navPath) this._cancelNav();
             this.castTarget = mon.id;
             this.chaseTargetId = mon.id;
+            // 触屏：长按怪弹技能菜单，直接点选目标技能施法（诱惑之光等）。
+            // 短按（合成的 mousedown）仍走 _onMouseDown 直接攻击，保留原习惯。
+            if (this.touch && this.touch.enabled) {
+                this._openMonsterSpellMenu(mon, p.x, p.y);
+                return;
+            }
             const d = this._dist(this.self, mon);
             if (d <= 1 || (d === 2 && this.self._longHit)) this._tryAttack(mon.id);
             return;
@@ -1848,6 +1867,71 @@ export class PlayScene extends Scene {
         this._actorMenu.back.remove();
         this._actorMenu.menu.remove();
         this._actorMenu = null;
+    }
+
+    /** 触屏长按怪物：列出已学的目标技能（诱惑之光/施毒/火球…），点选即对该怪施法。
+     *  这是平板施放「诱惑之光」的主入口——触屏没有鼠标悬停，靠菜单点选显式传目标。
+     *  只列主动、非战士面向技能；Potions/被动技能不出现。菜单项带技能等级显示。 */
+    _openMonsterSpellMenu(mon, px, py) {
+        if (!this.hudEl) return;
+        this._closeActorMenu();
+        const skills = (this.self && this.self.skills) ? this.self.skills : {};
+        const items = [];
+        // 攻击永远置顶（原长按行为，玩家想打怪不用再找按钮）
+        items.push(['攻击', () => {
+            this._takeOverAuto();
+            if (this._navPath) this._cancelNav();
+            this.castTarget = mon.id;
+            this.chaseTargetId = mon.id;
+            const d = this._dist(this.self, mon);
+            if (d <= 1 || (d === 2 && this.self._longHit)) this._tryAttack(mon.id);
+        }]);
+        for (const [id, sk] of Object.entries(skills)) {
+            const mid = Number(id);
+            if (!sk || PASSIVE_MAGICS.has(mid) || SWORD_SKILLS.has(mid)) continue;
+            // 自身/范围类技能不需要目标，仍可施放但落点用当前位置，不混进目标菜单
+            if (SELF_MAGICS.has(mid)) continue;
+            const name = (sk.name && String(sk.name).trim()) || `技能${mid}`;
+            const label = `${name}${sk.level > 0 ? ' Lv' + sk.level : ''}`;
+            items.push([label, () => this._castMagic(mid, mon)]);
+        }
+        const back = document.createElement('div');
+        back.id = 'actorMenuBack';
+        back.style.cssText = 'position:absolute;left:0;top:0;width:800px;height:600px;'
+            + 'pointer-events:auto;z-index:79;';
+        back.addEventListener('pointerdown', (e) => { e.stopPropagation(); this._closeActorMenu(); });
+        this.hudEl.appendChild(back);
+        const ROW = 44, W = 132;
+        const menu = document.createElement('div');
+        menu.id = 'actorMenu';
+        const head = 26;
+        const H = head + ROW * Math.min(items.length, 8) + 8;
+        // 技能多时限制高度并可滚动，避免底部按钮被挡
+        const maxH = 552;
+        const scrollH = Math.min(H, maxH);
+        const x = Math.max(4, Math.min(800 - W - 4, px - W / 2));
+        const y = Math.max(4, Math.min(600 - scrollH - 4, py - scrollH - 10));
+        menu.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${W}px;`
+            + `max-height:${maxH}px;overflow-y:auto;`
+            + 'background:rgba(10,12,16,0.96);border:2px solid #8a7448;box-sizing:border-box;'
+            + 'pointer-events:auto;z-index:80;font-family:SimSun,serif;color:#e8d9b0;'
+            + 'box-shadow:0 4px 18px rgba(0,0,0,.7);';
+        const title = document.createElement('div');
+        title.style.cssText = `height:${head - 6}px;line-height:${head - 6}px;text-align:center;`
+            + 'font-size:13px;color:#ffe9a8;background:#241d12;border-bottom:1px solid #8a7448;';
+        title.textContent = `${mon.name || '怪物'} · 施法`;
+        menu.appendChild(title);
+        for (const [label, fn] of items) {
+            const b = document.createElement('div');
+            b.textContent = label;
+            b.style.cssText = 'height:44px;line-height:44px;text-align:center;font-size:14px;'
+                + 'cursor:pointer;color:#ffe9a8;border-bottom:1px solid #3a3120;';
+            b.addEventListener('pointerdown', (e) => e.stopPropagation());
+            b.addEventListener('click', (e) => { e.stopPropagation(); this._closeActorMenu(); fn(); });
+            menu.appendChild(b);
+        }
+        this.hudEl.appendChild(menu);
+        this._actorMenu = { back, menu };
     }
 
     // 角色是否空闲（动作已完成）：self 无动作或已回到 stand
@@ -6496,13 +6580,14 @@ export class PlayScene extends Scene {
         // 让「一格最多 5 件」的堆叠看得清（拾取判定仍按格，不受偏移影响）。
         const ox = slot ? ((slot % 3) - 1) * 7 : 0;
         const oy = slot ? (Math.floor(slot / 3) - 1) * 5 : 0;
+        const looks = Number(g.looks);
         ctx.save();
         if (g.gold > 0) {
             // 金币堆：原版按数量分 5 档钱袋图标（M2Share.pas:3568 GetGoldShape，
             // <30→112 ≥30→113 ≥70→114 ≥300→115 ≥1000→116，DnItems 库）；
             // 服务端已在 itemDrop/groundItems 里下发 looks。取不到贴图时
             // 才退回黄色圆点占位。
-            if (g.looks > 0 && this._drawDropTex(ctx, g.looks, sx + ox, sy + oy)) {
+            if (looks > 0 && this._drawDropTex(ctx, looks, sx + ox, sy + oy)) {
                 // 已按钱袋图标绘制
             } else {
                 ctx.fillStyle = '#fbbf24';
@@ -6510,9 +6595,12 @@ export class PlayScene extends Scene {
                 ctx.arc(sx + 24 + ox, sy + 16 + oy, 5, 0, Math.PI * 2);
                 ctx.fill();
             }
-        } else if (g.looks > 0) {
-            // 物品：DnItems[looks] 图标（原版掉落物贴图）
-            this._drawDropTex(ctx, g.looks, sx + ox, sy + oy);
+        } else if (Number.isFinite(looks) && looks >= 0) {
+            // 物品：DnItems[looks] 图标（原版掉落物贴图，PlayScn.pas:1074）。
+            // **不能判 looks > 0**：技能书 StdMode4 的 Looks 在 DB 里就是 0
+            // （和此前「仓库保管栏技能书没图标」同一类坑），原版照样取
+            // WDnItem.Images[0]——DnItems.WIX 第 0 帧非空，画出来就是书。
+            this._drawDropTex(ctx, Math.trunc(looks), sx + ox, sy + oy);
         }
         // 同格多件时只给第一件画名字，避免文字糊成一片
         if (g.name && slot === 0) {
@@ -6534,12 +6622,16 @@ export class PlayScene extends Scene {
             if (!this._dropTexLoading.has(looks)) {
                 this._dropTexLoading.add(looks);
                 const lib = getLib('dnitems');
-                if (lib) {
-                    lib.getTexture(looks).then((t) => {
-                        if (t) this._dropTex.set(looks, t);
-                        this._dropTexLoading.delete(looks);
-                    }).catch(() => this._dropTexLoading.delete(looks));
+                if (!lib) {
+                    // 资源索引还没到（首屏竞态）时别把 looks 永久钉在 loading 里，
+                    // 否则之后纹理到了也永远不会重试——地面图标一直空白。
+                    this._dropTexLoading.delete(looks);
+                    return false;
                 }
+                lib.getTexture(looks).then((t) => {
+                    if (t) this._dropTex.set(looks, t);
+                    this._dropTexLoading.delete(looks);
+                }).catch(() => this._dropTexLoading.delete(looks));
             }
             return false;
         }

@@ -4,8 +4,9 @@
 设计原则（用户 2026-11-27 定、2026-11-29 补互斥）：
 - ×10 爆率**只写在 MonItems txt 数据层**（概率分母÷10，封顶 1/1），
   程序不改任何掉落倍率——黄圈怪在掉落计算里与普通怪一样。
-- 程序侧只做两件事：① brief_json 按 RARE_MOBS 名单下发 rare 标记，
-  前端画脚下金色光环；② _is_rare_variant 把黄圈怪排除出 5% 精英
+- 程序侧只做两件事：① brief_json 按 is_rare_mob_name（RARE_MOBS 名单 + X0 系，
+  排除 content_policy high_drop.reset）下发 rare 标记，前端画脚下金色光环；
+  ② _is_rare_variant 把黄圈怪排除出 5% 精英
   掷骰（防 elite.dropMult 叠乘 10×50=50 倍，即 item18 根因）。
 - 绿圈 = 程序 5% 精英（test_elite_monster.py 覆盖），两圈互斥。
 

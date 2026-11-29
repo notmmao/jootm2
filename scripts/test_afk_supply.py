@@ -28,7 +28,8 @@ sys.path.insert(0, str(ROOT))
 
 from pyserver.afk import (SUPPLY_BUY, SUPPLY_GOTO_ANCHOR, SUPPLY_GOTO_TOWN,  # noqa: E402
                           SUPPLY_RETRY_MS, SUPPLY_SELL, OfflinePilot,
-                          NullSession, count_potions, supply_gate_route)
+                          NullSession, amulet_sheets, count_potions,
+                          supply_gate_route)
 from pyserver.config import load  # noqa: E402
 from pyserver.db import Database  # noqa: E402
 from pyserver.service import GameService  # noqa: E402
@@ -446,6 +447,94 @@ def main() -> int:
                 q9 = Path(str(db_path9) + suffix)
                 if q9.exists():
                     q9.unlink()
+
+        print("\n=== 11. 离线补给卖货：多余回城卷卖到剩 4 张（与补券下限互不混淆）===")
+        w = srv.world
+        sC = FakeSession()
+        pC = login(srv, sC, "ScrollSell", job=0)
+        pC.level = 20
+        pC.hp = pC.max_hp = max(300, pC.max_hp)
+        pC.gold = 5000
+        clear_threats(srv, pC)
+        check("pC 放比奇杂货铺旁", place(srv, pC, 378, 298), f"pos=({pC.x},{pC.y})")
+        pC.map_change_at = 0
+        pC.bag.clear()
+        for _ in range(6):
+            assert w.give_item(pC, "回城卷", 1)
+        for _ in range(2):
+            assert w.give_item(pC, "随机传送卷", 1)   # 其它卷轴绝不能卖
+
+        def scroll_count(name="回城卷"):
+            return sum(1 for it in pC.bag if it.get("name") == name)
+
+        pilotC = make_offline(srv, pC, minutes=60)
+        pilotC._supply_begin(srv, w, pC, 5000, "测试·卖多余回城卷")
+        pilotC.supply_state = SUPPLY_SELL
+        pilotC.supply_since = 5000
+        t = 5000
+        for _ in range(20):
+            t += 700
+            pilotC._supply_sell(srv, w, pC, t)
+            if pilotC.supply_state == SUPPLY_BUY:
+                break
+        check("6 张回城卷卖到剩 4 张", scroll_count() == 4, f"n={scroll_count()}")
+        check("随机传送卷 2 张一张未动", scroll_count("随机传送卷") == 2)
+        check("金币有进账", pC.gold > 5000, f"gold={pC.gold}")
+        # 保留线内（4≥补券目标 2）→ 补券流程不该再买，证明两条规则独立
+        pilotC.supply_scroll_bought = False
+        pilotC.anchor_map = "3"     # 伪装跨图补给，逼它真的去检查补券
+        ret = pilotC._supply_buy_town_scroll(srv, w, pC, t + 700)
+        check("4 张回城卷 ≥ 补券目标 2 → 不触发买券", ret is False
+              and pilotC.supply_scroll_bought and scroll_count() == 4,
+              f"ret={ret} n={scroll_count()}")
+
+        print("\n=== 12. 道士进城补护身符（战士不买，够用不买）===")
+        sD = FakeSession()
+        pD = login(srv, sD, "AmuletBuy", job=2)
+        pD.level = 20
+        pD.hp = pD.max_hp = max(300, pD.max_hp)
+        pD.gold = 8000
+        clear_threats(srv, pD)
+        check("pD 放比奇杂货铺旁", place(srv, pD, 378, 298), f"pos=({pD.x},{pD.y})")
+        pD.map_change_at = 0
+        pD.bag.clear()
+        pilotD = make_offline(srv, pD, minutes=60)
+        pilotD._supply_begin(srv, w, pD, 6000, "测试·补护身符")
+        pilotD.anchor_map = "3"     # 伪装跨图，绕开「就地补给不买卷」短路
+        tick_t = 6000
+        for _ in range(20):
+            tick_t += 700
+            if pilotD._supply_buy_amulet(srv, w, pD, tick_t):
+                continue
+            if amulet_sheets(w, pD) // 100 >= 6:
+                break
+        check("道士进城买到护身符", amulet_sheets(w, pD) // 100 >= 6,
+              f"sheets={amulet_sheets(w, pD)} bag={len(pD.bag)}")
+        check("默认补齐到 6 张（够长挂一轮）",
+              amulet_sheets(w, pD) == 600
+              and sum(1 for it in pD.bag if (
+                  (t := w.item_templates.get(int(it.get("index", 0)))) is not None
+                  and t.stdMode == 25 and t.shape == 5)) == 6,
+              f"sheets={amulet_sheets(w, pD)}")
+        check("买符不把整轮补给判失败", pilotD.supply_fails == 0)
+        # 已有满耐久一张（100 片）→ 绝不再买
+        pilotD.supply_amulet_bought = False
+        gold_before = pD.gold
+        ret = pilotD._supply_buy_amulet(srv, w, pD, tick_t + 700)
+        check("护身符够用时不重复买", ret is False
+              and pilotD.supply_amulet_bought and pD.gold == gold_before,
+              f"gold {gold_before}→{pD.gold}")
+        # 战士不买符
+        sE = FakeSession()
+        pE = login(srv, sE, "AmuletSkip", job=0)
+        clear_threats(srv, pE)
+        check("pE 放比奇杂货铺旁", place(srv, pE, 378, 298), f"pos=({pE.x},{pE.y})")
+        pE.bag.clear()
+        pilotE = make_offline(srv, pE, minutes=60)
+        pilotE._supply_begin(srv, w, pE, 7000, "测试·战士不买符")
+        ret = pilotE._supply_buy_amulet(srv, w, pE, 7000)
+        check("战士跳过护身符采购", ret is False
+              and pilotE.supply_amulet_bought and amulet_sheets(w, pE) == 0)
     finally:
         db.close()
         for suffix in ("", "-wal", "-shm"):

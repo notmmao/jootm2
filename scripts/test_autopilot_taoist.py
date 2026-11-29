@@ -258,6 +258,72 @@ def main() -> None:
               f"cd2={p.skill_cooldown.get(2)}")
     check("卸符后治愈照放", 2 in rec.casts, f"casts={rec.casts}")
 
+    print("\n[8] 学会召唤骷髅(17) → 自动召唤，宝宝活着不重复召唤")
+    clear_mobs(srv, p)
+    p.hp, p.mp = p.max_hp, 500
+    p.skills[17] = {"level": 0, "train": 0, "key": 0}
+    p.skill_cooldown.clear()
+    wear_amulet(1000)
+    rec.reset()
+    tick(3)      # 上一节治愈术占施法节拍 + 辅助检查 1s 节流，等够再查
+    check("施放了召唤骷髅(17)", 17 in rec.casts, f"casts={rec.casts}")
+    slave = w.actor(p.summon_id)
+    check("宝宝已出生且是变异骷髅",
+          slave is not None and isinstance(slave, Monster)
+          and slave.name == "变异骷髅",
+          f"summon_id={p.summon_id} name={getattr(slave, 'name', None)}")
+    rec.reset()
+    tick(3)
+    check("宝宝存活期间不重复召唤", 17 not in rec.casts, f"casts={rec.casts}")
+
+    print("\n[9] 幽灵盾(14)/神圣战甲(15) 自动续盾，两个状态并存")
+    p.skills[14] = {"level": 0, "train": 0, "key": 0}
+    p.skills[15] = {"level": 0, "train": 0, "key": 0}
+    p.ac_buff_until = p.mac_buff_until = 0
+    p.ac_buff_bonus = p.mac_buff_bonus = 0
+    p.recompute(w)
+    plain_ac, plain_mac = p.combat["acMax"], p.combat["macMax"]
+    p.hp, p.mp = p.max_hp, 500
+    p.skill_cooldown.clear()
+    wear_amulet(1000)
+    rec.reset()
+    tick(2)
+    check("施放了幽灵盾(14)", 14 in rec.casts, f"casts={rec.casts}")
+    rec.reset()
+    tick(2)
+    check("施放了神圣战甲术(15)", 15 in rec.casts, f"casts={rec.casts}")
+    check("魔防计时独立于物防",
+          p.mac_buff_until > now_ms() and p.ac_buff_until > now_ms(),
+          f"mac={p.mac_buff_until - now_ms()} ac={p.ac_buff_until - now_ms()}")
+    check("物防/魔防加成同时生效",
+          p.combat["acMax"] > plain_ac and p.combat["macMax"] > plain_mac,
+          f"ac {plain_ac}→{p.combat['acMax']} mac {plain_mac}→{p.combat['macMax']}")
+    rec.reset()
+    tick(2)
+    check("buff 没到期不重复放", 14 not in rec.casts and 15 not in rec.casts,
+          f"casts={rec.casts}")
+
+    print("\n[10] 没护身符 → 不施召唤/盾，也不刷「没有护身符」")
+    p.equipment[U_BUJUK] = None
+    p.bag = [it for it in p.bag if not (
+        (t := w.item_templates.get(int(it.get("index", 0)))) is not None
+        and t.stdMode == 25 and t.shape == 5)]
+    p.ac_buff_until = p.mac_buff_until = 0
+    p.summon_ids.clear()
+    p.skill_cooldown.clear()
+    p.mp = 500
+    rec.reset()
+    msgs_before = len(sess.messages)
+    tick(2)
+    check("没符不施召唤/盾",
+          17 not in rec.casts and 14 not in rec.casts and 15 not in rec.casts,
+          f"casts={rec.casts}")
+    sys_texts = [m.get("text", "") for m in sess.messages[msgs_before:]
+                 if m.get("type") == "systemMessage"]
+    check("没有「没有护身符」刷屏",
+          sum(1 for t in sys_texts if "没有护身符" in t) == 0,
+          f"sys={sys_texts}")
+
     print(f"\n结果: {PASS} passed, {FAIL} failed")
     sys.exit(1 if FAIL else 0)
 

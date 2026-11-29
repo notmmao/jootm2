@@ -120,6 +120,13 @@ MAGE_ATTACK_SKILLS = (11, 5, 1)
 # 道士耗蓝吃饭技能：治愈术(2)、灵魂火符(13)——补蓝判据只看这两招
 # （毒系(4/15 等)施放同耗蓝，纳入会让「最低耗蓝」更宽松，无害）。
 TAOIST_MP_SKILLS = (2, 13)
+# 道士自动辅助技能（用户 2026-11-29）：召唤骷髅(17)、幽灵盾(14, 魔防)、
+# 神圣战甲术(15, 物防)。都是自身/宝宝增益，不参与选怪，只在挂机空档释放。
+TAOIST_SUMMON_SKILL = 17
+TAOIST_BUFF_SKILLS = (14, 15)          # 先魔防后物防，一个 tick 最多放一个
+SUPPORT_CHECK_MS = 1_000               # 辅助检查节流（不占 100ms tick）
+SUMMON_RETRY_MS = 10_000               # 宝宝死后的重召间隔，防空蓝/空符连烧
+BUFF_REFRESH_MS = 15_000               # buff 剩余不足这个时长才续
 
 # 法师放风筝：被「强怪」贴身时不站着硬扛，先拉开到约 4 格再施法。
 # 这是托管策略（原版无托管，玩家手动走位），不是原版对齐项，数值为可调经验值。
@@ -684,7 +691,8 @@ class MaintenanceFlow:
     # _drop_junk_when_full 的判定口径，但只在**当前地图**就地交易，不跨图）----
     def _clean_step(self, drv, srv, w, p, now: int) -> None:
         from .afk import (SUPPLY_JUNK_MAX_PRICE, SUPPLY_SELL_MAX_PRICE,
-                          excess_potion_cands, is_dig_junk, is_dual_potion)
+                          excess_potion_cands, excess_town_scroll_cands,
+                          is_dig_junk, is_dual_potion)
         # 1) 过剩药水优先（用户 2026-11-29 扩到三职业全类：超出 POTION_KEEP
         #    保留线的红/蓝逐瓶卖，弱药先出手；keep 线内保命药不动）
         cand = cand_t = None
@@ -694,8 +702,18 @@ class MaintenanceFlow:
                 continue
             cand, cand_t, reason = it, t, "过剩药水"
             break
-        # 2) 肉 3) 低价杂物（口径同锚点图就地卖：price≤100 才卖，
-        #    药/卷轴/符保护；「专程进城全清」不适用于在线就地清理）
+        # 2) 多余回城卷（用户 2026-11-29：>4 张才卖，4 张及以内是回城/保命
+        #    物资绝不动；与离线「不足 2 张才补买」是相反方向的两件事）
+        if cand is None:
+            for it in excess_town_scroll_cands(w, p):
+                if int(it.get("makeIndex", 0)) in self.unsellable:
+                    continue
+                cand = it
+                cand_t = w.item_templates.get(int(it.get("index", 0)))
+                reason = "多余回城卷"
+                break
+        # 3) 肉 4) 低价杂物（口径同锚点图就地卖：price≤100 才卖，
+        #    药/其它卷轴/符保护；「专程进城全清」不适用于在线就地清理）
         if cand is None:
             for it in p.bag:
                 t = w.item_templates.get(int(it.get("index", 0)))
@@ -731,7 +749,7 @@ class MaintenanceFlow:
             self.sold += 1
             drv.set_status(f"清理 · 卖掉{reason} {self.sold} 件", now)
             return
-        # 4) 卖得掉的都清完了 → 丢商人不肯收的低价垃圾（一次一件，保护
+        # 5) 卖得掉的都清完了 → 丢商人不肯收的低价垃圾（一次一件，保护
         #    卷轴/符/肉与高价货；药水只丢超出 POTION_KEEP 保留线的过剩
         #    部分——keep 线内是保命物资；离线版只在满包时丢，在线按钮是
         #    主动清包指令，垃圾直接丢不必等满包）
@@ -1082,7 +1100,9 @@ class AutoPilot:
     last_butch_at: int = 0
     last_bag: int = 0              # 背包数快照：挖肉/拾取得手也是「进展」信号
     last_gold: int = 0
-    acted: bool = False            # 本 tick 已做过「主动动作」（治愈术），跳过攻击
+    acted: bool = False            # 本 tick 已做过「主动动作」（治愈术/召唤/盾），跳过攻击
+    last_support_at: int = 0       # 上次道士辅助检查时刻
+    last_summon_at: int = 0        # 上次召唤骷髅时刻（死后重召节流）
     last_clean_at: int = 0         # 上次背包整理（丢低品质肉）时刻
     cleaning_meat: bool = False    # 已进入清肉模式：降到 MEAT_KEEP 份才退出
     last_equip_at: int = 0         # 上次自动补戴检查时刻
@@ -1265,6 +1285,9 @@ class AutoPilot:
             self._ensure_equipment(srv, w, p, now)   # 武器/符损毁后自动补戴
             self._maybe_unbind(srv, w, p, now)       # 缺药时自动拆药水捆
             self._survive(srv, w, p, cfg, now)
+            if not self.active:
+                return
+            self._taoist_support(srv, w, p, now)     # 召唤骷髅 / 幽灵盾 / 神圣战甲
             if not self.active:
                 return
             self._pickup(srv, w, p, cfg, now)
@@ -1539,6 +1562,71 @@ class AutoPilot:
             self.last_exp = p.exp
             self.last_progress_at = now
         return True
+
+    def _cast_support(self, srv, p, t, magic_id: int, now: int, label: str) -> bool:
+        """代发自身/宝宝增益技能，统一占一个 tick 与原版施法节拍。"""
+        srv._cast_magic(p.session, {"type": "castMagic", "magicId": magic_id,
+                                    "targetId": 0, "targetX": p.x, "targetY": p.y})
+        self.acted = True
+        self.last_cast_at = now
+        self.last_cast_beat = max(t.delay, int(SPELL_INPUT_BASE_MS + t.delay / 10))
+        self.set_status(label, now)
+        return True
+
+    def _taoist_support(self, srv, w, p, now: int) -> bool:
+        """道士自动召唤骷髅 + 幽灵盾/神圣战甲（用户 2026-11-29）。
+
+        都是「不打架时顺手放」的辅助：治愈/喝药在 ``_survive`` 里先行，
+        本方法只在还空着一个动作时出手；每个 tick 最多放一招，复用
+        ``_spell_ready`` 的客户端输入节拍与服务端技能 CD 双重节流。
+        没学 / 没蓝 / 没符 / 冷却中一律静默跳过，绝不刷「魔法值不足」。
+        """
+        if p.job != 2 or self.acted:
+            return False
+        if not getattr(srv.config, "autopilot_taoist_support", 1):
+            return False
+        if now - self.last_support_at < SUPPORT_CHECK_MS:
+            return False
+        self.last_support_at = now
+        if self._step_busy(now):
+            return False
+        stamp = now_ms()
+        # 1) 召唤骷髅：任意存活宝宝（含诱惑之光抓的怪）都不再重复召唤。
+        #    原版 MakeSlave 在宝宝活着时也会先消耗符再返回 False，务必自查。
+        if TAOIST_SUMMON_SKILL in p.skills \
+                and now - self.last_summon_at >= SUMMON_RETRY_MS:
+            t = w.magic_templates.get(TAOIST_SUMMON_SKILL)
+            if (t is not None
+                    and stamp - p.skill_cooldown.get(TAOIST_SUMMON_SKILL, 0) >= t.delay
+                    and self._spell_ready(t, now)
+                    and p.mp >= spell_cost(t, skill_level(p, TAOIST_SUMMON_SKILL))
+                    and srv._find_amulet(p, 1, 1) is not None
+                    and not any((a := w.actor(sid)) is not None and a.alive
+                                for sid in p.summon_ids)):
+                self.last_summon_at = now
+                return self._cast_support(srv, p, t, TAOIST_SUMMON_SKILL, now,
+                                          "召唤骷髅")
+        # 2) 防御类 buff：幽灵盾(魔防) / 神圣战甲术(物防)，各自独立计时，
+        #    临近到期才续。原版两个 STATE 并存（ObjBase.pas:4811-4819）。
+        for magic_id in TAOIST_BUFF_SKILLS:
+            if magic_id not in p.skills:
+                continue
+            t = w.magic_templates.get(magic_id)
+            if t is None:
+                continue
+            until_attr = ("mac_buff_until" if magic_id == 14 else "ac_buff_until")
+            if getattr(p, until_attr) - stamp >= BUFF_REFRESH_MS:
+                continue
+            if stamp - p.skill_cooldown.get(magic_id, 0) < t.delay:
+                continue
+            if not self._spell_ready(t, now):
+                continue
+            if p.mp < spell_cost(t, skill_level(p, magic_id)):
+                continue
+            if srv._find_amulet(p, 1, 1) is None:
+                continue
+            return self._cast_support(srv, p, t, magic_id, now, f"{t.name} · 自我强化")
+        return False
 
     def _taoist_fire(self, srv, w, p, target, now: int) -> bool:
         """道士远程灵魂火符（原版 SKILL_FIRECHARM？13，每次 1 张符）。
@@ -2536,6 +2624,8 @@ class AutoPilotManager:
         pilot.last_attack_at = 0
         pilot.last_cast_at = 0
         pilot.last_cast_beat = 0
+        pilot.last_support_at = 0
+        pilot.last_summon_at = 0
         pilot.kite_until = 0
         pilot.kite_target_id = 0
         self._ensure_thrust(p, key)

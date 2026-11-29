@@ -10,6 +10,7 @@ import itertools
 import json
 import random
 import time
+from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import Any, Iterable
@@ -296,6 +297,39 @@ RARE_MOBS = frozenset({
     # 等），掉落口径与 0 版同级 → 黄圈标记。
     "骷髅精灵",
 })
+
+
+# 内容策略 high_drop.reset 里的怪已被 content_filter 把掉落表换回普通表
+# （test_rare_mob.py 有断言），不能因名字带 0 就误亮黄圈、误导玩家。
+def _load_rare_exclusions() -> frozenset[str]:
+    p = Path(__file__).resolve().parents[1] / "config" / "content_policy.json"
+    try:
+        data = json.loads(p.read_text(encoding="utf-8"))
+        return frozenset(data.get("high_drop", {}).get("reset", {}) or {})
+    except (OSError, ValueError, TypeError):
+        return frozenset()
+
+
+RARE_MOB_EXCLUSIONS = _load_rare_exclusions()
+
+
+def is_rare_mob_name(name: str) -> bool:
+    """黄圈怪的**下发口径**：名单内高爆怪，或「X0 系」（尾 0 且基名非纯数字）。
+
+    2026-11-29 沃玛寺庙一层反馈：_is_rare_variant 早已用「X0 系」泛化规则把
+    沃玛战士0/勇士0/战将0/火焰沃玛0/山洞蝙蝠0 排除出绿圈精英掷骰，但
+    brief_json 只查上面的硬编码名单 → 这批怪既没绿圈也没黄圈。名单与泛化
+    规则必须同口径；Monster.brief_json 拿不到 world.monster_templates，
+    不能复用 _is_rare_variant 的模板查询，故这里按名字规则判定（实际能刷出
+    的怪必有模板，与该口径一致）。名字带数字后缀是 Monster.DB 变体编号
+    （M2Share.pas:3630 FilterShowName），前端无法自行分辨，必须服务端下发。
+    """
+    if name in RARE_MOB_EXCLUSIONS:
+        return False
+    if name in RARE_MOBS:
+        return True
+    return name.endswith("0") and len(name) > 1 and not name[:-1].isdigit()
+
 
 # Boss 名单（用户 2026-11-29：Boss 脚下红圈）。双口径：
 # 1) BOSS_RACES = 火炬源码里派发到专门 Boss 怪物类的 race（UsrEngn.pas:1831
@@ -843,8 +877,14 @@ class Player(Actor):
             c["scMin"] += 1
             c["scMax"] += 2
 
-        if self.ac_buff_until > now_ms():
+        # 原版 STATE_DEFENCEUP / STATE_MAGDEFENCEUP 是**两个独立状态**
+        # （ObjBase.pas:4811-4819），两种盾可同时生效。此前共用一个
+        # ac_buff_until、后放的会把先放的加成清成 0，托管连环放盾时
+        # 实际只保留最后一招。
+        stamp = now_ms()
+        if self.ac_buff_until > stamp:
             c["acMax"] += self.ac_buff_bonus
+        if self.mac_buff_until > stamp:
             c["macMax"] += self.mac_buff_bonus
 
         # 原版 RecalcAbilitys（ObjBase.pas:3424-3451）：状态药水按 6 槽叠加，
@@ -1173,11 +1213,12 @@ class Monster(Actor):
         # 绿圈精英（用户 2026-11-23）：前端据此把名字染绿 + 画脚下绿色光环
         # （2026-11-29 起不再加「精英·」前缀）。
         o["elite"] = bool(self.elite)
-        # 黄圈精英（用户 2026-11-27）：RARE_MOBS 名单（0版烘焙系 + 骷髅精灵），
-        # 不改名字不改属性，前端画脚下金色光环。构造点多（spawn/respawn/GM 刷怪），
-        # 在出口判定比逐处设字段可靠——名字即身份，名单（上方 RARE_MOBS）改了
-        # 要同步核对 bake_rare_mob_drops.py BAKE_MAP。
-        o["rare"] = self.name in RARE_MOBS
+        # 黄圈精英（用户 2026-11-27 设立，2026-11-29 沃玛一层修正口径）：
+        # 不改名字不改属性，前端画脚下金色光环。判定走 is_rare_mob_name，
+        # 与 _is_rare_variant 的「X0 系」排除绿圈口径一致——此前只查 RARE_MOBS
+        # 名单导致沃玛 0 版怪既不亮黄圈也不参与绿圈。构造点多（spawn/respawn/
+        # GM 刷怪），在出口判定比逐处设字段可靠。
+        o["rare"] = is_rare_mob_name(self.name)
         # Boss 红圈（用户 2026-11-29）：race 走火炬专门 Boss 类，或名字在
         # BOSS_MOBS（骷髅精灵/钉耙猫王等普通 race 的经典 Boss）。
         o["boss"] = (int(self.race or 0) in BOSS_RACES
@@ -1490,12 +1531,34 @@ class GameWorld(WorldExtra):
         return None
 
     def spawn_monsters(self, game_map: GameMap) -> int:
+        # 按地图倍率（config/server.properties 的 world.spawnRates）：只放大
+        # MonGen 数量栏，不动 gamedata。死亡重生是 1 只死怪补 1 只新怪
+        # （_respawn_dead），所以首刷放大后稳态密度自然保持同倍率。
+        raw_rates = getattr(self.config, "world_spawn_rates", None) or {}
+        # 配置解析已转小写；这里再归一化一次，兼容测试/脚本直接替换 config 的注入方式。
+        rates = {str(k).lower(): v for k, v in raw_rates.items()}
+        spawn_rate = max(0.0, float(rates.get(game_map.name.lower(), 1.0)))
+        base_total = sum(max(e.count, 0) for e in self.mon_gen_entries
+                         if e.map_id == game_map.name)
         spawned = 0
         for entry in self.mon_gen_entries:
             if entry.map_id != game_map.name:
                 continue
             t = self.monster_templates.get(entry.monster_name)
             if t is None:
+                continue
+            # 倍率为 1 时逐字沿用 MonGen 原值；>1 四舍五入、<1 向下取整但保底 1 只。
+            raw_count = max(entry.count, 0)
+            if spawn_rate == 1.0:
+                count = raw_count
+            elif spawn_rate > 1.0:
+                count = int(raw_count * spawn_rate + 0.5)
+            else:
+                # 保底很重要：教主/守卫/0 版怪的 count 都是 1，纯向下取整会让
+                # 0.5 倍就没教主、0.25 倍有 24/42 条记录完全不刷。MonGen 写了
+                # 条目就代表这张图该有这种怪，降密度不该把 Boss 一起抹掉。
+                count = max(1, int(raw_count * spawn_rate)) if raw_count > 0 else 0
+            if count <= 0:
                 continue
             # 原版 RegenMonsters（UsrEngn.pas:34055-34110）落点两分支：
             #   Random(100) < SmallZenRate → 整群先抽一个中心点，逐只 ±10 聚在其周围；
@@ -1510,7 +1573,7 @@ class GameWorld(WorldExtra):
                 zzx = entry.x - area + random.randint(0, area * 2)
                 zzy = entry.y - area + random.randint(0, area * 2)
                 cluster_at = (zzx, zzy)
-            for _ in range(max(entry.count, 0)):
+            for _ in range(count):
                 pos = self._mon_gen_pos(game_map, entry, area, cluster_at)
                 if pos is None:
                     continue
@@ -1520,7 +1583,9 @@ class GameWorld(WorldExtra):
                 spawned += 1
         if spawned:
             print(f"[world] map={game_map.name} {game_map.width}x{game_map.height}, "
-                  f"spawned monsters={spawned}")
+                  f"spawned monsters={spawned}"
+                  + (f" (spawnRate x{spawn_rate:g}: MonGen {base_total} -> {spawned})"
+                     if spawn_rate != 1.0 else ""))
         game_map.mon_spawned = True
         return spawned
 
@@ -1554,7 +1619,8 @@ class GameWorld(WorldExtra):
         正是玩家反馈「比 10 倍感觉高很多」的根因）。"""
         if name in RARE_MOBS:
             return True
-        return name.endswith("0") and (name[:-1] in self.monster_templates)
+        return (is_rare_mob_name(name)
+                and (name[:-1] in self.monster_templates))
 
     def _spawn_monster(self, game_map: GameMap, t, x: int, y: int,
                        respawn_interval_ms: int = 0, allow_elite: bool = True,
@@ -1586,6 +1652,7 @@ class GameWorld(WorldExtra):
                     level=t.level, race=t.race, race_img=t.raceImg, appr=t.appr,
                     template=t, spawn_x=x, spawn_y=y,
                     respawn_interval_ms=respawn_interval_ms, elite=elite,
+                    spawn_map=game_map,          # 重生回原图；漏设会全刷回默认图（比奇省）
                     spawn_area=max(spawn_area, 0))
         m.exp = exp
         if elite:
@@ -2428,10 +2495,16 @@ class GameWorld(WorldExtra):
             self.send_stats(p, extras={"healed": healed} if healed else None)
 
     def _expire_buffs(self, p: Player, now: int) -> None:
+        buff_expired = False
         if 0 < p.ac_buff_until <= now:
             p.ac_buff_until = 0
             p.ac_buff_bonus = 0
+            buff_expired = True
+        if 0 < p.mac_buff_until <= now:
+            p.mac_buff_until = 0
             p.mac_buff_bonus = 0
+            buff_expired = True
+        if buff_expired:
             p.recompute(self)
             self.send_stats(p)
         if 0 < p.shield_until <= now:
