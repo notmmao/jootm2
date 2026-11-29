@@ -7,7 +7,7 @@
 //       没有这几层的话，每次打开页面都会把几百个 512KB 分片重新下载一遍。
 
 import { assetCache } from './assetCache.mjs';
-import { opfsGet, opfsPrefetch, opfsSetBusyProbe } from './opfsStore.mjs';
+import { opfsGet, opfsPrefetch, opfsSetBusyProbe, opfsPartialGet } from './opfsStore.mjs';
 import { inflateRange } from './gzipRange.mjs';
 
 // 并发上限跟着「浏览器每域名 6 条 HTTP/1.1 连接」走：
@@ -107,6 +107,14 @@ class RangeScheduler {
                 this._resolve(item, { start: item.start, buffer: hit.buf, total: hit.total || 0 });
                 return;
             }
+            // 二级半：整文件正在预取中、但本区间已落盘 → 本地拼出，零网络。
+            // 带宽窄时这段字节本来就要下，能从半成品取就不重复请求。
+            const partial = opfsPartialGet(item.url, item.start, item.end);
+            if (partial) {
+                this.partialHits = (this.partialHits || 0) + 1;
+                this._resolve(item, { start: item.start, buffer: partial.buffer, total: partial.total });
+                return;
+            }
 
             this.totalRequests++;
             const headers = { Range: `bytes=${item.start}-${item.end}` };
@@ -196,7 +204,8 @@ class RangeScheduler {
             active: this.active.length, queue: this.queue.length,
             total: this.totalRequests, totalRequests: this.totalRequests,
             deduped: this.dedupedRequests, cacheHits: this.cacheHits,
-            opfsHits: this.opfsHits, retries: this.retries || 0,
+            opfsHits: this.opfsHits, partialHits: this.partialHits || 0,
+            retries: this.retries || 0,
             bytesDown: this.bytesDown, bytesPlain: this.bytesPlain,
             gzip: this.compressedResponses, gzipSaved: this.savedBytes,
         };

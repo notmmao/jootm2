@@ -51,7 +51,8 @@ const PREFETCH_POLL_MS = 400;
 const PREFETCH_DENY = [/\/mmap\.wil$/i];
 
 export const opfsStats = { hits: 0, misses: 0, stored: 0, storedBytes: 0,
-    prefetches: 0, prefetchBytes: 0, prefetchWire: 0, errors: 0 };
+    prefetches: 0, prefetchBytes: 0, prefetchWire: 0, errors: 0,
+    resumedSegments: 0, partialHits: 0 };
 
 // OPFS/IDB 条目名不允许奇怪字符，统一转义；长度截断 + 尾挂 url 哈希防碰撞。
 function mangleKey(url) {
@@ -76,12 +77,53 @@ function recount() {
 // ---- 启动：先试 OPFS，失败降级 IDB。无论成败都 resolve，不抛。 ----
 export async function opfsInit(ver) {
     version = versionDir(ver);
-    if (await opfsTryInit(ver)) { mode = 'opfs'; enabled = true; return true; }
-    if (await idbTryInit()) { mode = 'idb'; enabled = true; return true; }
-    console.warn('[wholeCache] OPFS 与 IndexedDB 整文件层均不可用，降级纯网络');
-    enabled = false;
-    mode = null;
-    return false;
+    let ok = false;
+    if (await opfsTryInit(ver)) { mode = 'opfs'; ok = true; }
+    else if (await idbTryInit()) { mode = 'idb'; ok = true; }
+    if (!ok) {
+        console.warn('[wholeCache] OPFS 与 IndexedDB 整文件层均不可用，降级纯网络');
+        enabled = false;
+        mode = null;
+        return false;
+    }
+    enabled = true;
+    // 断点续传：初始化段库、清旧版本半成品、把未完成段恢复到内存供本次会话复用。
+    await partsEnsure();
+    if (partDb) {
+        await partsCleanupOld(version);
+        await partsRestore();
+    }
+    return true;
+}
+
+/** 从段库恢复未完成的整文件到 partialFiles（跨会话续传的关键一步）。 */
+function partsRestore() {
+    return new Promise((resolve) => {
+        if (!partDb) { resolve(); return; }
+        try {
+            const prefix = version + '|';
+            const cur = partDb.transaction(PART_STORE, 'readonly')
+                .objectStore(PART_STORE).openCursor(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+            cur.onsuccess = () => {
+                const c = cur.result;
+                if (!c) { resolve(); return; }
+                const rest = String(c.key).slice(prefix.length);
+                const bar = rest.indexOf('|');
+                const key = rest.slice(0, bar);
+                const start = Number(rest.slice(bar + 1));
+                const buf = c.value && c.value.v;
+                if (key && Number.isFinite(start) && buf) {
+                    let p = partialFiles.get(key);
+                    if (!p) { p = { size: 0, parts: new Map() }; partialFiles.set(key, p); }
+                    p.parts.set(start, buf);
+                    // 段末端即当前已知文件下界；全齐时正好等于 fileSize。
+                    p.size = Math.max(p.size, start + buf.byteLength);
+                }
+                c.continue();
+            };
+            cur.onerror = () => resolve();
+        } catch { resolve(); }
+    });
 }
 
 async function opfsTryInit(ver) {
@@ -227,6 +269,148 @@ function idbAllKeys() {
     });
 }
 
+// ---- 预取分段持久化（断点续传） ----
+// 服务器带宽窄是核心约束：一次整文件预取动辄几十 MB，中途切后台/刷新/断网
+// 若整轮丢弃，下次从头再下 = 同一字节重复烧带宽（2026-11-29 实测缺陷）。
+// 现在每段下载成功立即落盘，重开页面跳过已下段；全齐才合并成整文件。
+// 库不带版本（避免每次换版重建库），版本前缀放在 key 里，清理按前缀做。
+const PART_DB = 'jootm2-prefetch-parts';
+const PART_STORE = 'segments';
+let partDb = null;
+
+function partDbOpen() {
+    return new Promise((resolve, reject) => {
+        if (typeof indexedDB === 'undefined') { reject(new Error('no indexedDB')); return; }
+        const req = indexedDB.open(PART_DB, 1);
+        req.onupgradeneeded = () => {
+            const db = req.result;
+            if (!db.objectStoreNames.contains(PART_STORE)) {
+                db.createObjectStore(PART_STORE, { keyPath: 'k' });
+            }
+        };
+        req.onsuccess = () => resolve(req.result);
+        req.onerror = () => reject(req.error);
+        req.onblocked = () => reject(new Error('part db blocked'));
+    });
+}
+
+async function partsEnsure() {
+    if (partDb) return partDb;
+    try { partDb = await partDbOpen(); } catch { partDb = null; }
+    return partDb;
+}
+
+function partPrefix(ver, url) { return ver + '|' + mangleKey(url) + '|'; }
+
+/** 读回某 URL 已落盘的段：Map<start, ArrayBuffer>。 */
+function partsLoad(ver, url) {
+    return new Promise((resolve) => {
+        const out = new Map();
+        if (!partDb) { resolve(out); return; }
+        try {
+            const prefix = partPrefix(ver, url);
+            const range = IDBKeyRange.bound(prefix, prefix + '\uffff');
+            const cur = partDb.transaction(PART_STORE, 'readonly')
+                .objectStore(PART_STORE).openCursor(range);
+            cur.onsuccess = () => {
+                const c = cur.result;
+                if (!c) { resolve(out); return; }
+                const start = Number(String(c.key).slice(prefix.length));
+                if (Number.isFinite(start) && c.value && c.value.v) out.set(start, c.value.v);
+                c.continue();
+            };
+            cur.onerror = () => resolve(out);
+        } catch { resolve(out); }
+    });
+}
+
+/** 单段落盘。失败返回 false（本段下次仍会重下，但其他段不受影响）。 */
+function partsPut(key, buf) {
+    return new Promise((resolve) => {
+        if (!partDb) { resolve(false); return; }
+        try {
+            const tx = partDb.transaction(PART_STORE, 'readwrite');
+            tx.objectStore(PART_STORE).put({ k: key, v: buf });
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+            tx.onabort = () => resolve(false);
+        } catch { resolve(false); }
+    });
+}
+
+/** 删掉某 URL 的全部段（整文件合并成功后调用）。 */
+function partsDelete(prefix) {
+    return new Promise((resolve) => {
+        if (!partDb) { resolve(false); return; }
+        try {
+            const tx = partDb.transaction(PART_STORE, 'readwrite');
+            const store = tx.objectStore(PART_STORE);
+            const cur = store.openCursor(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+            cur.onsuccess = () => {
+                const c = cur.result;
+                if (!c) return;
+                c.delete();
+                c.continue();
+            };
+            tx.oncomplete = () => resolve(true);
+            tx.onerror = () => resolve(false);
+            tx.onabort = () => resolve(false);
+        } catch { resolve(false); }
+    });
+}
+
+/** 启动时清掉非当前版本的半成品段（换资源后旧段毫无价值）。 */
+function partsCleanupOld(ver) {
+    return new Promise((resolve) => {
+        if (!partDb) { resolve(); return; }
+        try {
+            const tx = partDb.transaction(PART_STORE, 'readwrite');
+            const store = tx.objectStore(PART_STORE);
+            const cur = store.openCursor();
+            cur.onsuccess = () => {
+                const c = cur.result;
+                if (!c) return;
+                if (!String(c.key).startsWith(ver + '|')) c.delete();
+                c.continue();
+            };
+            tx.oncomplete = () => resolve();
+            tx.onerror = () => resolve();
+        } catch { resolve(); }
+    });
+}
+
+// 本次会话内已落盘的段（含历史恢复的），供 scheduler 直接按区间取用。
+// 只在内存维护：跨会话的段仍在 IDB 里，opfsPrefetch 启动时读回。
+const partialFiles = new Map();   // mangleKey(url) -> { size, parts: Map<start, ArrayBuffer> }
+
+/**
+ * 部分整文件命中：请求区间 [start,end] 完全落在已下段内则本地拼出，零网络。
+ * 返回 { buffer, total } 或 null。带宽窄时这能让「正在预取中的文件」也被复用。
+ */
+export function opfsPartialGet(url, start, end) {
+    if (!enabled) return null;
+    const p = partialFiles.get(mangleKey(url));
+    if (!p || start >= p.size) return null;
+    const last = Math.min(end, p.size - 1);
+    const chunks = [];
+    let cursor = start;
+    while (cursor <= last) {
+        const segStart = Math.floor(cursor / PREFETCH_SEGMENT) * PREFETCH_SEGMENT;
+        const seg = p.parts.get(segStart);
+        if (!seg) return null;
+        const offset = cursor - segStart;
+        if (offset >= seg.byteLength) return null;
+        const take = Math.min(last - cursor + 1, seg.byteLength - offset);
+        chunks.push(new Uint8Array(seg, offset, take));
+        cursor += take;
+    }
+    const out = new Uint8Array(last - start + 1);
+    let off = 0;
+    for (const c of chunks) { out.set(c, off); off += c.byteLength; }
+    opfsStats.partialHits++;
+    return { buffer: out.buffer, total: p.size };
+}
+
 export function opfsSupported() {
     if (typeof navigator !== 'undefined' && navigator.storage?.getDirectory) return true;
     return typeof indexedDB !== 'undefined';
@@ -341,15 +525,31 @@ export function opfsPrefetch(url, fileSize = 0) {
     prefetchChain = prefetchChain.then(async () => {
         try {
             await new Promise(r => setTimeout(r, 2500));   // 让首屏分片先走完
-            const parts = [];
+            const mk = mangleKey(url);
+            // 断点续传：读回上次已落盘的段，已下的直接跳过，绝不重复烧带宽。
+            const restored = await partsLoad(version, url);
+            let have = partialFiles.get(mk);
+            if (!have) { have = { size: 0, parts: new Map() }; partialFiles.set(mk, have); }
+            for (const [start, buf] of restored) {
+                if (!have.parts.has(start)) {
+                    have.parts.set(start, buf);
+                    have.size = Math.max(have.size, start + buf.byteLength);
+                }
+            }
+            const prefix = partPrefix(version, url);
             let wireBytes = 0;
             for (let start = 0; start < fileSize; start += PREFETCH_SEGMENT) {
+                if (fileIndex.has(mk)) return;   // 等期间被别的路径写入整文件了
+                if (have.parts.has(start)) {     // 已落盘：零网络跳过
+                    opfsStats.resumedSegments++;
+                    continue;
+                }
                 // ---- 段间让路：游戏分片在飞/排队时等一等 ----
+                // 带宽窄：等待上限刻意保持 60s，不缩短去和实时请求抢带宽。
                 const waitUntil = Date.now() + PREFETCH_WAIT_MS;
                 while (busyProbe && busyProbe() > 0 && Date.now() < waitUntil) {
                     await new Promise(r => setTimeout(r, PREFETCH_POLL_MS));
                 }
-                if (fileIndex.has(mangleKey(url))) return;   // 等期间被别的路径写入了
                 const end = Math.min(start + PREFETCH_SEGMENT, fileSize) - 1;
                 const headers = { Range: `bytes=${start}-${end}` };
                 try {
@@ -367,12 +567,24 @@ export function opfsPrefetch(url, fileSize = 0) {
                     const cr = /bytes (\d+)-(\d+)\/(\d+)/.exec(resp.headers.get('content-range') || '');
                     if (cr) {
                         if (parseInt(cr[1], 10) !== start) return;
-                        if (parseInt(cr[3], 10) !== fileSize) { /* 大小变了也弃 */ return; }
+                        if (parseInt(cr[3], 10) !== fileSize) return;
                     }
-                    parts.push(buf);
+                    // **立即落盘**：这一段不再依赖后续段成功，切后台/断网也不丢。
+                    const ok = await partsPut(prefix + start, buf);
+                    if (ok) {
+                        have.parts.set(start, buf);
+                        have.size = Math.max(have.size, start + buf.byteLength);
+                    }
                     // 让出一次事件循环：几百段不至于长时间占住链
                     await new Promise(r => setTimeout(r, 0));
-                } catch { return; }   // 断网/掐断：discard 本轮，下次分片未命中再触发
+                } catch { return; }   // 断网/掐断：本轮到此为止，已落盘的段下次跳过
+            }
+            // 全齐才合并成整文件。缺任一段就不入正式缓存，但已落盘段保留待续。
+            const parts = [];
+            for (let start = 0; start < fileSize; start += PREFETCH_SEGMENT) {
+                const b = have.parts.get(start);
+                if (!b) return;
+                parts.push(b);
             }
             const blob = new Blob(parts);
             if (blob.size !== fileSize) return;   // 不完整不入缓存（宁缺勿错）
@@ -380,6 +592,8 @@ export function opfsPrefetch(url, fileSize = 0) {
                 opfsStats.prefetches++;
                 opfsStats.prefetchBytes += blob.size;
                 opfsStats.prefetchWire += wireBytes;
+                await partsDelete(prefix);
+                partialFiles.delete(mk);          // 已升级为整文件，释放内存副本
             }
         } catch { /* 任何异常静默，下轮再试 */ }
         finally { prefetching.delete(url); }
@@ -400,6 +614,15 @@ export async function opfsClear() {
             const keys = await idbAllKeys();
             await idbDeleteKeys(keys);
         }
+        // 半成品段一并清掉（Ctrl+F11 深度刷新要真正清空）
+        if (partDb) {
+            try {
+                const tx = partDb.transaction(PART_STORE, 'readwrite');
+                tx.objectStore(PART_STORE).clear();
+                await new Promise(r => { tx.oncomplete = r; tx.onerror = r; tx.onabort = r; });
+            } catch { /* noop */ }
+        }
+        partialFiles.clear();
         fileIndex.clear();
         recount();
         return true;
@@ -414,6 +637,9 @@ export function opfsGetStats() {
         prefetches: opfsStats.prefetches, errors: opfsStats.errors,
         prefetchBytes: opfsStats.prefetchBytes,
         prefetchWire: opfsStats.prefetchWire,
+        resumedSegments: opfsStats.resumedSegments,
+        partialHits: opfsStats.partialHits,
+        partialFiles: partialFiles.size,
         pending: prefetching.size,
     };
 }
