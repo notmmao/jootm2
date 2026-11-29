@@ -40,10 +40,13 @@ const BTN = 'position:absolute;border-radius:50%;background:rgba(18,28,42,.52);'
     + 'user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;'
     + 'box-shadow:0 2px 10px rgba(0,0,0,.45);';
 
+const LONGPRESS_MS = 550;   // 长按判定：按住不动 550ms（对标原生 contextmenu 习惯）
+const LONGPRESS_SLOP = 10;  // 允许的手指抖动容差（逻辑像素）
+
 export class TouchControls {
     /**
      * @param {HTMLElement} stage 父容器（800×600 逻辑坐标，外层 CSS scale）
-     * @param {Object} handlers onAttack/onSkill(n)/onPotion/onPick/onBag/onMap/onMenu
+     * @param {Object} handlers onAttack/onSkill(n)/onPotion/onPick/onBag/onMap/onMenu/onLongPress(p)
      */
     constructor(stage, handlers = {}) {
         this.enabled = isTouchDevice();
@@ -54,6 +57,8 @@ export class TouchControls {
         this.pointerId = null;
         this.root = null;
         if (!this.enabled) return;   // 桌面端：不建 DOM、不装监听
+        this._lp = null;             // { timer, x0, y0, pointerId }
+        this._bindLongPress(stage);
 
         document.body.classList.add('touch');
         this.stage = stage;
@@ -139,6 +144,51 @@ export class TouchControls {
         }
     }
 
+    _bindLongPress(stage) {
+        // 长按游戏画面 → onLongPress({x, y})（800×600 逻辑坐标）。
+        // 只监听 canvas 本体：摇杆区/HUD 按钮等 pointer-events 元素不会漏进来；
+        // 手指移动超过容差即取消（拖动=瞄准/摇杆手势，不是长按）。
+        const canvas = document.getElementById('screen') || stage.querySelector('canvas');
+        if (!canvas) return;
+        const cancel = () => {
+            if (this._lp) { clearTimeout(this._lp.timer); this._lp = null; }
+        };
+        canvas.addEventListener('pointerdown', (e) => {
+            if (!this.handlers.onLongPress) return;
+            // 只认手指/触控笔：?touch=1 调试或触屏笔记本上，鼠标按住不动不算长按
+            if (e.pointerType === 'mouse') return;
+            cancel();
+            const p = toLocal(e.clientX, e.clientY, canvas);
+            this._lp = {
+                pointerId: e.pointerId, x: p.x, y: p.y,
+                timer: setTimeout(() => {
+                    if (!this._lp) return;
+                    const { x, y } = this._lp;
+                    this._lp = null;
+                    // 长按成立：吞掉松手时浏览器合成的 mousedown（否则同时触发移动/攻击）
+                    this._swallowSynth = true;
+                    setTimeout(() => { this._swallowSynth = false; }, 600);
+                    this.handlers.onLongPress({ x, y });
+                }, LONGPRESS_MS),
+            };
+        });
+        canvas.addEventListener('pointermove', (e) => {
+            if (!this._lp || e.pointerId !== this._lp.pointerId) return;
+            const p = toLocal(e.clientX, e.clientY, canvas);
+            if (Math.hypot(p.x - this._lp.x, p.y - this._lp.y) > LONGPRESS_SLOP) cancel();
+        });
+        canvas.addEventListener('pointerup', cancel);
+        canvas.addEventListener('pointercancel', cancel);
+        // 安卓长按默认会呼出系统选择/复制浮层，掐掉
+        canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+    }
+
+    /** 长按刚成立时吞掉一次浏览器合成的 mousedown（PlayScene 查询）。 */
+    consumeSwallow() {
+        if (this._swallowSynth) { this._swallowSynth = false; return true; }
+        return false;
+    }
+
     _updateAxis(p) {
         let vx = p.x - this.baseX, vy = p.y - this.baseY;
         const len = Math.hypot(vx, vy);
@@ -171,6 +221,7 @@ export class TouchControls {
     }
 
     destroy() {
+        if (this._lp) { clearTimeout(this._lp.timer); this._lp = null; }
         this.reset();
         if (this.root) this.root.remove();
         this.root = null;

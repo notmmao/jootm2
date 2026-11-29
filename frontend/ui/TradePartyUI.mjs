@@ -12,6 +12,7 @@
  * 把上述 type 转给 handleMessage(type,msg)，onExit 调 destroy()。
  */
 import { PALETTE_RGBA } from '../gfx/palette.mjs';
+import { isTouchDevice } from '../input/TouchControls.mjs';
 
 /** 调色板索引 → CSS 颜色（与 MapActor 同表，原版 GetRGB/DefColorTable）。 */
 function paletteFill(idx) {
@@ -686,10 +687,13 @@ export class TradePartyUI {
         // ④ 13 槽热区（坐标 = DSWxxx）：叠在人物身上的 0/1/4 不放图标，其余放 WStateItem。
         // 悬停 → 原版 DScreen.ShowHint(MouseX, MouseY, iname+d1\d2\d3, 白色/耐久0红色)
         //（FState.pas:5336-5357）——跟随鼠标的浮动提示，不是 title 原生 tooltip。
+        // 触屏无悬停（2026-11-29 平板优化）：改为点按热区弹提示，点别处收。
+        const TP = isTouchDevice();
         const ICON_SLOTS = new Set([2, 3, 5, 6, 7, 8, 9, 10, 11, 12]);
         const LABELS = ['衣服', '武器', '右手', '项链', '头盔', '手镯L', '手镯R',
             '戒指L', '戒指R', '护身符', '腰带', '靴子', '宝石'];
-        for (const [slot, x, y, w, h] of DSW_SLOTS) {
+        for (let si = 0; si < DSW_SLOTS.length; si++) {
+            const [slot, x, y, w, h] = DSW_SLOTS[si];
             const it = bySlot[slot];
             const cell = this._mk(`position:absolute;left:${x}px;top:${y}px;`
                 + `width:${w}px;height:${h}px;cursor:help;box-sizing:border-box;`, win);
@@ -704,9 +708,26 @@ export class TradePartyUI {
                 });
             }
             if (it) {
-                cell.addEventListener('mousemove', (e) => this._showHint(e, it));
-                cell.addEventListener('mouseleave', () => this._hideHint());
+                if (TP) {
+                    const lx = x + w + 6 > 232 ? x - 150 : x + w + 6;
+                    cell.addEventListener('click', (e) => {
+                        e.stopPropagation();
+                        this._showHintAt(lx, y, it);
+                    });
+                } else {
+                    cell.addEventListener('mousemove', (e) => this._showHint(e, it));
+                    cell.addEventListener('mouseleave', () => this._hideHint());
+                }
             }
+        }
+        if (TP) {
+            win.addEventListener('click', () => this._hideHint());
+            // 描述区加一行提示：触屏点装备槽看属性
+            const hint = document.createElement('div');
+            hint.style.cssText = 'position:absolute;left:120px;top:23px;width:100px;'
+                + 'font-size:11px;color:#9fb08a;pointer-events:none;text-align:right;';
+            hint.textContent = '点装备看属性';
+            win.appendChild(hint);
         }
 
         // ⑤ 名字（原版居中 122,23，用原版关系色索引）；等级/职业放底部描述框
@@ -724,9 +745,11 @@ export class TradePartyUI {
         info.textContent = `Lv.${msg.level || '?'}  ${JOBS[msg.job] || ''}`;
         win.appendChild(info);
 
-        // ⑥ 关闭键：原版 DCloseUS1=Prguse[371] @ (8,39)，按下态图片平时隐藏
-        const close = this._mk('position:absolute;left:8px;top:39px;width:16px;height:23px;'
-            + 'cursor:pointer;', win);
+        // ⑥ 关闭键：原版 DCloseUS1=Prguse[371] @ (8,39)，按下态图片平时隐藏。
+        // 触屏放大点击区（16×23 手指按不准）。
+        const close = this._mk(TP
+            ? 'position:absolute;left:4px;top:36px;width:34px;height:34px;cursor:pointer;'
+            : 'position:absolute;left:8px;top:39px;width:16px;height:23px;cursor:pointer;', win);
         close.addEventListener('click', () => { win.remove(); this._inspectWin = null; });
         this.libUrl('prguse', 371).then((url) => {
             if (url && close.isConnected) {
@@ -748,14 +771,42 @@ export class TradePartyUI {
         const stage = this.container.closest('#stage') || this.container;
         const r = stage.getBoundingClientRect();
         const scale = r.width / 800 || 1;
-        let h = this._hintEl;
-        if (!h) {
-            h = this._track(this._mk('position:absolute;z-index:70;pointer-events:none;'
+        const h = this._ensureHint();
+        this._fillHint(h, it);
+        h.style.display = 'block';
+        // 逻辑坐标定位（跟随鼠标右下 12/4px），防越界
+        let lx = (e.clientX - r.left) / scale + 12;
+        let ly = (e.clientY - r.top) / scale + 4;
+        const w = h.offsetWidth / scale, hh = h.offsetHeight / scale;
+        if (lx + w > 800) lx = (e.clientX - r.left) / scale - w - 6;
+        if (ly + hh > 600) ly = (e.clientY - r.top) / scale - hh - 4;
+        h.style.left = Math.max(0, lx) + 'px';
+        h.style.top = Math.max(0, ly) + 'px';
+    }
+
+    /** 触屏版：无鼠标坐标，钉在窗口内热区旁边（win 相对坐标）显示同一提示。 */
+    _showHintAt(lx, ly, it) {
+        if (!this._inspectWin) return;
+        const h = this._ensureHint();
+        this._fillHint(h, it);
+        h.style.display = 'block';
+        const x = Math.min(800 - 170, this._inspectWin.offsetLeft + lx);
+        const y = Math.min(600 - 60, this._inspectWin.offsetTop + ly);
+        h.style.left = Math.max(0, x) + 'px';
+        h.style.top = Math.max(0, y) + 'px';
+    }
+
+    _ensureHint() {
+        if (!this._hintEl) {
+            this._hintEl = this._track(this._mk('position:absolute;z-index:70;pointer-events:none;'
                 + 'font-family:SimSun,serif;font-size:12px;line-height:15px;'
                 + 'background:rgba(0,0,0,.85);border:1px solid #6b5636;padding:4px 7px;'
                 + 'color:#fff;white-space:pre;max-width:240px;'));
-            this._hintEl = h;
         }
+        return this._hintEl;
+    }
+
+    _fillHint(h, it) {
         const d = (this.scene && this.scene._itemDesc)
             ? this.scene._itemDesc(it)
             : { name: it.name, line1: '', line2: '', line3: '' };
@@ -767,15 +818,6 @@ export class TradePartyUI {
         h.appendChild(document.createTextNode(d.line1));
         if (d.line2) h.appendChild(document.createTextNode('\n' + d.line2));
         if (d.line3) h.appendChild(document.createTextNode('\n' + d.line3));
-        h.style.display = 'block';
-        // 逻辑坐标定位（跟随鼠标右下 12/4px），防越界
-        let lx = (e.clientX - r.left) / scale + 12;
-        let ly = (e.clientY - r.top) / scale + 4;
-        const w = h.offsetWidth / scale, hh = h.offsetHeight / scale;
-        if (lx + w > 800) lx = (e.clientX - r.left) / scale - w - 6;
-        if (ly + hh > 600) ly = (e.clientY - r.top) / scale - hh - 4;
-        h.style.left = Math.max(0, lx) + 'px';
-        h.style.top = Math.max(0, ly) + 'px';
     }
 
     _hideHint() {

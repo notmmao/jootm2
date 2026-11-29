@@ -21,7 +21,7 @@ import { sound, itemClickSound, itemUseSound, SFX } from '../audio/SoundManager.
 import { toggleFogTunePanel } from '../ui/FogTunePanel.mjs';
 import { TradePartyUI } from '../ui/TradePartyUI.mjs';
 import { findPath } from '../map/pathfind.mjs';
-import { TouchControls } from '../input/TouchControls.mjs';
+import { TouchControls, isTouchDevice } from '../input/TouchControls.mjs';
 
 // 8 方向映射（与服务器 Direction 一致）
 const DIRMAP = {
@@ -384,6 +384,7 @@ export class PlayScene extends Scene {
             onMap: () => this._cycleMapView(),
             onMenu: () => { if (!this._closeTopWindow()) this._toggleSystemMenu(); },
             onChat: () => this._openChatInput(),
+            onLongPress: (p) => this._onLongPress(p),
         });
         window.__touchControls = this.touch;   // 回归/调试：enabled + 控件状态
 
@@ -660,22 +661,26 @@ export class PlayScene extends Scene {
         };
         const autoBar = document.createElement('div');
         autoBar.id = 'autoPilotBar';
-        autoBar.style.cssText = 'position:absolute;left:690px;top:124px;width:102px;'
-            + 'height:22px;display:flex;pointer-events:auto;font-size:12px;';
+        // 触屏（平板）：托管条整组放大——22px 高的按钮手指点不准（2026-11-29 平板优化）。
+        const TP = isTouchDevice();
+        const A_H = TP ? 40 : 22, A_W = TP ? 122 : 80, A_MW = TP ? 32 : 22;
+        autoBar.style.cssText = `position:absolute;left:${TP ? 640 : 690}px;top:120px;`
+            + `width:${A_W + A_MW}px;height:${A_H}px;display:flex;pointer-events:auto;`
+            + `font-size:${TP ? 15 : 12}px;`;
         this._autoBtn = document.createElement('div');
         this._autoBtn.id = 'autoPilotBtn';
-        this._autoBtn.style.cssText = 'width:80px;height:22px;box-sizing:border-box;'
-            + 'line-height:20px;text-align:center;cursor:pointer;color:#ffe9a8;'
+        this._autoBtn.style.cssText = `width:${A_W}px;height:${A_H}px;box-sizing:border-box;`
+            + `line-height:${A_H - 2}px;text-align:center;cursor:pointer;color:#ffe9a8;`
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;';
         this._autoBtn.title = '开启/关闭自动托管（P）';
         this._autoBtn.addEventListener('click', () => this._toggleAutopilot());
         autoBar.appendChild(this._autoBtn);
         this._autoMenuBtn = document.createElement('div');
         this._autoMenuBtn.id = 'autoPilotMenuBtn';
-        this._autoMenuBtn.style.cssText = 'width:22px;height:22px;box-sizing:border-box;'
-            + 'line-height:20px;text-align:center;cursor:pointer;color:#ffe9a8;'
+        this._autoMenuBtn.style.cssText = `width:${A_MW}px;height:${A_H}px;box-sizing:border-box;`
+            + `line-height:${A_H - 2}px;text-align:center;cursor:pointer;color:#ffe9a8;`
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;border-left:none;'
-            + 'font-size:11px;user-select:none;';
+            + `font-size:${TP ? 16 : 11}px;user-select:none;`;
         this._autoMenuBtn.textContent = '▾';
         this._autoMenuBtn.title = '展开/收起托管设置（档位 / 不挖肉 / 离线）';
         this._autoMenuBtn.addEventListener('click', () => this._toggleAutoMenu());
@@ -684,14 +689,15 @@ export class PlayScene extends Scene {
         // 折叠设置面板：默认收起，点 ▾ 展开；档位/不挖肉/离线都搬进来。
         const autoMenu = document.createElement('div');
         autoMenu.id = 'autoPilotMenu';
-        autoMenu.style.cssText = 'position:absolute;right:0;top:23px;width:212px;'
-            + 'display:none;flex-direction:column;gap:5px;padding:6px;box-sizing:border-box;'
+        autoMenu.style.cssText = `position:absolute;right:0;top:${A_H + 1}px;width:${TP ? 252 : 212}px;`
+            + `display:none;flex-direction:column;gap:${TP ? 8 : 5}px;padding:6px;box-sizing:border-box;`
             + 'background:rgba(12,12,12,.92);border:1px solid #8a7a4a;';
         this._autoMenuEl = autoMenu;
         this._autoSel = document.createElement('select');
         this._autoSel.id = 'autoPilotPreset';
-        this._autoSel.style.cssText = 'width:78px;height:22px;box-sizing:border-box;'
-            + 'font-family:SimSun,serif;font-size:12px;color:#ffe9a8;'
+        this._autoSel.style.cssText = `width:${TP ? 110 : 78}px;height:${A_H - 4}px;box-sizing:border-box;`
+            + 'font-family:SimSun,serif;'
+            + `font-size:${TP ? 15 : 12}px;color:#ffe9a8;`
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;';
         for (const [id, label] of [['safe', '安全'], ['balanced', '均衡'],
                                    ['efficient', '效率']]) {
@@ -703,22 +709,24 @@ export class PlayScene extends Scene {
         this._autoSel.title = '托管策略档';
         this._autoSel.addEventListener('change', () => this._changeAutoPreset(this._autoSel.value));
         const presetRow = document.createElement('div');
-        presetRow.style.cssText = 'display:flex;align-items:center;gap:6px;height:22px;color:#ffe9a8;';
+        presetRow.style.cssText = `display:flex;align-items:center;gap:6px;height:${A_H}px;color:#ffe9a8;`;
         presetRow.appendChild(document.createTextNode('档位'));
         presetRow.appendChild(this._autoSel);
         autoMenu.appendChild(presetRow);
         // 「不挖肉」独立勾选框：覆盖档位默认（安全/均衡默认挖肉、效率默认不挖）。
         const noButchLabel = document.createElement('label');
         noButchLabel.id = 'autoPilotNoButchLabel';
-        noButchLabel.style.cssText = 'display:flex;align-items:center;gap:3px;'
-            + 'width:100%;height:22px;box-sizing:border-box;cursor:pointer;color:#ffe9a8;'
-            + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;font-size:11px;';
+        noButchLabel.style.cssText = 'display:flex;align-items:center;gap:6px;'
+            + `width:100%;height:${A_H}px;box-sizing:border-box;cursor:pointer;color:#ffe9a8;`
+            + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;'
+            + `font-size:${TP ? 14 : 11}px;`;
         noButchLabel.title = '勾选后托管任何档位都不挖肉，专注打怪升级';
         this._autoNoButch = document.createElement('input');
         this._autoNoButch.id = 'autoPilotNoButch';
         this._autoNoButch.type = 'checkbox';
         this._autoNoButch.checked = this._auto.noButch;
-        this._autoNoButch.style.cssText = 'margin:0 0 0 3px;accent-color:#8a7a4a;cursor:pointer;';
+        this._autoNoButch.style.cssText = `margin:0 0 0 6px;accent-color:#8a7a4a;cursor:pointer;`
+            + (TP ? 'width:22px;height:22px;' : '');
         this._autoNoButch.addEventListener('change', () => this._changeNoButch(this._autoNoButch.checked));
         noButchLabel.appendChild(this._autoNoButch);
         noButchLabel.appendChild(document.createTextNode('不挖肉'));
@@ -729,8 +737,9 @@ export class PlayScene extends Scene {
         this._afk = { state: null, panel: null, reportPanel: null };
         this._afkBtn = document.createElement('div');
         this._afkBtn.id = 'afkBtn';
-        this._afkBtn.style.cssText = 'width:100%;height:22px;box-sizing:border-box;'
-            + 'line-height:20px;text-align:center;cursor:pointer;color:#ffe9a8;'
+        this._afkBtn.style.cssText = `width:100%;height:${A_H}px;box-sizing:border-box;`
+            + `line-height:${A_H - 2}px;text-align:center;cursor:pointer;color:#ffe9a8;`
+            + `font-size:${TP ? 14 : 12}px;`
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;';
         this._afkBtn.textContent = '离线修炼';
         this._afkBtn.title = '离线修炼：设定计划后，下线自动开始修炼';
@@ -748,11 +757,14 @@ export class PlayScene extends Scene {
         //    本图商人就地交易，不跨图。
         // 维护与托管是两回事：不开托管也能点（执行全在服务端 MaintDriver，
         // action=maint/clean），手动操作自动中断。
+        // 触屏（平板）：整组按钮随托管条同步放大、下移避让。
+        const MB_W = TP ? 154 : 102, MB_L = TP ? 640 : 690;
+        const MB_T1 = TP ? 168 : 148, MB_T2 = TP ? 214 : 172, MB_H = A_H;
         this._maintBtn = document.createElement('div');
         this._maintBtn.id = 'autoPilotMaintBtn';
-        this._maintBtn.style.cssText = 'position:absolute;left:690px;top:148px;'
-            + 'width:102px;height:22px;box-sizing:border-box;line-height:20px;'
-            + 'text-align:center;cursor:pointer;color:#ffe9a8;font-size:12px;'
+        this._maintBtn.style.cssText = `position:absolute;left:${MB_L}px;top:${MB_T1}px;`
+            + `width:${MB_W}px;height:${MB_H}px;box-sizing:border-box;line-height:${MB_H - 2}px;`
+            + `text-align:center;cursor:pointer;color:#ffe9a8;font-size:${TP ? 15 : 12}px;`
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;'
             + 'pointer-events:auto;user-select:none;';
         this._maintBtn.textContent = '修装备';
@@ -762,9 +774,9 @@ export class PlayScene extends Scene {
 
         this._cleanBtn = document.createElement('div');
         this._cleanBtn.id = 'autoPilotCleanBtn';
-        this._cleanBtn.style.cssText = 'position:absolute;left:690px;top:172px;'
-            + 'width:102px;height:22px;box-sizing:border-box;line-height:20px;'
-            + 'text-align:center;cursor:pointer;color:#ffe9a8;font-size:12px;'
+        this._cleanBtn.style.cssText = `position:absolute;left:${MB_L}px;top:${MB_T2}px;`
+            + `width:${MB_W}px;height:${MB_H}px;box-sizing:border-box;line-height:${MB_H - 2}px;`
+            + `text-align:center;cursor:pointer;color:#ffe9a8;font-size:${TP ? 15 : 12}px;`
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;'
             + 'pointer-events:auto;user-select:none;';
         this._cleanBtn.textContent = '清理背包';
@@ -1047,21 +1059,26 @@ export class PlayScene extends Scene {
 
     _buildAfkPanel() {
         if (this._afk.panel || !this.hudEl) return;
+        // 触屏（平板）：面板按钮/输入框放大到可点按尺寸
+        const TP = isTouchDevice();
+        const RH = TP ? 36 : 22, FS = TP ? 14 : 12;
         const p = document.createElement('div');
         p.id = 'afkPanel';
         p.style.cssText = 'position:absolute;left:430px;top:150px;width:340px;'
             + 'background:rgba(8,10,14,0.94);border:2px solid #8a7448;box-sizing:border-box;'
             + 'pointer-events:auto;display:none;z-index:70;font-family:SimSun,serif;color:#e8d9b0;'
-            + 'font-size:12px;line-height:20px;padding-bottom:8px;';
+            + `font-size:${FS}px;line-height:20px;padding-bottom:8px;`;
         const title = document.createElement('div');
-        title.style.cssText = 'height:24px;line-height:24px;padding-left:10px;font-size:13px;'
+        title.style.cssText = 'height:24px;line-height:24px;padding-left:10px;'
+            + `font-size:${FS + 1}px;`
             + 'color:#ffe9a8;background:#241d12;border-bottom:1px solid #8a7448;';
         title.textContent = '离线修炼';
         p.appendChild(title);
         const closeBtn = document.createElement('div');
         closeBtn.textContent = '×';
-        closeBtn.style.cssText = 'position:absolute;left:320px;top:0;width:20px;height:24px;'
-            + 'line-height:22px;text-align:center;cursor:pointer;color:#c9b98a;font-size:14px;';
+        closeBtn.style.cssText = `position:absolute;left:${TP ? 308 : 320}px;top:0;width:${TP ? 28 : 20}px;`
+            + `height:${TP ? 32 : 24}px;line-height:${TP ? 30 : 22}px;text-align:center;`
+            + `cursor:pointer;color:#c9b98a;font-size:${TP ? 20 : 14}px;`;
         closeBtn.title = '关闭';
         closeBtn.addEventListener('click', () => { p.style.display = 'none'; });
         p.appendChild(closeBtn);
@@ -1099,8 +1116,9 @@ export class PlayScene extends Scene {
         presetRow.appendChild(document.createTextNode('策略档：'));
         const sel = document.createElement('select');
         sel.id = 'afkPreset';
-        sel.style.cssText = 'width:78px;height:20px;box-sizing:border-box;'
-            + 'font-family:SimSun,serif;font-size:12px;color:#ffe9a8;'
+        sel.style.cssText = `width:${TP ? 96 : 78}px;height:${RH - 4}px;box-sizing:border-box;`
+            + 'font-family:SimSun,serif;'
+            + `font-size:${FS}px;color:#ffe9a8;`
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;';
         for (const [id, label] of [['safe', '安全'], ['balanced', '均衡'],
                                    ['efficient', '效率']]) {
@@ -1117,8 +1135,9 @@ export class PlayScene extends Scene {
         minutes.min = '10';
         minutes.max = '720';
         minutes.value = '240';
-        minutes.style.cssText = 'width:56px;height:20px;box-sizing:border-box;'
-            + 'font-family:SimSun,serif;font-size:12px;color:#ffe9a8;'
+        minutes.style.cssText = `width:${TP ? 64 : 56}px;height:${RH - 4}px;box-sizing:border-box;`
+            + 'font-family:SimSun,serif;'
+            + `font-size:${FS}px;color:#ffe9a8;`
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;';
         minutes.addEventListener('keydown', (e) => e.stopPropagation());
         presetRow.appendChild(minutes);
@@ -1128,8 +1147,9 @@ export class PlayScene extends Scene {
         btnRow.style.cssText = 'padding:6px 10px 0 10px;';
         const setBtn = document.createElement('div');
         setBtn.id = 'afkSetBtn';
-        setBtn.style.cssText = 'width:100px;height:22px;box-sizing:border-box;'
-            + 'line-height:20px;text-align:center;cursor:pointer;color:#ffe9a8;'
+        setBtn.style.cssText = `width:${TP ? 130 : 100}px;height:${RH}px;box-sizing:border-box;`
+            + `line-height:${RH - 2}px;text-align:center;cursor:pointer;color:#ffe9a8;`
+            + `font-size:${FS}px;`
             + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;';
         setBtn.textContent = '设定计划';
         setBtn.addEventListener('click', () => this._submitAfkPlan());
@@ -1731,6 +1751,92 @@ export class PlayScene extends Scene {
         }
     }
 
+    /** 长按游戏画面（平板无 Ctrl/Shift，2026-11-29 触屏优化）：
+     *  长按玩家 → 上下文菜单（查看装备/邀请交易/邀请组队/攻击）；
+     *  长按怪物 → 锁定追击并攻击（等同点怪）；
+     *  长按空白 → 自动寻路走过去（大地图同款 A*，免 Ctrl 组合键）。 */
+    _onLongPress(p) {
+        if (!this.self || this._selfDead || !this.mapActor || !this.mapActor.map) return;
+        if (this._bigMapOpen || (this._sysMenu && this._sysMenu.style.display === 'block')) return;
+        this._closeActorMenu();
+        const player = this._actorAtScreen(p.x, p.y, 'player');
+        if (player && player.id !== this.self.id && !player.dead) {
+            this.castTarget = player.id;      // 仅选中（与点玩家语义一致，不自动攻击）
+            this._openActorMenu(player, p.x, p.y);
+            return;
+        }
+        const mon = this._actorAtScreen(p.x, p.y, 'monster', true);
+        if (mon && mon.hp > 0) {
+            this._takeOverAuto();
+            if (this._navPath) this._cancelNav();
+            this.castTarget = mon.id;
+            this.chaseTargetId = mon.id;
+            const d = this._dist(this.self, mon);
+            if (d <= 1 || (d === 2 && this.self._longHit)) this._tryAttack(mon.id);
+            return;
+        }
+        const { tx, ty } = this._gridFromXY(p.x, p.y);
+        this._startAutoNav(tx, ty);
+    }
+
+    /** 玩家上下文菜单：44px 大按钮，点背景/再长按别处即关。 */
+    _openActorMenu(t, px, py) {
+        if (!this.hudEl) return;
+        const items = [
+            ['查看装备', () => this.conn.send('queryUserState', { id: t.id })],
+            ['邀请交易', () => this.tradePartyUI && this.tradePartyUI.requestTrade(t.name)],
+            ['邀请组队', () => this.tradePartyUI && this.tradePartyUI.inviteParty(t.name)],
+            ['密语', () => this._openChatInput(`/${t.name} `)],
+            ['攻击', () => {
+                this._takeOverAuto();
+                if (this._navPath) this._cancelNav();
+                this.castTarget = t.id;
+                this.chaseTargetId = t.id;
+                this._tryAttack(t.id);
+            }],
+        ];
+        const back = document.createElement('div');
+        back.id = 'actorMenuBack';
+        back.style.cssText = 'position:absolute;left:0;top:0;width:800px;height:600px;'
+            + 'pointer-events:auto;z-index:79;';
+        back.addEventListener('pointerdown', (e) => { e.stopPropagation(); this._closeActorMenu(); });
+        this.hudEl.appendChild(back);
+        const ROW = 44, W = 132;
+        const menu = document.createElement('div');
+        menu.id = 'actorMenu';
+        const head = 26;        const H = head + ROW * items.length + 8;
+        const x = Math.max(4, Math.min(800 - W - 4, px - W / 2));
+        // 优先弹在手指上方（手指本身挡住下方视野）
+        const y = Math.max(4, Math.min(600 - H - 4, py - H - 10));
+        menu.style.cssText = `position:absolute;left:${x}px;top:${y}px;width:${W}px;`
+            + 'background:rgba(10,12,16,0.96);border:2px solid #8a7448;box-sizing:border-box;'
+            + 'pointer-events:auto;z-index:80;font-family:SimSun,serif;color:#e8d9b0;'
+            + 'box-shadow:0 4px 18px rgba(0,0,0,.7);';
+        const title = document.createElement('div');
+        title.style.cssText = `height:${head - 6}px;line-height:${head - 6}px;text-align:center;`
+            + 'font-size:13px;color:#ffe9a8;background:#241d12;border-bottom:1px solid #8a7448;';
+        title.textContent = t.name || '玩家';
+        menu.appendChild(title);
+        for (const [label, fn] of items) {
+            const b = document.createElement('div');
+            b.textContent = label;
+            b.style.cssText = 'height:44px;line-height:44px;text-align:center;font-size:14px;'
+                + 'cursor:pointer;color:#ffe9a8;border-bottom:1px solid #3a3120;';
+            b.addEventListener('pointerdown', (e) => e.stopPropagation());
+            b.addEventListener('click', (e) => { e.stopPropagation(); this._closeActorMenu(); fn(); });
+            menu.appendChild(b);
+        }
+        this.hudEl.appendChild(menu);
+        this._actorMenu = { back, menu };
+    }
+
+    _closeActorMenu() {
+        if (!this._actorMenu) return;
+        this._actorMenu.back.remove();
+        this._actorMenu.menu.remove();
+        this._actorMenu = null;
+    }
+
     // 角色是否空闲（动作已完成）：self 无动作或已回到 stand
     _isIdle() {
         const s = this.self;
@@ -1753,6 +1859,9 @@ export class PlayScene extends Scene {
         if (!this.self || !this.mapActor.map) return;
         if (e.button !== 0 && e.button !== 2) return;   // 0=左键 2=右键
         e.preventDefault();
+        // 触屏长按刚弹出上下文菜单：松手时浏览器合成的 mousedown 不能再穿透
+        // 成移动/攻击（否则菜单一边弹一边把人支走）
+        if (this.touch && this.touch.enabled && this.touch.consumeSwallow()) return;
         // 大地图 / 系统菜单是模态的：第一次点击只关闭面板，不穿透成游戏内移动/攻击
         if (this._bigMapOpen || (this._sysMenu && this._sysMenu.style.display === 'block')) {
             this._closeTopWindow();
@@ -3665,6 +3774,7 @@ export class PlayScene extends Scene {
 
     /** 关掉最上层的一个窗口；返回 false 表示没有任何窗口可关（此时 Esc 打开系统菜单）。 */
     _closeTopWindow() {
+        if (this._actorMenu) { this._closeActorMenu(); return true; }
         if (this._gmPanel && this._gmPanel.style.display === 'block') {
             this._closeGmPanel();
             return true;
@@ -3700,20 +3810,26 @@ export class PlayScene extends Scene {
 
     _buildSystemMenu() {
         if (this._sysMenu || !this.hudEl) return;
+        // 触屏（平板）：行高放大到 44px 可点按；快捷键类条目对触屏无意义
+        const TP = isTouchDevice();
+        const BH = TP ? 40 : 24;
         const p = document.createElement('div');
-        p.style.cssText = 'position:absolute;left:285px;top:120px;width:230px;padding:6px;'
+        p.style.cssText = 'position:absolute;left:285px;top:80px;width:230px;padding:6px;'
             + 'background:rgba(10,12,16,0.96);border:2px solid #8a7448;box-sizing:border-box;'
-            + 'pointer-events:auto;display:none;z-index:70;font-family:SimSun,serif;color:#e8d9b0;';
+            + 'pointer-events:auto;display:none;z-index:70;font-family:SimSun,serif;color:#e8d9b0;'
+            // 触屏 40px 行高×16 项超出 600 舞台：限高滚动（#gui 已开 pan-y）
+            + (TP ? 'max-height:500px;overflow-y:auto;-webkit-overflow-scrolling:touch;' : '');
         const title = document.createElement('div');
-        title.style.cssText = 'height:24px;line-height:24px;text-align:center;font-size:14px;'
+        title.style.cssText = `height:${BH}px;line-height:${BH}px;text-align:center;`
+            + `font-size:${TP ? 16 : 14}px;`
             + 'color:#ffe9a8;background:#241d12;border-bottom:1px solid #8a7448;margin-bottom:6px;';
         title.textContent = '系统菜单';
         p.appendChild(title);
         const mk = (label, fn) => {
             const b = document.createElement('div');
-            b.style.cssText = 'height:24px;line-height:24px;text-align:center;cursor:pointer;'
+            b.style.cssText = `height:${BH}px;line-height:${BH}px;text-align:center;cursor:pointer;`
                 + 'border:1px solid #5c4d30;margin:3px 6px;background:#241d12;'
-                + 'color:#ffe9a8;font-size:12px;';
+                + `color:#ffe9a8;font-size:${TP ? 15 : 12}px;`;
             b.textContent = label;
             b.addEventListener('mouseenter', () => { b.style.background = '#3a2f1c'; });
             b.addEventListener('mouseleave', () => { b.style.background = '#241d12'; });
@@ -3723,8 +3839,8 @@ export class PlayScene extends Scene {
             return b;
         };
         mk('返回游戏', () => this._closeSystemMenu());
-        mk('大地图 (Tab)', () => { this._closeSystemMenu(); this._openBigMap(); });
-        mk('小地图 (V)', () => { this._closeSystemMenu(); this._toggleMiniMap(); });
+        mk('大地图', () => { this._closeSystemMenu(); this._openBigMap(); });
+        mk('小地图', () => { this._closeSystemMenu(); this._toggleMiniMap(); });
         mk('音效：开 / 关', () => this._toggleSound());
         // 免蜡（原版 g_boForceNotViewFog）：开 = 强制全亮，关 = 需要蜡烛/火把。
         const fogBtn = mk('', () => this._toggleNoFog());
@@ -3734,7 +3850,7 @@ export class PlayScene extends Scene {
         };
         this._syncFogBtn();
         // 光照调参：游戏内实时调黑纱浓度/光圈，玩家自己定最佳默认值。
-        mk('光照调节（画面亮度 · Ctrl+F7）', () => { this._closeSystemMenu(); toggleFogTunePanel(); });
+        mk(TP ? '光照调节（画面亮度）' : '光照调节（画面亮度 · Ctrl+F7）', () => { this._closeSystemMenu(); toggleFogTunePanel(); });
         // 名字显示风格（原版 / 当前改良）：默认原版，即时生效。
         const styleBtn = mk('', () => this._toggleNameStyle());
         this._syncStyleBtn = () => {
@@ -6463,6 +6579,7 @@ export class PlayScene extends Scene {
     }
 
     onExit() {
+        this._closeActorMenu();
         if (this.touch) { this.touch.destroy(); this.touch = null; window.__touchControls = null; }
         if (this.tradePartyUI) { this.tradePartyUI.destroy(); this.tradePartyUI = null; }
         if (sound.terrainAt) sound.terrainAt = null;   // 场景切走：别让音效模块继续读这张地图
