@@ -1979,3 +1979,10 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **回城补护身符（离线）**：`pyserver/afk.py` 新增 `amulet_sheets()`（身上两槽+背包，按 durability//100 与 CheckAmulet 同口径）、`OfflinePilot._supply_buy_amulet()`，BUY 阶段在买回城卷之后、买药之前执行。只道士买；`afk.supplyAmuletKeep=6` 按**整张**计（1 张=100 次施法），身上+背包不足 6 张就补齐——火符+两盾长挂一小时可烧十几张，每趟只补 1 张撑不到下一趟；无货源/没钱/满包/够不着 3 次均静默放弃，不熔断补给；和补券/清包规则互不引用。配置 `afk.supplyAmulet` / `afk.supplyAmuletKeep`。
 - **回归**：`test_autopilot_taoist` 18→28/28（新增召唤、不重复召唤、两盾并存且加成同时生效、没符不刷屏）；`test_afk_supply` 57→64/64（新增道士买 1 张、够用不买、战士不买）；`test_pyserver` 132、`test_autopilot` 51、`test_autopilot_maint` 65、`test_afk_maintain` 46、`test_afk_offline` 57、`test_afk_log` 47、`test_rare_mob` 27、`test_woma_floor1` 51 全绿；`git diff --check` 干净。`test_tick_systems` 186/1，唯一失败是既有的「洞蛆1 .txt 尾随空格匹配」掉落表用例，与本次改动无关（本次未改任何掉落表/该用例代码）。
 - **状态**：改 `pyserver/{config,world,handlers_combat,autopilot,afk}.py` 与两个测试脚本；未提交、未部署。
+
+## §215 解捆药水改为保守判据：有散药可喝就不拆（2026-11-29，未提交/未部署）
+- **用户诉求**：「afk 和托管解捆药水一定要保守操作，也就是如果有可以喝的药不要解捆药水。不然会造成背包快速爆满」。
+- **根因**：在线 `_maybe_unbind` 原按职业保留线判缺药（战士红<20 即拆），背包还剩 19 瓶散药照样拆捆；离线 `_supply_maintain` 更彻底——维护阶段只要有捆包就拆，完全不看散药。拆一捆 1 格换 6 格，加上买药/拾取，几次就撑爆 46 格背包。
+- **改法（两端共用同一判据）**：`pyserver/afk.py` 新增 `has_drinkable_potion(w,p)`（口径与 `count_potions` / `_find_potion` / `_find_mana_potion` 一致：StdMode0 且 AC>0 或 MAC>0，含双回药，不做职业过滤）。在线 `_maybe_unbind` 把保留线判据换成 `if has_drinkable_potion(...): return False`；离线 `_supply_maintain` 的 `do_unbind` 追加 `and not has_drinkable_potion(w,p)`。只有一滴散药都不剩时才允许拆捆，满包/开关关闭/节流等原保护不变。
+- **回归**：`test_autopilot_unbind` 9→11（新增「剩 1 瓶散药不拆」「只有双回药不拆」）、`test_afk_maintain` 46→48（新增「有散药不拆」「只有蓝药不拆」）；`test_pyserver` 132、`test_autopilot` 51、`test_autopilot_maint` 65、`test_autopilot_taoist` 28、`test_afk_supply` 64、`test_afk_offline` 57、`test_afk_log` 47 全绿。
+- **状态**：改 `pyserver/afk.py`、`pyserver/autopilot.py`、两个测试脚本；未提交、未部署。

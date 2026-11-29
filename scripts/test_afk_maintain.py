@@ -151,6 +151,22 @@ check("调用了 useItem 解捆", len(uses) == 1, str(uses))
 check("解捆参数 makeIndex 正确", uses and uses[0]["makeIndex"] == 2, str(uses))
 check("记录已拆 makeIndex", 2 in pilot.supply_unbound)
 
+print("\n[3b] 还有散药可喝 → 不拆捆（用户 2026-11-29 保守口径）")
+uses = []
+pilot = make_pilot()
+# 背包同时有捆包(mi=2)和散药(mi=3)：1 格换 6 格，先把散药喝完再说
+srv, w, p = make_env([item(2, 200), item(3, 300)], use_calls=uses)
+acted = pilot._supply_maintain(srv, w, p, now=10000)
+check("有散药时不解捆", acted is False and len(uses) == 0, str(uses))
+# 蓝药也算可喝（macMin>0），不该因为「只补红」而拆捆
+uses = []
+pilot = make_pilot()
+w.item_templates[300] = SimpleNamespace(stdMode=0, acMin=0, macMin=50,
+                                        price=80, name="魔法药")
+srv, w, p = make_env([item(2, 200), item(3, 300)], use_calls=uses)
+acted = pilot._supply_maintain(srv, w, p, now=10000)
+check("只有蓝药也不解捆", acted is False and len(uses) == 0, str(uses))
+
 print("\n[4] 开关关闭")
 for key, label in (("repair_enabled", "修理关闭"), ("unbind_enabled", "解捆关闭")):
     calls, uses = [], []

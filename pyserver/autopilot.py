@@ -1300,12 +1300,12 @@ class AutoPilot:
 
     # ---- 药水捆自动解包（用户 2026-11-29：在线托管要与离线挂机一致）----
     def _maybe_unbind(self, srv, w, p, now: int) -> bool:
-        """缺药且背包有余量时拆一瓶捆装药（StdMode31 → 6 瓶 StdMode0）。
+        """背包里**没有任何散药可喝**且有余量时才拆一捆（StdMode31 → 6 瓶）。
 
-        判据与离线补给的 ``afk.unbind_candidate`` 共用：UnbindList 目标必须
-        是药水，免得把无关捆包也拆了。只在红/蓝低于职业保留线
-        时拆（离线叫 SUPPLY_UNBIND_WHEN_LOW），满包则跳过——``_unbundle_item``
-        要 1 格换 6 格，满包拆了也会失败。
+        用户 2026-11-29「解捆必须保守」：原先按职业保留线（战士红<20 等）
+        判缺药，背包还剩十几瓶散药就拆捆，1 格换 6 格迅速撑爆背包。现改为
+        与离线共用 ``afk.has_drinkable_potion``——只要有红药或蓝药（含双回药）
+        就先喝，喝到一滴不剩才拆。UnbindList 目标仍须是药水，满包跳过。
         """
         if not getattr(srv.config, "autopilot_unbind", 1):
             return False
@@ -1313,10 +1313,8 @@ class AutoPilot:
             return False
         if len(p.bag) + 5 > BAG_SIZE:
             return False
-        from .afk import count_potions, potion_keep, unbind_candidate
-        hp_have, mp_have = count_potions(w, p)
-        hp_keep, mp_keep = potion_keep(p.job)
-        if hp_have >= hp_keep and mp_have >= mp_keep:
+        from .afk import has_drinkable_potion, unbind_candidate
+        if has_drinkable_potion(w, p):
             return False
         cand = unbind_candidate(w, p)
         if cand is None:

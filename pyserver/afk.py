@@ -307,6 +307,22 @@ def count_potions(w, p) -> tuple[int, int]:
     return hp, mp
 
 
+def has_drinkable_potion(w, p) -> bool:
+    """背包里还有**能直接喝**的散装药吗（StdMode0 且补红或补蓝）。
+
+    用户 2026-11-29「解捆必须保守」：只要有散药可喝就**绝不拆捆**。
+    拆一捆是 1 格换 6 格，角色一边打一边喝、补给又不断买药，反复拆
+    会把背包迅速撑满（捆包本身只占 1 格）。在线托管与离线补给共用
+    本判据，避免一边能拆一边为了「低于保留线」而爆包。
+
+    口径与 ``count_potions`` / ``_find_potion`` / ``_find_mana_potion``
+    一致（含双回药），不做职业过滤：任一职业喝任一药都有效，只是
+    策略上优先级不同；只要有药就先喝完再考虑拆捆。
+    """
+    hp, mp = count_potions(w, p)
+    return hp > 0 or mp > 0
+
+
 def claim_gift(world, p) -> tuple[bool, str]:
     """玛法领路人令牌领取（docs/OFFLINE-AFK-PLAN.md §3.6，已拍板机制）。
 
@@ -1647,7 +1663,11 @@ class OfflinePilot(AutoPilot):
         if not getattr(srv_cfg, "afk_supply_enabled", 1):
             return False
         do_repair = getattr(srv_cfg, "afk_supply_repair", 1)
-        do_unbind = getattr(srv_cfg, "afk_supply_unbind", 1) and SUPPLY_UNBIND_WHEN_LOW
+        # 解捆保守（用户 2026-11-29）：还有散药可喝就不拆捆。拆一捆 1 格换
+        # 6 格，补给又不断买药，反复拆会迅速撑爆背包；先把现有药喝完再说。
+        do_unbind = (getattr(srv_cfg, "afk_supply_unbind", 1)
+                     and SUPPLY_UNBIND_WHEN_LOW
+                     and not has_drinkable_potion(w, p))
 
         cand = None
         mode = ""
