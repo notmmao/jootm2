@@ -15,6 +15,7 @@ import { getLib } from './image/Images.mjs';
 import { sound } from './audio/SoundManager.mjs';
 import { fitStage, setUiScale, onStageFit } from './core/viewport.mjs';
 import { installLandscapeAssist } from './core/orientation.mjs';
+import { isTouchDevice } from './input/TouchControls.mjs';
 import { Presenter } from './core/present.mjs';
 import { boot, fetchAssetVersion, preloadEssentials, warmInBackground, warmState,
          warmMapBytes, getBootInfo } from './core/boot.mjs';
@@ -52,8 +53,11 @@ window.__setHiText = (on) => presenter.setHiText(on);
 // 全局屏蔽浏览器右键菜单（右键用于游戏跑动，任何界面包括 NPC 对话框都不弹菜单）
 document.addEventListener('contextmenu', (e) => e.preventDefault());
 
-// 移动端：触屏设备首次点按即尝试全屏+锁横屏（Android 有效，iOS 静默失败，
-// 由 #rotate-tip 横幅引导手动旋转）。必须在最外层装，登录界面就要生效。
+// 移动端横屏：**纯手动**（用户 2026-11-29：自动翻转时机不可控，体验差）。
+// 点 #rotate-tip 横幅才尝试全屏+锁横屏；不支持的环境（iOS）提示改文案引导
+// 手动旋转。横幅 CSS 依赖 body.touch，而该类原本要进 PlayScene 建
+// TouchControls 才加上——登录界面就得能点横幅，所以触屏设备在这里先补。
+if (isTouchDevice()) document.body.classList.add('touch');
 installLandscapeAssist();
 // 全局禁用文本/元素框选与图片拖拽（按住移动时避免误选内容）
 document.addEventListener('selectstart', (e) => e.preventDefault());
