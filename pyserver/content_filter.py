@@ -178,6 +178,12 @@ def filter_world(policy: ContentPolicy, world) -> dict:
         npc = world.npcs.pop(i, None)
         if npc and npc.map_name in world.npcs_by_map:
             world.npcs_by_map[npc.map_name] = [x for x in world.npcs_by_map[npc.map_name] if x.id != i]
+        # 关键：NPC 同时以静态 Actor 挂在地图上（world_extra._load_npcs
+        # gm.add），只删注册表不删地图 → nearby/map_snapshot 照样下发，
+        # 客户端看得见、点得了（2026-11-29 实测彩票员「已过滤仍现身」）。
+        if npc is not None and npc.map is not None:
+            npc.map.remove(npc.id)
+        world.actors.pop(i, None)
     stat["npcs"] = len(drop_npc_ids)
 
     # 4) 高爆掉落表（黑名单驱动：先剔除已剥离怪，再按 reset 名单换回官服基线表）
