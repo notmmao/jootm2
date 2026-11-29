@@ -857,7 +857,12 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                     break
                 # 走统一构造路径（_spawn_monster），这样精英怪掷骰、肉品质、
                 # 种族特性等初始化与天然刷怪一致（旧代码手搓 Monster 会漏掉这些）。
-                m = w._spawn_monster(p.map, t, pos[0], pos[1])
+                # respawn_interval_ms=-1：GM 刷多少只就是多少只，打死不重生
+                # （原版脚本 MONGEN/CmdMonGen 走 AddCreatureSysop 一次性造怪，
+                # ObjNpc.pas:1300，不入 MonGen 重生记录；interval>=0 且无
+                # no_respawn 会被当成刷新点无限刷）。
+                m = w._spawn_monster(p.map, t, pos[0], pos[1],
+                                     respawn_interval_ms=-1)
                 w.broadcast_entity_add(m)
             w.send_system(p, f"已在附近刷出 {name} ×{count}。")
             return

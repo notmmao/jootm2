@@ -1621,7 +1621,9 @@ class GameWorld(WorldExtra):
                 break
         if pos is None:
             return False
-        self._spawn_monster(game_map, t, pos[0], pos[1])
+        # interval=-1：一次性造怪不排重生（原版 AddCreatureSysop，ObjNpc.pas:1300）
+        self._spawn_monster(game_map, t, pos[0], pos[1],
+                            respawn_interval_ms=-1)
         return True
 
     def count_map_monsters(self, map_id: str) -> int:
