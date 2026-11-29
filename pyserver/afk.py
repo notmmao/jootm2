@@ -58,6 +58,17 @@ SUPPLY_FINISH_COOLDOWN_MS = 3 * 60_000
 SUPPLY_STATE_TIMEOUT_MS = 15 * 60_000  # 单状态超时：1000×800 大图一路跑到门点
                                        # 就要 4~6 分钟，8 分钟会把「赶路中」误判成超时
 SUPPLY_SELL_MAX_PRICE = 100     # 「杂物」卖价阈值：低于它的装备顺手清掉
+# 挖怪产物（StdMode 42：食人树叶/食人树果实/毒蜘蛛牙齿/蝎子尾巴/蛆卵…）
+# = 可卖垃圾，与肉同档处理（用户 2026-11-29：药店脚本头都列了 +42，本来就
+# 收；此前只认肉 40，果实300/蛆卵500 超过就地卖阈值 price≤100 就一直占格）。
+# 例外：栗子1~8 是月崕岛收集任务品（6Ywh/9Yo 按套换土产），绝不自动卖。
+DIG_JUNK_QUEST_PREFIXES = ("栗子",)
+
+
+def is_dig_junk(t) -> bool:
+    """该模板是否「挖出来就能卖的垃圾」（StdMode 42 且非任务收集品）。"""
+    return t.stdMode == 42 and not str(t.name or "").startswith(
+        DIG_JUNK_QUEST_PREFIXES)
 # 卖货时只找这么近的商人：1000×800 大图上某些杂物只有几十格外的 NPC 收，
 # 为几十金币跑 200 格纯属浪费挂机时间（实测补给占时 74%）。太远就不卖，
 # 满包靠 bagFullStop=0 继续打怪不拾取，经验照赚。
@@ -1156,8 +1167,9 @@ class OfflinePilot(AutoPilot):
             mi = int(it.get("makeIndex", 0))
             if mi in self.supply_unsellable:
                 continue
-            if t.stdMode == 40 or (t.stdMode not in (0, 3, 25, 4, 41)
-                                   and (in_town or t.price <= SUPPLY_SELL_MAX_PRICE)):
+            if t.stdMode == 40 or is_dig_junk(t) or (
+                    t.stdMode not in (0, 3, 25, 4, 41)
+                    and (in_town or t.price <= SUPPLY_SELL_MAX_PRICE)):
                 # 技能书(4)/命运之书(41) 绝不自动卖（用户 2026-11-29）：书是
                 # learn-once 的养成资产，卖掉不可逆；要清包请手动存仓库。
                 cand, cand_t = it, t

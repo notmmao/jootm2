@@ -608,7 +608,7 @@ class MaintenanceFlow:
     # _drop_junk_when_full 的判定口径，但只在**当前地图**就地交易，不跨图）----
     def _clean_step(self, drv, srv, w, p, now: int) -> None:
         from .afk import (SUPPLY_JUNK_MAX_PRICE, SUPPLY_SELL_MAX_PRICE,
-                          excess_potion_cands)
+                          excess_potion_cands, is_dig_junk)
         # 1) 过剩药水优先（用户 2026-11-29 扩到三职业全类：超出 POTION_KEEP
         #    保留线的红/蓝逐瓶卖，弱药先出手；keep 线内保命药不动）
         cand = cand_t = None
@@ -628,8 +628,8 @@ class MaintenanceFlow:
                 mi = int(it.get("makeIndex", 0))
                 if mi in self.unsellable:
                     continue
-                if t.stdMode == 40:
-                    cand, cand_t, reason = it, t, "肉"
+                if t.stdMode == 40 or is_dig_junk(t):
+                    cand, cand_t, reason = it, t, "肉" if t.stdMode == 40 else f"挖产物({t.name})"
                     break
                 if (t.stdMode not in (0, 3, 25, 4, 41)     # 技能书(4)/命运之书(41)绝不自动卖
                         and t.price <= SUPPLY_SELL_MAX_PRICE):
@@ -688,13 +688,15 @@ class MaintenanceFlow:
 
     # ---- 卖肉 ----
     def _sell_step(self, drv, srv, w, p, now: int) -> None:
+        from .afk import is_dig_junk
         cand = cand_t = None
         for it in p.bag:
             mi = int(it.get("makeIndex", 0))
             if mi in self.unsellable:
                 continue
             t = w.item_templates.get(int(it.get("index", 0)))
-            if t is not None and t.stdMode == 40:     # 肉（怪物肉/鹿肉…）
+            if t is not None and (t.stdMode == 40 or is_dig_junk(t)):
+                # 肉（怪物肉/鹿肉…）+ 挖产物（蝎尾/果实…，用户 2026-11-29）
                 cand, cand_t = it, t
                 break
         if cand is None:
