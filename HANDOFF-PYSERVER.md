@@ -1985,4 +1985,11 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **根因**：在线 `_maybe_unbind` 原按职业保留线判缺药（战士红<20 即拆），背包还剩 19 瓶散药照样拆捆；离线 `_supply_maintain` 更彻底——维护阶段只要有捆包就拆，完全不看散药。拆一捆 1 格换 6 格，加上买药/拾取，几次就撑爆 46 格背包。
 - **改法（两端共用同一判据）**：`pyserver/afk.py` 新增 `has_drinkable_potion(w,p)`（口径与 `count_potions` / `_find_potion` / `_find_mana_potion` 一致：StdMode0 且 AC>0 或 MAC>0，含双回药，不做职业过滤）。在线 `_maybe_unbind` 把保留线判据换成 `if has_drinkable_potion(...): return False`；离线 `_supply_maintain` 的 `do_unbind` 追加 `and not has_drinkable_potion(w,p)`。只有一滴散药都不剩时才允许拆捆，满包/开关关闭/节流等原保护不变。
 - **回归**：`test_autopilot_unbind` 9→11（新增「剩 1 瓶散药不拆」「只有双回药不拆」）、`test_afk_maintain` 46→48（新增「有散药不拆」「只有蓝药不拆」）；`test_pyserver` 132、`test_autopilot` 51、`test_autopilot_maint` 65、`test_autopilot_taoist` 28、`test_afk_supply` 64、`test_afk_offline` 57、`test_afk_log` 47 全绿。
-- **状态**：改 `pyserver/afk.py`、`pyserver/autopilot.py`、两个测试脚本；未提交、未部署。
+- **状态**：改 `pyserver/afk.py`、`pyserver/autopilot.py`、两个测试脚本；已提交 `a6990c7`，2026-11-29 21:51 `deploy_image.sh` 部署完成，线上 /api/version=a6990c7、/api/status 200、3 个 AFK 会话重启续挂正常。
+
+## §216 横屏 UI 菜单优化：亮度面板限高滚动 + 常驻关闭（2026-11-29，未部署）
+- **用户诉求**：手机/平板横屏下主菜单与亮度调节菜单都有问题，尤其亮度菜单无法关闭；优化后截图验证、提交、不部署。
+- **根因（截图实证 844×390）**：亮度面板 `FogTunePanel` 挂 body、`position:fixed;top:14px` 且内容 651px 高，关闭按钮落在 y=583 —— 390px 视口外，根本滚不到（body `overflow:hidden`，面板本身无滚动）。系统菜单触屏行高 40px×16 项，横屏限高后底部项难触达、无常驻关闭入口。
+- **改法**：① `frontend/ui/FogTunePanel.mjs` 面板加 `max-height:calc(100vh - 28px);overflow-y:auto;touch-action:pan-y`，矮屏（<560px）宽 322→300px；标题改 **sticky 顶栏**并加常驻「×」关闭按钮（`makeBtn`），底部原「关闭 (Ctrl+F7)」保留；修复编辑中误删的 `el.id = PANEL_ID`（面板无 id 会重复创建、打不开）。② `frontend/scene/PlayScene.mjs` 系统菜单矮屏行高 40→32px、顶 80→36，标题改 sticky 并在触屏下加「×」关闭，限高滚动 + `touch-action:pan-y`。
+- **验证**：新增 `scripts/test_landscape_menu.py`（Playwright 3.9，手机 844×390 + 平板 1180×820）11/11 —— 菜单在视口内、亮度面板可打开、有常驻关闭入口、可关闭、无 JS 异常；截图 4 张落 `data/_tmp_landscape_shots/`（临时目录不入镜像）。既有 `test_touch_controls` 36/36、`test_touch_spell_menu` 20/20、`test_dropgold_ui` 14/14、`test_bag_ui` 12/12、`test_afk_ui` 13/13 全绿。
+- **状态**：改 `frontend/{scene/PlayScene,ui/FogTunePanel}.mjs` + 新回归 + 本交接节；未部署（用户明确要求）。

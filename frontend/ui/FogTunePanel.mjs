@@ -38,16 +38,34 @@ export function openFogTunePanel() {
     if (isFogTuneOpen()) return;
     const el = document.createElement('div');
     el.id = PANEL_ID;
+    // 横屏手机视口只有 ~390px 高：面板内容 640px，原先不限高会让底部
+    // 「关闭」按钮掉到屏幕外、根本点不到（用户 2026-11-29 反馈）。
+    // 限高 + 内部滚动，关闭入口同时放到 sticky 顶栏常驻，任何屏幕都够得着。
+    const short = window.innerHeight < 560;
     el.style.cssText = 'position:fixed;right:14px;top:14px;z-index:2147483000;'
-        + 'width:322px;padding:10px 12px 12px;box-sizing:border-box;'
+        + `width:${short ? 300 : 322}px;`
+        + `max-height:calc(100vh - 28px);overflow-y:auto;overscroll-behavior:contain;`
+        + 'padding:10px 12px 12px;box-sizing:border-box;'
         + 'background:rgba(14,12,9,.94);border:1px solid #6b5636;border-radius:6px;'
         + 'color:#e8d9b0;font:12px/1.5 "Microsoft YaHei",SimSun,sans-serif;'
-        + 'box-shadow:0 6px 26px rgba(0,0,0,.65);user-select:none;';
+        + 'box-shadow:0 6px 26px rgba(0,0,0,.65);user-select:none;'
+        // 触屏下滑面板内部要能滚（body.touch 只给 #gui 开了 pan-y）
+        + 'touch-action:pan-y;-webkit-overflow-scrolling:touch;';
 
+    // sticky 顶栏：面板滚动时关闭按钮始终可见可点
+    const bar = document.createElement('div');
+    bar.style.cssText = 'position:sticky;top:-10px;z-index:2;'
+        + 'background:rgba(14,12,9,.97);margin:-10px -12px 4px;padding:8px 12px 5px;'
+        + 'border-bottom:1px solid #38301f;display:flex;align-items:center;gap:8px;';
     const title = document.createElement('div');
-    title.style.cssText = 'font-size:13px;color:#ffd76a;margin-bottom:2px;';
+    title.style.cssText = 'flex:1;font-size:13px;color:#ffd76a;';
     title.textContent = '光照调节（画面亮度）';
-    el.appendChild(title);
+    bar.appendChild(title);
+    const xBtn = makeBtn('×', () => closeFogTunePanel());
+    xBtn.style.cssText = 'flex:none;width:30px;min-width:30px;padding:3px 0;'
+        + 'font-size:16px;line-height:1.1;';
+    bar.appendChild(xBtn);
+    el.appendChild(bar);
 
     const hint = document.createElement('div');
     hint.style.cssText = 'font-size:11px;color:#9fb08a;margin-bottom:8px;line-height:1.45;';

@@ -3939,18 +3939,41 @@ export class PlayScene extends Scene {
         if (this._sysMenu || !this.hudEl) return;
         // 触屏（平板）：行高放大到 44px 可点按；快捷键类条目对触屏无意义
         const TP = isTouchDevice();
-        const BH = TP ? 40 : 24;
+        // 横屏矮视口（如手机 844x390）：stage 被缩到 0.65×，40px 行高经缩放
+        // 仍偏大、16 项要滚很久。缩到 32px 并让菜单整体限高滚动，标题 / 关闭
+        // 按钮 sticky 常驻，避免底部项滚不到、也无法一键关（用户 2026-11-29）。
+        const SHORT = TP && window.innerHeight < 560;
+        const BH = SHORT ? 32 : (TP ? 40 : 24);
         const p = document.createElement('div');
-        p.style.cssText = 'position:absolute;left:285px;top:80px;width:230px;padding:6px;'
+        // 横屏把菜单居中偏左，别压住底部 HUD / 右侧触屏按钮；竖屏保持原位。
+        const menuLeft = SHORT ? 285 : 285;
+        const menuTop = SHORT ? 36 : 80;
+        p.style.cssText = `position:absolute;left:${menuLeft}px;top:${menuTop}px;width:230px;padding:6px;`
             + 'background:rgba(10,12,16,0.96);border:2px solid #8a7448;box-sizing:border-box;'
             + 'pointer-events:auto;display:none;z-index:70;font-family:SimSun,serif;color:#e8d9b0;'
-            // 触屏 40px 行高×16 项超出 600 舞台：限高滚动（#gui 已开 pan-y）
-            + (TP ? 'max-height:500px;overflow-y:auto;-webkit-overflow-scrolling:touch;' : '');
+            // 触屏行高×16 项超出舞台：限高滚动（#gui 已开 pan-y）
+            + (TP ? `max-height:${SHORT ? 480 : 500}px;overflow-y:auto;`
+                    + '-webkit-overflow-scrolling:touch;touch-action:pan-y;' : '');
         const title = document.createElement('div');
-        title.style.cssText = `height:${BH}px;line-height:${BH}px;text-align:center;`
-            + `font-size:${TP ? 16 : 14}px;`
-            + 'color:#ffe9a8;background:#241d12;border-bottom:1px solid #8a7448;margin-bottom:6px;';
-        title.textContent = '系统菜单';
+        title.style.cssText = `position:sticky;top:-6px;z-index:2;height:${BH}px;line-height:${BH}px;`
+            + `text-align:center;font-size:${TP ? 16 : 14}px;`
+            + 'color:#ffe9a8;background:#241d12;border-bottom:1px solid #8a7448;margin-bottom:6px;'
+            + 'display:flex;align-items:center;justify-content:space-between;padding:0 6px;';
+        const titleText = document.createElement('span');
+        titleText.style.cssText = 'flex:1;text-align:center;';
+        titleText.textContent = '系统菜单';
+        title.appendChild(titleText);
+        if (TP) {
+            const closeBtn = document.createElement('span');
+            closeBtn.textContent = '×';
+            closeBtn.style.cssText = 'flex:none;width:26px;text-align:center;font-size:20px;'
+                + 'line-height:1;cursor:pointer;color:#ffb0a0;';
+            closeBtn.addEventListener('mousedown', (e) => e.stopPropagation());
+            closeBtn.addEventListener('click', (e) => {
+                e.stopPropagation(); this._closeSystemMenu();
+            });
+            title.appendChild(closeBtn);
+        }
         p.appendChild(title);
         const mk = (label, fn) => {
             const b = document.createElement('div');
