@@ -25,9 +25,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .afk_log import AfkSessionLog
-from .autopilot import (CLEAN_INTERVAL_MS, DEFAULT_PRESET, PRESETS, AutoPilot,
-                       _find_town_scroll, _template, npc_really_repairs,
-                        attack_interval_ms, normalize_preset)
+from .autopilot import (CLEAN_INTERVAL_MS, DEFAULT_PRESET, PRESETS, STUCK_MS,
+                        AutoPilot, _find_town_scroll, _template,
+                        npc_really_repairs, attack_interval_ms, normalize_preset)
 from .util import RED_NAME_PK_POINT, SLOT_NAMES, U_DRESS, U_WEAPON
 from .world import BAG_SIZE, Monster, Player, now_ms
 
@@ -336,6 +336,12 @@ class OfflinePilot(AutoPilot):
     anchor_map: str = ""          # 挂机锚点（补给出发前记忆）
     anchor_x: int = 0
     anchor_y: int = 0
+    # ---- 零进展恢复（下线等刷新再上线）----
+    rest_until: int = 0           # >0 = 正在休整，到点重新上线（单位 ms）
+    rest_name: str = ""           # 休整中的角色名（真人登录时要结算）
+    rest_player: Any = None       # 退场前的 Player 对象（结算用，不留在世界里）
+    rest_count: int = 0           # 本轮已休整次数（上限 afk.stallReloginMax）
+    travel_grace: int = 0         # 「正在长途奔袭」顺延熔断的次数
 
     def adjust_cfg(self, cfg: dict) -> dict:
         # 拾取视野减半：给在线玩家留捡漏空间（§3.3，可配 lootSightCut）。
@@ -657,6 +663,56 @@ class OfflinePilot(AutoPilot):
         if self._supply_check_trigger(srv, w, p, now):
             return
         AutoPilot._tick_combat(self, srv, w, p, cfg, now)
+
+    def _tick_progress(self, p, now: int) -> bool:
+        """离线版零进展处理：赶路宽限 → 下线等刷新 → 才熔断停机。
+
+        线上 16/102 轮「长时间没有获得经验」停机里，只有 5 轮末段真在
+        「附近没有可打的怪 · 等待刷新」；6 轮正在往几十~几百格外的怪跑，
+        4 轮在寻路/不可达。原版 MonGen 每只怪 8~23 分钟才补一次（ ours
+        与线上文件一致），3 分钟熔断期间一次长跑就能误杀。所以：
+        1. 明确在赶路/规划时先顺延几次；
+        2. 真停滞时**退场休整**而不是结算整轮——地图空了 5 分钟会自动
+           清怪，重新进图即满编刷新（world.MON_DESPAWN_MS / player_entered）。
+        休整期间不扣修炼分钟，单次上限由配置给出。
+        """
+        progress = (p.exp != self.last_exp or len(p.bag) != self.last_bag
+                    or p.gold != self.last_gold)
+        if progress:
+            self.last_exp = p.exp
+            self.last_bag = len(p.bag)
+            self.last_gold = p.gold
+            self.last_progress_at = now
+            self.travel_grace = 0
+            return False
+        cfg = self.manager.service.config
+        stall_ms = max(1000, int(getattr(cfg, "afk_stall_ms", STUCK_MS)))
+        if now - self.last_progress_at < stall_ms:
+            return False
+        if getattr(cfg, "afk_stall_relogin_enabled", 1):
+            # 赶路宽限：大图跨半张图追怪 400+ 格要 2.5 分钟以上，
+            # 途中一点经验/金币/格子变化都没有，不能按「卡死」算。
+            grace_max = max(0, int(getattr(cfg, "afk_stall_travel_grace", 3)))
+            moving = (self.plan is not None
+                      or (self.last_move_at > 0 and now - self.last_move_at < 5_000)
+                      or "前往" in self.status or "规划路线" in self.status)
+            if moving and self.travel_grace < grace_max:
+                self.travel_grace += 1
+                self.last_progress_at = now
+                self.manager._log_event(
+                    self, p, "stall_grace", stage="travel",
+                    count=self.travel_grace, limit=grace_max,
+                    status=self.status, map=p.map.name if p.map else "",
+                    remaining=self.remaining)
+                self.set_status(f"长途赶路 · 熔断顺延 "
+                                f"{self.travel_grace}/{grace_max}", now, force=True)
+                return False
+            rest_max = max(0, int(getattr(cfg, "afk_stall_relogin_max", 3)))
+            if self.remaining > 1 and self.rest_count < rest_max:
+                self.manager._begin_rest(self, p, now)
+                return True
+        self.manager.disable(p, "长时间没有获得经验，托管已停止")
+        return True
 
     # ---- 补给触发 -------------------------------------------------------
 
@@ -2161,13 +2217,129 @@ class OfflineAgentManager:
         self._pilots[p.id] = pilot
         return True
 
+    # ---- 零进展恢复：下线等刷新 → 定时重新上线 -------------------------
+    def _begin_rest(self, pilot: OfflinePilot, p, now: int) -> None:
+        """长时间无进展 → 角色退场休息，会话保持 running、时长暂停扣。
+
+        地图在最后一名玩家离开 5 分钟后整图清怪（world.MON_DESPAWN_MS），
+        重新进图时 `player_entered` 满编重刷——这是「杀太快刷太慢」的兜底：
+        不改动全服刷怪表，只让卡在空图的那一个角色等刷新。
+        """
+        cfg = self.service.config
+        minutes = max(1, int(getattr(cfg, "afk_stall_relogin_minutes", 10)))
+        pilot.rest_count += 1
+        pilot.rest_until = now + minutes * 60_000
+        pilot.rest_name = p.name
+        pilot.rest_player = p
+        pilot.active = False
+        # 中断中的补给/寻路状态全部作废，回来后从当前位置重新决策。
+        pilot.supply_state = ""
+        pilot.supply_route = []
+        pilot.path.clear()
+        pilot.path_key = ()
+        pilot.plan = None
+        pilot.target_id = pilot.loot_id = 0
+        pilot.unreachable.clear()
+        self._log_event(pilot, p, "rest_begin", reason="长时间没有获得经验",
+                        minutes=minutes, count=pilot.rest_count,
+                        status=pilot.status, map=p.map.name if p.map else "",
+                        x=p.x, y=p.y, anchor=[pilot.anchor_map, pilot.anchor_x,
+                                              pilot.anchor_y],
+                        remaining=pilot.remaining)
+        pilot.set_status(f"下线等待地图刷新 · {minutes} 分钟后继续", now, force=True)
+        w = self.service.world
+        self.service.persist(p)          # 保留经验/背包/坐标，重登按存档恢复
+        gm = p.map
+        w.remove_player(p)
+        if gm is not None:
+            w.broadcast_around(gm, {"type": "entityRemove", "id": p.id},
+                               p.x, p.y, getattr(w, "SIGHT_RANGE", 12))
+        print(f"[afk] {p.name} 零进展，下线 {minutes} 分钟等刷新"
+              f"（第 {pilot.rest_count} 次，剩 {pilot.remaining} 分钟）")
+
+    def _resume_rest(self, pilot: OfflinePilot, now: int) -> None:
+        """休整计时到：重新进图继续这一轮；会话/经验/击杀全部沿用。"""
+        old_pid = pilot.player_id
+        name = pilot.rest_name
+        old = pilot.rest_player
+        ns = NullSession(getattr(old, "account_id", 0), "")
+        ns.player_name = name
+        try:
+            self.service._do_enter(ns, name)
+        except Exception as e:
+            print(f"[afk] {name} 休整后上线失败: {type(e).__name__}: {e}")
+            self._disable_resting(pilot, f"休整后重新上线失败：{e}")
+            return
+        p = self.service.world.player(name)
+        if p is None:
+            self._disable_resting(pilot, "休整后重新上线失败：角色不存在")
+            return
+        p.afk_offline = True
+        self._pilots.pop(old_pid, None)
+        pilot.player_id = p.id
+        pilot.rest_until = 0
+        pilot.rest_name = ""
+        pilot.rest_player = None
+        pilot.active = True
+        pilot.last_exp, pilot.last_bag, pilot.last_gold = p.exp, len(p.bag), p.gold
+        pilot.last_progress_at = now
+        pilot.travel_grace = 0
+        pilot.target_id = pilot.loot_id = 0
+        pilot.path.clear()
+        pilot.path_key = ()
+        pilot.plan = None
+        self._pilots[p.id] = pilot
+        watches = self._watchers.pop(old_pid, None)
+        if watches:
+            self._watchers[p.id] = watches
+        pilot.set_status("刷新等待结束 · 重新上线继续修炼", now, force=True)
+        # 本次 tick 的分钟账期从重登时刻重新起算：休整的 10 分钟不该一回来
+        # 就被立刻扣掉（_last_charge_at 在休息期间必然已过期）。
+        self._last_charge_at = now
+        self._log_event(pilot, p, "rest_end", count=pilot.rest_count,
+                        map=p.map.name if p.map else "", x=p.x, y=p.y,
+                        remaining=pilot.remaining)
+        print(f"[afk] {name} 休整结束，重新上线继续修炼（剩 {pilot.remaining} 分钟）")
+
+    def _disable_resting(self, pilot: OfflinePilot, reason: str) -> None:
+        """休整期重登失败等异常：按普通停机结算，别把会话挂成僵尸。"""
+        p = pilot.rest_player
+        self._pilots.pop(pilot.player_id, None)
+        pilot.active = False
+        pilot.reason = reason
+        pilot.status = "已停止"
+        pilot.rest_until = 0
+        self._watchers.pop(pilot.player_id, None)
+        if p is not None:
+            self._settle(p, pilot, reason)
+        else:
+            self._settle_row_only(p)
+
     def takeover(self, name: str) -> bool:
         """玩家上线接管：结算正在运行的离线会话并移除离线角色。
 
         返回 True = 原本在线（离线代理），已清理，调用方可正常进游戏。
+        休整中的角色不在世界里，也要按名字找到 pilot 结算，否则玩家一
+        登录就会出现「旧会话还在后台跑、时长继续扣」的僵尸单。
         """
         p = self.service.world.player(name)
-        if p is None or not getattr(p, "afk_offline", False):
+        if p is None:
+            for pilot in list(self._pilots.values()):
+                if pilot.rest_until and pilot.rest_name == name:
+                    old = pilot.rest_player
+                    self._pilots.pop(pilot.player_id, None)
+                    pilot.active = False
+                    pilot.reason = "角色上线，本次修炼正常结束"
+                    pilot.status = "已停止"
+                    pilot.rest_until = 0
+                    self._watchers.pop(pilot.player_id, None)
+                    if old is not None:
+                        self._settle(old, pilot, pilot.reason)
+                    else:
+                        self._settle_row_only(old)
+                    return True
+            return False
+        if not getattr(p, "afk_offline", False):
             return False
         pilot = self._pilots.get(p.id)
         # 玩家主动上线是**正常收工**，不是失败。reason 写「结束原因」供报告
@@ -2214,6 +2386,11 @@ class OfflineAgentManager:
         if not self._pilots:
             return
         for pilot in list(self._pilots.values()):
+            if pilot.rest_until:
+                # 休整中的角色已退出世界：不跑决策、不扣时长，只等计时到点重登。
+                if now >= pilot.rest_until:
+                    self._resume_rest(pilot, now)
+                continue
             try:
                 pilot.tick(now)
             except Exception as e:
@@ -2229,6 +2406,8 @@ class OfflineAgentManager:
         self._last_charge_at = now
         db = self.service.db
         for cid, pilot in list(self._pilots.items()):
+            if pilot.rest_until:
+                continue          # 等人下线等刷新期间不消耗玩家买的修炼分钟
             # 退回时间已记账在 settle；这里只递减剩余分钟（服务端停机期间不扣）。
             p = self.service.world.actor(pilot.player_id)
             if p is None:
@@ -2523,9 +2702,16 @@ class OfflineAgentManager:
                                   "kills", "gold_delta", "deaths", "reason", "notice")}
         return out
 
-    def dash_stop(self, p) -> tuple[bool, str]:
+    def dash_stop(self, p, character_id: int = 0) -> tuple[bool, str]:
         """后台「中止/取消」：运行中 → 立即结算停机；仅有待生效计划 → 取消计划。"""
         if p is None:
+            # 休整期的角色已退出世界，按 charId 找得到也能中止。
+            for pilot in list(self._pilots.values()):
+                old = pilot.rest_player
+                if (pilot.rest_until and old is not None and character_id
+                        and old.character_id == character_id):
+                    self._disable_resting(pilot, "后台中止离线修炼")
+                    return True, "已中止休整中的离线修炼，未用完的时长已退回余额。"
             return False, "角色不在修炼中，也没有待生效计划。"
         if getattr(p, "afk_offline", False):
             if self._pilots.get(p.id) is not None:

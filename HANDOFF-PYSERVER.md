@@ -1749,3 +1749,16 @@ CLAUDE.md 新增三条：修 bug 必须本地起服务验证（3.10 起服+3.9 P
 
 ### 回归汇总
 test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_autopilot_maint 34/0；test_afk_offline 57/0、test_afk_supply 43/0、test_afk_maintain 46/0、test_afk_log 47/0；test_gm_rescue 26/0；test_bigmap_nav 19/0；test_multiplayer_features 32/0；test_multiplayer_ui 13/16（3 FAIL 与 HEAD 基线一致=预存）；test_all_messages 92/3（同基线）。
+
+## §188 离线挂机「长时间没经验」停机 → 下线等刷新再上线（2026-11-29，已提交待部署）
+- **用户诉求**：线上有角色因「长时间获取不了经验」被停；怀疑怪杀完没刷新、杀太快刷太慢，希望先下线 10 分钟再自动上线。
+- **日志取证**：scp 服务器 /root/jootm2/data/afk-logs/*.jsonl → data/_server_afk_logs/（102 轮）；16 轮因「长时间没有获得经验」停机，末段状态：等待刷新 5 / 长途奔袭 6 / 寻路不可达 4 / 其他 1；地图 D011×7、D001×4、0×3、2×1、0124×1。**不只是刷怪慢**：过半是 3 分钟熔断窗口内还在几十~几百格外赶路/寻路，被误判「卡死」。
+- **刷新机制核对**：本服 MonGen（与容器内逐条一致）D001 每只 8~10 分钟、D011 8~10 分钟（个别 60/120），原版 UsrEngn.pas 的 RegenMonsters 按 ZenRate×间隔 逐只补怪，间隔量级一致——不是配置被改坏。但 world.py:MON_DESPAWN_MS=5min：最后一人离图 5 分钟后整图清怪，player_entered 满编重刷（原版空图休眠同机制）。**利用这一点做兜底：角色离场等 10 分钟 → 回图满编**。
+- **实现**（pyserver/afk.py + config.py + service.py）：
+  - OfflinePilot._tick_progress 覆写：先记录 exp/bag/gold 进展；无进展时 afk.stallMs（默认 180s，原 STUCK_MS 同值）才判停滞；「赶路/规划路线/近期有移动」先顺延 afk.stallTravelGrace（默认 3 次）；再用尽 afk.stallReloginMax（默认 3 次）才回落到原熔断。
+  - _begin_rest：会话保持 running 但角色退场（persist + remove_player + entityRemove 广播），作废补给/寻路/索敌状态，rest_until = now + stallReloginMinutes×60s；_resume_rest 到点走 service._do_enter 重新进图，恢复 pilot.player_id/watcher、_last_charge_at=now（休整不扣分钟账期）。异常路径 _disable_resting 按普通停机结算，不留僵尸单。
+  - 真人上线 takeover(name) 支持按名字捞休整中的 pilot 结算（角色已不在 world）；后台「中止」dash_stop(p, cid) 支持休整期按 charId 结算；service._validate_enter 先调 takeover 再判 world.player；_tick/_charge_minutes 休整期跳过决策与时长扣减。
+  - 新增配置：afk.stallRelogin(1/0)、afk.stallMs(180000)、afk.stallReloginMinutes(10)、afk.stallReloginMax(3)、afk.stallTravelGrace(3)。原版刷怪表/间隔未改。
+  - 日志事件：stall_grace(travel) / rest_begin / rest_end，均带 map/status/count/remaining。
+- **验证**：新增 scripts/test_afk_stall_recovery.py 18/18（进展重置、赶路顺延、休整退场、到点重登、时长不扣、真人登录/后台中止结算、上限后熔断）；既有 test_afk_offline 57 / supply 52 / maintain 46 / log 47 / dashboard 24 / autopilot 45 全绿；py_compile + git diff --check 通过。本地 3.10 起服（18081，临时配置 data/_tmp_stall_server.properties）用真实 WS 端到端跑通 rest_begin→rest_end→重登，remaining 19→19 不变，日志见 data/_tmp_stall_logs/2026-11-29_StallChk.jsonl。
+- **状态**：已提交至 `feat/python-server`，未部署；待用户拍板后再 deploy_image.sh。

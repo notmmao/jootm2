@@ -411,10 +411,13 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         rec = self.db.find_character(name)
         if rec is None or rec["account_id"] != session.account_id:
             return "角色不存在。"
+        # 离线修炼中的角色：先结算交还（写报告/退余额/退场）再放行登录。
+        # 休整等刷新期间角色已退出世界，takeover 会按名字找到那份会话，
+        # 因此这里不能先查 world.player 才调用。
+        if self.afk.takeover(name):
+            return None
         if self.world.player(name) is not None:
-            # 离线修炼中的角色：先结算交还（写报告/退余额/退场）再放行登录。
-            if not self.afk.takeover(name):
-                return "该角色已在线。"
+            return "该角色已在线。"
         return None
 
     def _enter_game(self, session: Any, msg: dict) -> None:
@@ -1366,7 +1369,7 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                 p = next((q for q in self.world.players()
                           if q.character_id == rec["id"]), None)
                 if action == "stop":
-                    ok, why = self.afk.dash_stop(p)
+                    ok, why = self.afk.dash_stop(p, cid_try)
                 else:
                     return encode({"ok": False, "error": f"未知操作：{action}"})
                 return encode({"ok": ok, "reason": why})
