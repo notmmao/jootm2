@@ -351,6 +351,11 @@ class CombatHandlers:
         w = self.world
         if p.distance_to(m) > 1:
             return
+        # 石像态不可攻击（原版 IsProperTarget 尾部
+        # `target.BoStoneMode → FALSE`，ObjBase.pas:8062）——祖玛雕像/教主
+        # 化形前打不动，客户端挥空不结算。
+        if m.stone:
+            return
         p.dir = direction_from(p.x, p.y, m.x, m.y)
         p.target_id = m.id
         w.broadcast_move(p)
@@ -1067,6 +1072,11 @@ class CombatHandlers:
         if p is None:
             return
         w = self.world
+        # 麻痹毒（POISON_STONE）：原版 TBaseObject.DoSpell 开头
+        # `if m_wStatusTimeArr[POISON_STONE] <> 0 then Exit`（ObjBase.pas:9385）
+        # ——只锁施法，移动/普攻不受影响（源码无其他门禁）。
+        if p.stone_until > now_ms():
+            return
         magic_id = _int(msg, "magicId", -1)
         tx, ty = _int(msg, "targetX", -1), _int(msg, "targetY", -1)
         target_id = _int(msg, "targetId", -1)
@@ -1172,6 +1182,9 @@ class CombatHandlers:
         # 不在此豁免之列。
         if (isinstance(target, Monster) and target.master_id == p.id
                 and not is_heal_magic(magic_id)):
+            target = None
+        # 石像态不可选中（IsProperTarget 排除 BoStoneMode，ObjBase.pas:8062）
+        if isinstance(target, Monster) and target.stone:
             target = None
         # 同队/等级压制玩家不可被攻击魔法选中（原版 HAM_GROUP / CheckAttackRule2）；
         # 治疗系不受限。

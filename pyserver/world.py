@@ -297,6 +297,21 @@ RARE_MOBS = frozenset({
     "骷髅精灵",
 })
 
+# Boss 名单（用户 2026-11-29：Boss 脚下红圈）。双口径：
+# 1) BOSS_RACES = 火炬源码里派发到专门 Boss 怪物类的 race（UsrEngn.pas:1831
+#    AddBaseObject 工厂）：92 TCowKingMonster（沃玛教主+各统领）、
+#    102 TScultureKingMonster 祖玛教主、107 TCentipedeKingMonster 触龙神、
+#    115 TBigHeartMonster 赤月恶魔/树妖、116 TSpiderHouseMonster 幻影蜘蛛、
+#    126 TSkeletonKingMonster 骷髅之王（本服暂无数据，预留）。
+# 2) BOSS_MOBS = 名字口径的个别 Boss（骷髅精灵 race 89、钉耙猫王 race 81
+#    等普通 race 的经典 Boss）。
+BOSS_RACES = frozenset({92, 102, 107, 115, 116, 126})
+BOSS_MOBS = frozenset({
+    # 骷髅精灵（race 89）、钉耙猫王（race 81）：普通 race 但属经典 Boss。
+    "骷髅精灵",
+    "钉耙猫王",
+})
+
 
 # ---------------------------------------------------------------- 地图
 
@@ -478,6 +493,10 @@ class Player(Actor):
     home_map: str = "default"
     home_x: int = 0
     home_y: int = 0
+    # 触龙神/楔蛾毒雾的 POISON_STONE（麻痹）：原版 ObjBase.pas:5449
+    # MakePoison(POISON_STONE, 5, 0)——源码唯一门禁是禁施法（DoSpell :9385），
+    # 移动/普攻不受影响（WalkTo/Attack 均无 POISON_STONE 检查）。
+    stone_until: int = 0
     bag: list[dict] = field(default_factory=list)
     equipment: list[dict | None] = field(default_factory=lambda: [None] * EQUIP_SLOTS)
     storage: list[dict] = field(default_factory=list)
@@ -1085,6 +1104,32 @@ class Monster(Actor):
     # Dec；>0 时死亡会安排复活（dw558/dw560：死后 (Random(20)+4)*1000 ms）。
     zil_revives: int = 0
     zil_revive_at: int = 0
+    # ---- Boss 机制（2026-11-29 按火炬源码逐 race 还原）----
+    # TScultureMonster/TScultureKingMonster（ObjMon.pas:1146/1220，race 101/102）：
+    # ``m_boStoneMode := True`` 出生即石像——可见、不动、不可攻击（IsProperTarget
+    # :8062 排除 BoStoneMode），玩家 ``abs<=2`` 才 MeltStone 化形（RM_DIGUP）。
+    stone: bool = False
+    # 祖玛教主 CallFollower（ObjMon.pas:1268-1297）：DangerLevel 5→0，血量每
+    # 跨一档（HP/MaxHP*5 < DangerLevel）召 6~11 只随从（childlist 上限 30）。
+    danger_level: int = 5
+    # TCentipedeKingMonster（ObjMon2.pas:366-478，race 107 触龙神）：潜地↔出土
+    # 状态时间戳（appeartime：出土后 3s 才攻击、离目标 10s 钻回）。
+    emerge_at: int = 0
+    # TCowKingMonster（ObjMon.pas:846-930，race 92 沃玛/虹魔教主系）：
+    # crazy_mode 0=正常 1=蓄力（8s，攻速 10000ms）2=狂暴（8s，攻 500ms/走 400ms）；
+    # crazy_count=上次 7-HP/(MaxHP/7) 值（用于「跨档」跳变检测）；
+    # jump_at=30s 一次的「被墙围死 5 格以上→瞬移到目标背后脱围」检查时刻。
+    crazy_mode: int = 0
+    crazy_count: int = 0
+    crazy_until: int = 0
+    jump_at: int = 0
+    # 幻影蜘蛛/蜂后的产仔名单（childlist，ObjMon2.pas:74/296）与爆裂蜘蛛
+    # 自爆倒计时（TExplosionSpider.maketime：出生 1 分钟自动爆炸）。
+    child_ids: list = field(default_factory=list)
+    explode_at: int = 0
+    # 教主/幻影蜘蛛召唤的随从（原版 AddCreatureSysop 不入 MonGen 重生记录，
+    # 死了就没了）：kill_monster 见此标志不排重生。
+    no_respawn: bool = False
 
     def __post_init__(self) -> None:
         # 原版 ``m_dwFightExp`` 是**实例**字段（MonInitialize 取 Monster.DB.Exp，
@@ -1133,6 +1178,10 @@ class Monster(Actor):
         # 在出口判定比逐处设字段可靠——名字即身份，名单（上方 RARE_MOBS）改了
         # 要同步核对 bake_rare_mob_drops.py BAKE_MAP。
         o["rare"] = self.name in RARE_MOBS
+        # Boss 红圈（用户 2026-11-29）：race 走火炬专门 Boss 类，或名字在
+        # BOSS_MOBS（骷髅精灵/钉耙猫王等普通 race 的经典 Boss）。
+        o["boss"] = (int(self.race or 0) in BOSS_RACES
+                     or self.name in BOSS_MOBS)
         return o
 
 
@@ -2214,6 +2263,8 @@ class GameWorld(WorldExtra):
         self._close_timed_out_doors(now)
         self._tick_fire_walls(now)
         self._tick_pending_ranged_hits(now)
+        self._tick_pending_boss_magic(now)   # Boss 地刺/毒雾延迟魔法结算
+        self._tick_spider_born(now)          # 幻影蜘蛛 500ms 产仔
         self._sync_player_hp(now)
         self.tick_extra(now)          # 地面物品过期 + 攻城计时
         self._tick_zilkin_revive(now)  # race 96 复活僵尸（TZilKinZombi.Run）
@@ -2373,6 +2424,10 @@ class GameWorld(WorldExtra):
             self.send_stats(p)
         if 0 < p.shield_until <= now:
             p.shield_until = 0
+            self.send_stats(p)
+        # 麻痹毒到期：清 stone_until（唯一效果是解禁施法，见 _cast_magic）。
+        if 0 < p.stone_until <= now:
+            p.stone_until = 0
             self.send_stats(p)
         # 原版 Run（ObjBase.pas:4194-4220）：m_wStatusArrValue 到点清零并
         # RecalcAbilitys——状态药水（Shape=12）的 DC/MC/SC/攻速/HP/MP 加成
@@ -2578,11 +2633,22 @@ class GameWorld(WorldExtra):
         - 96 TZilKinZombi（ObjMon.pas:1265-1276）：``nZilKillCount := 0``，
           ``if Random(3) = 0 then nZilKillCount := Random(3) + 1``（1/3 概率
           可复活 1~3 次）。
+        - 101/102 TScultureMonster/King（ObjMon.pas:1146/1220）：出生石像态
+          （BoStoneMode），教主原版还固定 ``Dir := 5``；
+        - 107 TCentipedeKingMonster（ObjMon2.pas:366）：出生潜地；
+        - 92/115/116/117 的时间戳（脱围/自爆/出土计时）在各自 AI 里懒初始化，
+          避免出生时刻与 AI 虚拟时钟脱节。
         """
         if t.race in (85, 95):
             m.hidden = True
         if t.race == 96:
             m.zil_revives = random.randint(1, 3) if random.random() < 1 / 3 else 0
+        if t.race in (101, 102):
+            m.stone = True
+            if t.race == 102:
+                m.dir = 5
+        if t.race == 107:
+            m.hidden = True
 
     def _tick_zilkin_revive(self, now: int) -> None:
         """race 96 复活僵尸（TZilKinZombi.Run，ObjMon.pas:1296-1313）。
@@ -2687,6 +2753,28 @@ class GameWorld(WorldExtra):
             return
         if m.chicken_deer:
             self._chicken_deer_ai(m, now, walk_ms)
+            return
+        # ---- Boss 专用机制派发（2026-11-29，逐 race 对齐火炬源码）----
+        # 这些 race 在原版 UsrEngn.pas:1831 工厂里实例化成专门类，攻击/移动
+        # 逻辑与通用 TMonster 完全不同；此前全走通用近战分支 → 用户反馈的
+        # 「赤月恶魔贴膜不对」正是站桩全屏地刺怪被当成追击近战怪。
+        if t.race == 115:            # TBigHeartMonster 赤月恶魔/千年树妖
+            self._bigheart_ai(m, now, attack_ms)
+            return
+        if t.race == 116:            # TSpiderHouseMonster 幻影蜘蛛
+            self._spider_house_ai(m, now, walk_ms, attack_ms)
+            return
+        if t.race == 107:            # TCentipedeKingMonster 触龙神
+            self._centipede_king_ai(m, now, walk_ms, attack_ms)
+            return
+        if t.race in (101, 102):     # TScultureMonster/King 祖玛雕像/教主
+            self._sculpture_ai(m, now, walk_ms, attack_ms, king=(t.race == 102))
+            return
+        if t.race == 92:             # TCowKingMonster 沃玛教主/虹魔教主/各统领
+            self._cow_king_ai(m, now, walk_ms, attack_ms)
+            return
+        if t.race == 117:            # TExplosionSpider 爆裂蜘蛛（幻影蜘蛛产仔）
+            self._explosion_spider_ai(m, now, attack_ms)
             return
         target = self._acquire_target(m, now)
 
@@ -2793,6 +2881,599 @@ class GameWorld(WorldExtra):
                     m.dir = int(random.random() * 8)
                 elif self.try_move(m, m.dir):
                     self.broadcast_move(m)
+
+    # ---- Boss 专用 AI（2026-11-29 逐 race 对齐火炬源码）----
+
+    def _proper_targets_around(self, m: Monster, cx: int, cy: int, r: int,
+                               now: int) -> list:
+        """原版 ``VisibleActors`` + ``IsProperTarget`` 遍历语义：同图合法目标 =
+        活玩家（非隐身）+ 有主召唤物（非潜地/非石像——IsProperTarget 尾部
+        ``target.BoStoneMode → FALSE``，ObjBase.pas:8062）。方块距离
+        ``abs(dx)<=r and abs(dy)<=r``（原版逐轴判定，不是切比雪夫圆）。"""
+        out = []
+        for a in m.map.actors.values():
+            if a is m or not getattr(a, "alive", False):
+                continue
+            if isinstance(a, Monster):
+                if a.master_id < 0 or a.hidden or a.stone:
+                    continue
+            elif not isinstance(a, Player):
+                continue
+            if isinstance(a, Player) and a.hide_until > now:
+                continue
+            if max(abs(a.x - cx), abs(a.y - cy)) > r:
+                continue
+            out.append(a)
+        return out
+
+    def _boss_targets(self, m: Monster, now: int, range_: int):
+        """Boss 视野方块索敌（TBigHeart/TCentipede 的 AttackTarget 口径）。"""
+        return self._proper_targets_around(m, m.x, m.y, range_, now)
+
+    def _boss_magic_hit(self, m: Monster, target, pwr: int, now: int,
+                        delay_ms: int = 0, magic_id: int = 0,
+                        range_: int = 1) -> None:
+        """原版 ``RM_DELAYMAGIC``（ObjBase.pas:7393-7410）：**入队延迟 200/600ms，
+        全部两步结算在消息处理时执行**——门槛 GetMagStruckDamage>0 → 对怪
+        ×1.2 → 校验目标仍在施法坐标 ±range → RM_MAGSTRUCK 再扣 MAC 出伤。
+        施放时掷 MAC 是错的（掷两次、且掷早了）。"""
+        if delay_ms > 0:
+            self.combat_state.setdefault("pending_boss_magic", []).append(
+                {"at": now + delay_ms, "attacker": m.id, "target": target.id,
+                 "pwr": pwr, "magic_id": magic_id,
+                 "tx": target.x, "ty": target.y, "range": range_})
+            return
+        self._resolve_boss_magic(m, target, pwr, now, magic_id)
+
+    def _resolve_boss_magic(self, m: Monster, target, pwr: int, now: int,
+                            magic_id: int) -> None:
+        if target is None or not getattr(target, "alive", False):
+            return
+        # 原版 :7400 第一步门槛（独立掷 MAC，可能直接归零不继续）
+        if mag_struck_damage(target, pwr, now) <= 0:
+            return
+        if getattr(target, "race", 0) >= 50:      # RC_ANIMAL：怪吃魔法 ×1.2
+            pwr = delphi_round(pwr * 1.2)
+        dmg = mag_struck_damage(target, pwr, now)
+        if dmg <= 0:
+            return
+        if isinstance(target, Player):
+            target.hp = max(0, target.hp - dmg)
+            self.wear_struck(target, dmg, attacker=m)
+            self.broadcast_around(m.map, {"type": "attack", "attackerId": m.id,
+                                          "targetId": target.id, "damage": dmg,
+                                          "magicId": magic_id or None,
+                                          "noAttackAnim": True,
+                                          "x": target.x, "y": target.y},
+                                  m.x, m.y, SIGHT_RANGE)
+            self.send_stats(target)
+            if target.hp <= 0:
+                self.kill_player(target, m)
+        else:
+            target.hp = max(0, target.hp - dmg)
+            self.broadcast_around(m.map, {"type": "attack", "attackerId": m.id,
+                                          "targetId": target.id, "damage": dmg,
+                                          "magicId": magic_id or None,
+                                          "noAttackAnim": True,
+                                          "x": target.x, "y": target.y},
+                                  m.x, m.y, SIGHT_RANGE)
+            self.send_stats(target)
+            if target.hp <= 0:
+                self.kill_monster(target, now, None)
+
+    def _tick_pending_boss_magic(self, now: int) -> None:
+        queue = self.combat_state.get("pending_boss_magic") or []
+        if not queue:
+            return
+        keep = []
+        for h in queue:
+            if now < h["at"]:
+                keep.append(h)
+                continue
+            m = self.actor(h["attacker"])
+            t = self.actor(h["target"])
+            if (isinstance(m, Monster) and m.alive and m.map is not None
+                    and t is not None and getattr(t, "alive", False)
+                    and m.map is t.map
+                    and abs(h["tx"] - t.x) <= h["range"]
+                    and abs(h["ty"] - t.y) <= h["range"]):
+                self._resolve_boss_magic(m, t, h["pwr"], now, h["magic_id"])
+        self.combat_state["pending_boss_magic"] = keep
+
+    def _bigheart_ai(self, m: Monster, now: int, attack_ms: int) -> None:
+        """TBigHeartMonster（ObjMon2.pas:484-540，race 115 赤月恶魔/千年树妖）：
+
+        站桩全屏地刺 Boss。原版要点：
+        - Run 里**没有任何 Walk 分支**（继承 TAnimal.Run 只回血）——永不移动、
+          永不追击；WalkSpeed=0 只是数据表象，机制在类结构；
+        - ViewRange=16；每 ``NextHitTime``（AttackSpeed=2000ms）对视野方块
+          ``abs(dx)<=16 and abs(dy)<=16`` 内**每一个**合法目标发
+          ``RM_DELAYMAGIC(pwr, 目标坐标, range=1, 200ms)`` +
+          ``RM_NORMALEFFECT(NE_HEARTPALP, 目标坐标)``——地刺在**目标脚下**
+          爆出，不是 Boss 身上；
+        - 伤害走魔法路径（GetMagStruckDamage，扣 MAC/魔法盾），非近战命中
+          判定（无 melee_hit）；
+        - HitMotion(RM_HIT)：Boss 播攻击帧（MA30 attack 段=本体鼓动动画）。
+        """
+        if now < m.next_attack_at:
+            return
+        targets = self._boss_targets(m, now, 16)
+        if not targets:
+            return
+        m.next_attack_at = now + attack_ms
+        pwr = m.roll_attack()
+        self.broadcast_around(m.map, {"type": "attack", "attackerId": m.id,
+                                      "targetId": targets[0].id, "damage": 0,
+                                      "noDamage": True, "dir": m.dir,
+                                      "x": targets[0].x, "y": targets[0].y},
+                              m.x, m.y, SIGHT_RANGE)
+        for t in targets:
+            self.broadcast_around(m.map, {"type": "heartSpike",
+                                          "x": t.x, "y": t.y}, m.x, m.y, SIGHT_RANGE)
+            self._boss_magic_hit(m, t, pwr, now, delay_ms=200)
+
+    def _spider_house_ai(self, m: Monster, now: int, walk_ms: int,
+                         attack_ms: int) -> None:
+        """TSpiderHouseMonster（ObjMon2.pas:760-830，race 116 幻影蜘蛛）：
+
+        - ``StickMode := True`` + WalkSpeed=0：站桩巢穴；
+        - 每 NextHitTime：MonsterNormalAttack（索敌）+ 有目标则 MakeChildSpider
+          ——RM_HIT（产仔动作）+ 500ms 后在 ``CY+1`` 生一只爆裂蜘蛛
+          （childlist 上限 15）；
+        - 本服 Monster.csv 无爆裂蜘蛛（176/火炬原表有 race 117），按火炬权威
+          行补数据；爆裂蜘蛛 = TExplosionSpider：贴脸自爆（DoSelfExplosion：
+          ±1 方块物理+魔法各半）或出生 60s 自动引爆。
+        """
+        if now < m.next_attack_at:
+            return
+        target = self._acquire_target(m, now)
+        if target is None:
+            return
+        m.next_attack_at = now + attack_ms
+        m.dir = direction_toward(m.x, m.y, target.x, target.y, m.dir)
+        self.broadcast_around(m.map, {"type": "attack", "attackerId": m.id,
+                                      "targetId": target.id, "damage": 0,
+                                      "noDamage": True, "dir": m.dir,
+                                      "x": target.x, "y": target.y},
+                              m.x, m.y, SIGHT_RANGE)
+        # RM_ZEN_BEE 500ms 后产仔（SendDelayMsg(..., 500)）
+        self.combat_state.setdefault("pending_spider_born", []).append(
+            {"at": now + 500, "parent": m.id})
+
+    def _tick_spider_born(self, now: int) -> None:
+        queue = self.combat_state.get("pending_spider_born") or []
+        if not queue:
+            return
+        keep = []
+        for b in queue:
+            if now < b["at"]:
+                keep.append(b)
+                continue
+            parent = self.actor(b["parent"])
+            if (not isinstance(parent, Monster) or not parent.alive
+                    or parent.template is None or parent.template.race != 116):
+                continue
+            alive = [cid for cid in parent.child_ids
+                     if (a := self.actor(cid)) is not None and a.alive]
+            parent.child_ids = alive
+            if len(alive) >= 15:
+                continue
+            # 原版落点 CX, CY+1（RunMsg RM_ZEN_BEE），被占则就近找空格
+            t = self.monster_templates.get("爆裂蜘蛛")
+            gm = parent.map
+            if t is None or gm is None:
+                continue
+            pos = None
+            for dx, dy in ((0, 1), (1, 1), (-1, 1), (1, 0), (-1, 0), (0, 0)):
+                x, y = parent.x + dx, parent.y + dy
+                if (gm.inside(x, y) and gm.can_walk(x, y)
+                        and not gm.occupied(x, y)):
+                    pos = (x, y)
+                    break
+            if pos is None:
+                continue
+            child = self._spawn_monster(gm, t, pos[0], pos[1],
+                                        respawn_interval_ms=-1,
+                                        allow_elite=False)
+            child.no_respawn = True
+            parent.child_ids.append(child.id)
+            self.broadcast_entity_add(child)
+        self.combat_state["pending_spider_born"] = keep
+
+    def _explosion_spider_ai(self, m: Monster, now: int, attack_ms: int) -> None:
+        """TExplosionSpider（ObjMon2.pas:655-740，race 117 爆裂蜘蛛）：
+        追击目标，进入攻击距离即**自爆**（DoSelfExplosion：自己 HP=0，
+        ±1 方块所有合法目标吃 (物理+魔法)/2 各半）；60 秒倒计时到也自爆。"""
+        if m.explode_at == 0:
+            m.explode_at = now + 60_000
+        if now >= m.explode_at:
+            self._self_explode(m, now)
+            return
+        target = self._acquire_target(m, now)
+        if target is None:
+            if now >= m.next_move_at:
+                m.next_move_at = now + max(200, m.template.walkSpeed or 500)
+                # Wondering（原版 TMonster 基础 AI 乱走）
+                if random.random() < 0.05 and self.try_move(m, m.dir):
+                    self.broadcast_move(m)
+            return
+        d = m.distance_to(target)
+        if d <= 1:
+            self._self_explode(m, now)
+            return
+        if now >= m.next_move_at:
+            m.next_move_at = now + max(200, m.template.walkSpeed or 500)
+            if self._walk_toward(m, target.x, target.y):
+                self.broadcast_move(m)
+
+    def _self_explode(self, m: Monster, now: int) -> None:
+        """DoSelfExplosion（ObjMon2.pas:668-697）：pwr=DC 掷点，±1 方块
+        目标各吃 ``GetHitStruckDamage(pwr/2) + GetMagStruckDamage(pwr/2)``，
+        然后自己死亡（不走掉落——原版 WAbil.HP:=0 后 Die 正常掉，本服保留
+        正常掉落：幻影蜘蛛巢被拆时小蜘蛛爆一地是原版体验）。"""
+        pwr = m.roll_attack()
+        for a in list(m.map.actors.values()):
+            if a is m or not getattr(a, "alive", False):
+                continue
+            if not isinstance(a, (Player, Monster)):
+                continue
+            if isinstance(a, Monster) and a.master_id < 0:
+                continue
+            if max(abs(a.x - m.x), abs(a.y - m.y)) > 1:
+                continue
+            half = pwr // 2
+            if isinstance(a, Player):
+                d1 = max(0, half - int(a.combat.get("acMax", 0)))
+                d2 = mag_struck_damage(a, half, now)
+                dmg = d1 + d2
+                if dmg > 0:
+                    a.hp = max(0, a.hp - dmg)
+                    self.wear_struck(a, dmg, attacker=m)
+                    self.send_stats(a)
+                    if a.hp <= 0:
+                        self.kill_player(a, m)
+            else:
+                d1 = max(0, half - (a.template.ac if a.template else 0))
+                d2 = max(0, half - (a.template.mac if a.template else 0))
+                dmg = d1 + d2
+                if dmg > 0:
+                    a.hp = max(0, a.hp - dmg)
+                    self.send_stats(a)
+                    if a.hp <= 0:
+                        self.kill_monster(a, now, None)
+        self.kill_monster(m, now, None)
+
+    def _centipede_king_ai(self, m: Monster, now: int, walk_ms: int,
+                           attack_ms: int) -> None:
+        """TCentipedeKingMonster（ObjMon2.pas:366-478，race 107 触龙神）：
+
+        - 出生潜地（HideMode）；10 秒后视野方块 abs<=4 有目标才 ComeOut
+          （RM_DIGUP + **HP 回满**）；
+        - 出土后每 NextHitTime 对视野 abs<=6 内**全部**目标发
+          RM_DELAYMAGIC(range=2, 600ms)（魔法伤害）；1/4 概率附加毒：
+          3/4 掉血毒 60s、1/4 石化（麻痹）5 分钟；
+        - 攻击后 3 秒内不吃 inherited Run（原版结构）；离目标 >6 或 10 秒
+          无目标 ComeDown 潜回（entityRemove，玩家看到「钻地」）。"""
+        if m.emerge_at == 0:
+            m.emerge_at = now
+        if m.hidden:
+            if now - m.emerge_at < 10_000:
+                return
+            targets = self._boss_targets(m, now, 4)
+            if targets:
+                m.hidden = False
+                m.emerge_at = now
+                m.hp = m.max_hp       # ComeOut override：HP 拉满
+                m.dir = direction_toward(m.x, m.y, targets[0].x, targets[0].y, m.dir)
+                self.broadcast_around(
+                    m.map, {"type": "digUp", "entity": m.brief_json(),
+                            "x": m.x, "y": m.y, "dir": m.dir},
+                    m.x, m.y, SIGHT_RANGE)
+            return
+        targets = self._boss_targets(m, now, 6)
+        if not targets:
+            # 原版：无目标时走 TMonster.Run 尾分支 Wondering 乱走；出土/潜回
+            # 满 10 秒才 ComeDown（3 秒门只挡外层显式攻击，尾 inherited Run
+            # 的 virtual AttackTarget 不受其限——攻击始终按 HitTime 冷却）。
+            if now - m.emerge_at > 10_000:
+                m.hidden = True
+                m.emerge_at = now
+                self.broadcast_around(m.map, {"type": "entityRemove", "id": m.id},
+                                      m.x, m.y, SIGHT_RANGE)
+            elif now >= m.next_move_at:
+                m.next_move_at = now + walk_ms
+                if random.random() < 0.05 and self.try_move(m, m.dir):
+                    self.broadcast_move(m)
+            return
+        if now < m.next_attack_at:
+            return
+        m.next_attack_at = now + attack_ms
+        m.dir = direction_toward(m.x, m.y, targets[0].x, targets[0].y, m.dir)
+        pwr = m.roll_attack()
+        self.broadcast_around(m.map, {"type": "attack", "attackerId": m.id,
+                                      "targetId": targets[0].id, "damage": 0,
+                                      "noDamage": True, "dir": m.dir,
+                                      "x": targets[0].x, "y": targets[0].y},
+                              m.x, m.y, SIGHT_RANGE)
+        for t in targets:
+            self._boss_magic_hit(m, t, pwr, now, delay_ms=600, range_=2)
+            if random.random() < 0.25:
+                if random.random() < 2 / 3:
+                    self._apply_sting_poison(t, now)
+                else:
+                    self._apply_sting_stone(t, now)
+        m.target_id = targets[0].id
+
+    def _apply_sting_poison(self, t, now: int) -> None:
+        """触龙神掉血毒 POISON_DECHEALTH 60s lv3（MakePoison 语义：取较长时间）。"""
+        ticks = max(1, java_round(60 * 1000 / POISON_INTERVAL_MS))
+        if getattr(t, "poison_ticks", 0) < ticks:
+            t.poison_ticks = ticks
+        t.poison_damage = 3
+        self.send_stats(t)
+
+    def _apply_sting_stone(self, t, now: int) -> None:
+        """触龙神石化 POISON_STONE 5 分钟（原版 sec=5「小时?」注释=5*60s 档；
+        MakePoison 取较长值）。玩家：禁施法；怪物：paralyzed_until 全停。"""
+        if isinstance(t, Player):
+            t.stone_until = max(t.stone_until, now + 300_000)
+        else:
+            t.paralyzed_until = max(t.paralyzed_until, now + 300_000)
+        self.send_stats(t)
+
+    def _hit_hit2_splash(self, m: Monster, target, hitpwr: int, magpwr: int,
+                         now: int) -> None:
+        """原版 ``HitHitEx2``（ObjBase.pas:5695-5722）：目标格 ±1 方块全部
+        合法目标吃 ``GetHitStruckDamage(hitpwr) + GetMagStruckDamage(magpwr)``
+        ——无命中判定（溅射必中）、无 RM_DELAYMAGIC 两步（单步结算）。
+        祖玛教主 Attack=HitHit2(target,0,pwr)（纯魔法）、
+        沃玛教主 Attack=HitHit2(target,pwr/2,pwr/2)（物理+魔法各半）。"""
+        for a in self._proper_targets_around(m, target.x, target.y, 1, now):
+            d1 = d2 = 0
+            if hitpwr > 0:
+                if isinstance(a, Player):
+                    d1 = max(0, hitpwr - int(a.combat.get("acMax", 0)))
+                else:
+                    d1 = max(0, hitpwr - (a.template.ac if a.template else 0))
+            if magpwr > 0:
+                d2 = mag_struck_damage(a, magpwr, now)
+            dmg = d1 + d2
+            if dmg <= 0:
+                continue
+            if isinstance(a, Player):
+                a.hp = max(0, a.hp - dmg)
+                self.wear_struck(a, dmg, attacker=m)
+                self.broadcast_around(m.map, {"type": "attack",
+                                              "attackerId": m.id,
+                                              "targetId": a.id, "damage": dmg,
+                                              "noAttackAnim": True,
+                                              "x": a.x, "y": a.y},
+                                      a.x, a.y, SIGHT_RANGE)
+                self.send_stats(a)
+                if a.hp <= 0:
+                    self.kill_player(a, m)
+            else:
+                a.hp = max(0, a.hp - dmg)
+                self.send_stats(a)
+                if a.hp <= 0:
+                    self.kill_monster(a, now, None)
+
+    def _sculpture_ai(self, m: Monster, now: int, walk_ms: int,
+                      attack_ms: int, king: bool) -> None:
+        """TScultureMonster / TScultureKingMonster（ObjMon.pas:1146/1220，
+        race 101/102 祖玛雕像·卫士 / 祖玛教主）：
+
+        - 出生石像态（stone=True）：可见、不可攻击、不动；
+        - 合法目标进入 ``abs<=2`` 方块 → MeltStone 化形（RM_DIGUP）：
+          雕像触发**周围 7 格全部雕像一起**化形（MeltStoneAll）；
+          教主化形时脚下挂 ET_SCULPEICE 事件（火炬源码只创建不处理，忽略）；
+        - 化形后走普通怪逻辑（教主 HitHit2=溅射魔法伤害、雕像普通近战）；
+        - 教主每掉一档血（DangerLevel 5→0）CallFollower：召 6~11 只
+          祖玛卫士/雕像/弓箭手（childlist 上限 30）；满血重置 5。"""
+        if m.stone:
+            for t in self._boss_targets(m, now, 2):
+                m.stone = False
+                m.dir = direction_toward(m.x, m.y, t.x, t.y, m.dir)
+                self.broadcast_around(
+                    m.map, {"type": "digUp", "entity": m.brief_json(),
+                            "x": m.x, "y": m.y, "dir": m.dir},
+                    m.x, m.y, SIGHT_RANGE)
+                if not king:
+                    # MeltStoneAll：周围 7 格石像同伴一起醒
+                    for a in self.nearby(m.map, m.x, m.y, 7):
+                        if (isinstance(a, Monster) and a is not m and a.stone
+                                and a.template is not None
+                                and a.template.race == 101):
+                            a.stone = False
+                            self.broadcast_around(
+                                m.map, {"type": "digUp", "entity": a.brief_json(),
+                                        "x": a.x, "y": a.y, "dir": a.dir},
+                                a.x, a.y, SIGHT_RANGE)
+                m.next_move_at = now + 1000 if not king else now + 2000
+                break
+            if m.stone:
+                return
+        if king:
+            # CallFollower：血量每跌一档召一次随从。原版判定
+            # `if (HP/MaxHP*5) < DangerLevel and DangerLevel > 0 then Dec + 召唤`
+            # ——HP/MaxHP*5 是 0~5 的浮点档（火炬 ObjMon.pas:1317），满血=5。
+            tier = m.hp / m.max_hp * 5 if m.max_hp > 0 else 5
+            if tier < m.danger_level and m.danger_level > 0:
+                m.danger_level -= 1
+                self._zuma_call_follower(m, now)
+            if m.hp >= m.max_hp:
+                m.danger_level = 5
+        # 化形后：教主走溅射攻击（HitHit2 物理0+魔法pwr，目标±1 全吃），
+        # 雕像/卫士走普通近战。
+        target = self._acquire_target(m, now)
+        if target is None:
+            return
+        d = m.distance_to(target)
+        if king and d <= 1 and now >= m.next_attack_at:
+            m.next_attack_at = now + attack_ms
+            m.dir = direction_toward(m.x, m.y, target.x, target.y, m.dir)
+            pwr = m.roll_attack()
+            self.broadcast_around(m.map, {"type": "attack", "attackerId": m.id,
+                                          "targetId": target.id, "damage": 0,
+                                          "noDamage": True, "dir": m.dir,
+                                          "x": target.x, "y": target.y},
+                                  m.x, m.y, SIGHT_RANGE)
+            # Attack 覆写 = HitHit2(target, 0, pwr, TRUE)：目标格 ±1 全体纯魔法
+            self._hit_hit2_splash(m, target, 0, pwr, now)
+            return
+        self._monster_ai_generic(m, now, walk_ms, attack_ms)
+
+    def _zuma_call_follower(self, m: Monster, now: int) -> None:
+        """CallFollower（ObjMon.pas:1258-1297）：count=6+Random(6)，正前方落点，
+        随从名 4 选 1（火炬 ini Names Zuma1~4；本服数据用 卫士/雕像/弓箭手 系），
+        childlist 上限 30。"""
+        pool = ["祖玛卫士", "祖玛雕像", "祖玛弓箭手", "祖玛卫士"]
+        count = 6 + random.randint(0, 5)
+        gm = m.map
+        if gm is None:
+            return
+        m.child_ids = [cid for cid in m.child_ids
+                       if (a := self.actor(cid)) is not None and a.alive]
+        for _ in range(count):
+            if len(m.child_ids) >= 30:
+                break
+            name = random.choice(pool)
+            t = self.monster_templates.get(name)
+            if t is None:
+                continue
+            pos = self._front_near(gm, m.x, m.y, m.dir)
+            if pos is None:
+                continue
+            child = self._spawn_monster(gm, t, pos[0], pos[1],
+                                        respawn_interval_ms=-1,
+                                        allow_elite=False)
+            child.no_respawn = True
+            m.child_ids.append(child.id)
+            self.broadcast_entity_add(child)
+
+    def _cow_king_ai(self, m: Monster, now: int, walk_ms: int,
+                     attack_ms: int) -> None:
+        """TCowKingMonster（ObjMon.pas:846-930，race 92 沃玛教主/虹魔教主/统领）：
+
+        - 30 秒一次：目标存在且脚下 8 邻居 ≥5 格不可走（被墙/坑围死）→
+          SpaceMove 到目标背后格（GetBackPosition），落点不可走则随机；
+        - 血量跨档（CrazyCount = 7 - HP//(MaxHP/7)，掉到 ≥2 档触发一次）：
+          蓄力 8 秒（攻速 10000ms）→ 狂暴 8 秒（攻 500ms/走 400ms）→ 还原；
+        - 其余走普通近战（沃玛教主本身是近战怪，「闪电」是客户端表现误传，
+          源码只有 HitHit2 溅射给虹魔教主？——虹魔教主 race 92 同样近战）。"""
+        if m.jump_at == 0:
+            m.jump_at = now + 30_000
+        target = self.actor(m.target_id) if m.target_id >= 0 else None
+        if target is None or not target.alive or target.map is not m.map:
+            target = None
+        if target is not None and now >= m.jump_at:
+            m.jump_at = now + 30_000
+            blocked = 0
+            for dx in (-1, 0, 1):
+                for dy in (-1, 0, 1):
+                    if dx == 0 and dy == 0:
+                        continue
+                    x, y = m.x + dx, m.y + dy
+                    if not (m.map.inside(x, y) and m.map.can_walk(x, y)):
+                        blocked += 1
+            if blocked >= 5:
+                pos = self._back_near(m.map, target.x, target.y, target.dir)
+                if pos is None:
+                    pos = self._free_near(m.map, target.x, target.y, 4)
+                if pos is not None:
+                    self._monster_space_move(m, pos)
+                    return
+        # 血量档位（原版 7 档：CrazyCount = 7 - HP div (MaxHP div 7)）
+        seg = max(1, m.max_hp // 7)
+        cc = 7 - m.hp // seg
+        if 2 <= cc != m.crazy_count and m.crazy_mode == 0:
+            m.crazy_mode = 1
+            m.crazy_until = now + 8_000
+        m.crazy_count = cc
+        if m.crazy_mode == 1 and now >= m.crazy_until:
+            m.crazy_mode = 2
+            m.crazy_until = now + 8_000
+        elif m.crazy_mode == 2 and now >= m.crazy_until:
+            m.crazy_mode = 0
+        if m.crazy_mode == 1:
+            attack_ms = 10_000
+        elif m.crazy_mode == 2:
+            attack_ms, walk_ms = 500, 400
+        # 原版 TCowKingMonster.Attack = HitHit2(target, pwr/2, pwr/2, TRUE)
+        # ——贴身溅射（物理+魔法各半，±1 方块），不是单体近战。
+        self._monster_ai_generic(m, now, walk_ms, attack_ms, splash=1)
+
+    def _monster_space_move(self, m: Monster, pos: tuple[int, int]) -> None:
+        """怪版 SpaceMove（ObjBase.pas:4359，mtype=0 → RM_SPACEMOVE_SHOW）：
+        旧位 spaceMoveHide → 换位 → 新位 spaceMoveShow（沃玛教主脱围瞬移）。"""
+        gm = m.map
+        if gm is None:
+            return
+        ox, oy = m.x, m.y
+        self.broadcast_around(gm, {"type": "spaceMoveHide", "x": ox, "y": oy,
+                                   "variant": 0}, ox, oy, SIGHT_RANGE)
+        gm.remove(m.id)
+        m.x, m.y = pos
+        gm.add(m)
+        self.broadcast_around(gm, {"type": "spaceMoveShow", "x": m.x, "y": m.y,
+                                   "variant": 0}, m.x, m.y, SIGHT_RANGE)
+        self.broadcast_move(m)
+
+    def _monster_ai_generic(self, m: Monster, now: int, walk_ms: int,
+                            attack_ms: int, splash: int = 0) -> None:
+        """通用近战逻辑（化形祖玛/沃玛复用）：追击 + 贴身近战。
+
+        ``splash``：0=普通单体近战；1=HitHit2(pwr/2,pwr/2)（沃玛教主）；
+        2=HitHit2(0,pwr)（祖玛教主，纯魔法溅射）。溅射走目标格 ±1 方块。"""
+        target = self._acquire_target(m, now)
+        if target is None:
+            if now >= m.next_move_at:
+                m.next_move_at = now + walk_ms
+                if random.random() < 0.05:
+                    if random.random() < 0.25:
+                        m.dir = int(random.random() * 8)
+                    elif self.try_move(m, m.dir):
+                        self.broadcast_move(m)
+            return
+        d = m.distance_to(target)
+        if d == 1:
+            if now >= m.next_attack_at:
+                m.next_attack_at = now + attack_ms
+                m.dir = direction_toward(m.x, m.y, target.x, target.y, m.dir)
+                if splash:
+                    pwr = m.roll_attack()
+                    self.broadcast_around(m.map, {"type": "attack",
+                                                  "attackerId": m.id,
+                                                  "targetId": target.id,
+                                                  "damage": 0, "noDamage": True,
+                                                  "dir": m.dir,
+                                                  "x": target.x, "y": target.y},
+                                          m.x, m.y, SIGHT_RANGE)
+                    if splash == 1:
+                        self._hit_hit2_splash(m, target, pwr // 2, pwr // 2, now)
+                    else:
+                        self._hit_hit2_splash(m, target, 0, pwr, now)
+                    return
+                dmg = self._ranged_damage(m, target)
+                if not melee_hit(m, target) or dmg <= 0:
+                    self.broadcast_around(m.map, {"type": "attack",
+                                                  "attackerId": m.id,
+                                                  "targetId": target.id,
+                                                  "damage": 0, "noDamage": True,
+                                                  "dir": m.dir,
+                                                  "x": target.x, "y": target.y},
+                                          m.x, m.y)
+                elif isinstance(target, Player):
+                    self._apply_hit_to_player(m, target, dmg)
+                else:
+                    target.hp = max(0, target.hp - dmg)
+                    self._send_hits(m, target, dmg)
+                    if target.hp <= 0:
+                        self.kill_monster(target, now, None)
+        elif now >= m.next_move_at:
+            m.next_move_at = now + walk_ms
+            if self._walk_toward(m, target.x, target.y):
+                self.broadcast_move(m)
 
     def _chicken_deer_ai(self, m: Monster, now: int, walk_ms: int) -> None:
         """原版 ``TChickenDeer``（ObjMon.pas:531-598，鹿/羊 1/30 变种）：

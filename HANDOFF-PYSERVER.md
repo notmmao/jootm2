@@ -1762,3 +1762,19 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
   - 日志事件：stall_grace(travel) / rest_begin / rest_end，均带 map/status/count/remaining。
 - **验证**：新增 scripts/test_afk_stall_recovery.py 18/18（进展重置、赶路顺延、休整退场、到点重登、时长不扣、真人登录/后台中止结算、上限后熔断）；既有 test_afk_offline 57 / supply 52 / maintain 46 / log 47 / dashboard 24 / autopilot 45 全绿；py_compile + git diff --check 通过。本地 3.10 起服（18081，临时配置 data/_tmp_stall_server.properties）用真实 WS 端到端跑通 rest_begin→rest_end→重登，remaining 19→19 不变，日志见 data/_tmp_stall_logs/2026-11-29_StallChk.jsonl。
 - **状态**：已提交至 `feat/python-server`，未部署；待用户拍板后再 deploy_image.sh。
+
+## §189 Boss 机制全面还原 + 红圈（2026-11-29，GM 实测赤月恶魔「贴膜不对」引出）
+- **用户诉求**：GM 刷赤月恶魔发现表现完全不对；要求排查全部经典 Boss 对照火炬源码还原机制（贴图/攻击等），Boss 脚下画红圈，并出截图。
+- **诊断**：Monster.csv 与火炬 Monster.DB 字段逐列一致（paradox_to_csv 核对），贴图 appr→lib/offset/动作表与 GetMonImg/MA30 完全吻合——**根因不是贴图，而是服务端把所有 Boss 当普通近战怪**（仅 race 85/95 有专门分支）。
+- **火炬 race→类映射**（UsrEngn.pas:1831）：115→TBigHeart（赤月恶魔/千年树妖）、92→TCowKing（沃玛/虹魔教主）、101/102→TSculture（祖玛雕像/教主）、107→TCentipedeKing（触龙神）、116/117→TSpiderHouse/TExplosionSpider（幻影/爆裂蜘蛛）。
+- **实现**（pyserver/world.py 新方法组，handlers_combat.py、world_extra.py 配合）：
+  - `_bigheart_ai`：站桩（类结构无 Walk，非 WalkSpeed=0 表象）、每 AttackSpeed(2000ms) 对 ±16 方块全体目标 RM_DELAYMAGIC(200ms) + 目标脚下 heartSpike（mon14 410 起 6 帧 120ms 普通混合，非 lighter）。
+  - `_boss_magic_hit/_resolve_boss_magic/_tick_pending_boss_magic`：两步结算对齐 ObjBase.pas:7393（门槛 GetMagStruckDamage>0 → 动物×1.2 → 校验目标仍在施法坐标±range → 扣 MAC 出伤；施放时掷 MAC 是错的）。
+  - `_sculpture_ai`：石像态 stone=可见/不动/不可攻击（近战与魔法选中双门禁）；玩家 abs≤2 化形（雕像触发周围 7 格同伴一起醒）；教主化形后 HitHit2(0,pwr) 纯魔法溅射 + DangerLevel 跨档 CallFollower 召 6~11 随从（childlist≤30，随从 no_respawn）。
+  - `_cow_king_ai`：30s 被围（8 邻≥5 不可走）→SpaceMove 目标背后；血量跨 7 档→蓄力 8s（攻 10000ms）→狂暴 8s（攻 500/走 400）；Attack=HitHit2(pwr/2,pwr/2) 物理+魔法各半溅射。
+  - `_centipede_king_ai`：出生潜地，10s 后 abs≤4 有目标 ComeOut（HP 回满）；攻击 abs≤6 全体（range=2 延迟 600ms）；1/4 附毒（3/4 掉血毒 60s、1/4 石化 5min——POISON_STONE 原版只禁施法，Player.stone_until 新字段）；离目标>6 或 10s 无目标 ComeDown（entityRemove，客户端 SM_DIGDOWN 只对 race55 生效）。
+  - `_spider_house_ai/_tick_spider_born/_explosion_spider_ai/_self_explode`：幻影蜘蛛站桩每 NextHitTime 产仔（500ms 后 CY+1，≤15）；爆裂蜘蛛（Monster.csv 按火炬权威行补 race117 数据）追击贴脸或 60s 自爆（±1 方块物理+魔法各半，自己死亡，原版无特效消息）。
+  - Monster 新字段：stone/danger_level/emerge_at/crazy_*/jump_at/child_ids/explode_at/no_respawn；brief_json 增 `boss`（BOSS_RACES={92,102,107,115,116,126} ∪ BOSS_MOBS={骷髅精灵,钉耙猫王}）。
+- **前端**：MapActor.mjs Boss 红圈（#ff3b3b，scale 1.35、lineWidth 2，优先级高于 rare/elite）；PlayScene.mjs heartSpike 特效帧（mon14 base410 6 帧 120ms 普通混合）。
+- **验证**：`scripts/_tmp_boss_ai_probe.py` 离线冒烟（FakeSession+入图玩家+清原生怪+开阔落点）全绿：赤月恶魔站桩+玩家持续掉血、祖玛教主化形→danger 5→2 召 27 随从、沃玛溅射+跨档、触龙神出土、幻影蜘蛛 born=12、爆裂蜘蛛贴脸自爆；boss 标记 6 真 2 假（祖玛卫士/爆裂蜘蛛）符合预期。注意：千年树妖/虹魔教主/钉耙猫王/沃玛统领被 content_policy 剥离（我本沉默内容），探针跳过属正常。回归 test_afk_maintain 46/supply 52/offline 57/log 47 全绿。
+- **截图**：D011（天然洞穴一层，室内无树冠遮挡）六张：chiyue/woma/zuma_king/chulong/huanying/kulou，红圈+本体+特效全部清晰（爆裂蜘蛛按原版无红圈，非 BOSS_RACES）。

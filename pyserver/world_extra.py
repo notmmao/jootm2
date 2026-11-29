@@ -795,7 +795,9 @@ class WorldExtra:
 
     def kill_monster(self, m, now: int, killer=None) -> None:
         m.alive = False
-        m.pending_respawn = True
+        # 教主/幻影蜘蛛召唤的随从（原版 AddCreatureSysop 不入 MonGen 重生记录）：
+        # 死了就没了，不排重生。
+        m.pending_respawn = not m.no_respawn
         m.respawn_at = now + (m.respawn_interval_ms or 15_000)
         m.hp = 0
         m.target_id = -1

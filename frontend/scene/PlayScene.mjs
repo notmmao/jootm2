@@ -174,6 +174,10 @@ const FX_FRAMES = {
     soulfu:       { lib: 'magic',  base: 1160, frames: 3,  ft: 50, dirStride: 10 },  // 灵魂火符飞行（原版 TExploBujaukEffect base=1160，3 帧×50ms，Dir16*10 方向）
     // 远程怪飞矢（射箭/投斧）：mon5 库箭矢帧 = 2609 + Dir16*10（16 方向，原版 magiceff.pas ARCHERBASE 段，ImgLib=WMon5）
     flyAxe:       { lib: 'mon5',   base: 2609, frames: 1,  dirStride: 10 },
+    // 赤月恶魔地刺（NE_HEARTPALP）：原版 UseNormalEffect（ClMain.pas:2188）
+    // TNormalDrawEffect.Create(WMon14Img, 410, 6帧, 120ms, blend=FALSE)——
+    // 目标脚下爆出棕色地刺，普通混合（不是光效 lighter）。
+    heartSpike:   { lib: 'mon14',  base: 410,  frames: 6,  ft: 120 },
     // 治疗/持续
     heal:         { lib: 'magic',  base: 370,  frames: 10, ft: 80 },   // 治愈术（EffectType=2=mtExplosion，MagExplosionBase=EffectBase[1]200+170=370，10 帧）
     healGroup:    { lib: 'magic',  base: 1800, frames: 10, ft: 80 },   // 群体治疗术（mtExplosion magnumb=27 → MagExplosionBase=1800，10 帧）
@@ -2284,6 +2288,13 @@ export class PlayScene extends Scene {
                     const dir16 = this._dir16From(a.x, a.y, msg.x, msg.y);
                     this._spawnFx({ kind: 'flyAxe', sx: a.x, sy: a.y, x: msg.x, y: msg.y, dir16 });
                 }
+                break;
+            }
+            case 'heartSpike': {
+                // 赤月恶魔地刺（RM_NORMALEFFECT/NE_HEARTPALP → UseNormalEffect，
+                // ClMain.pas:2188）：目标脚下 mon14 410 起 6 帧×120ms 地刺，
+                // blend=FALSE 普通混合（不是 lighter 光效）。
+                this._spawnFx({ kind: 'heartSpike', x: msg.x, y: msg.y });
                 break;
             }
             case 'digUp': {
@@ -5773,6 +5784,7 @@ export class PlayScene extends Scene {
                 openHealth: e.openHealth,             // 心灵启示临时血条（当前风格；修既有未传快照缺陷）
                 elite: !!e.elite,                     // 绿圈精英标记（2026-11-29 口径：绿圈+绿名，无前缀）
                 rare: !!e.rare,                       // 0版精英标记（服务端按名字表下发，脚下金色光环）
+                boss: !!e.boss,                       // Boss 标记（服务端下发，脚下红圈，用户 2026-11-29）
                 // 头顶说话气泡（原版 TActor.Say，DrawScrn.pas:331-352）：4 秒内显示
                 say: (e._sayUntil && now < e._sayUntil) ? e._sayText : null,
                 // 原版 m_nLight / m_nChrLight（ObjBase.pas:3387、SM_LOGON 的
@@ -6124,6 +6136,20 @@ export class PlayScene extends Scene {
                 const rel = Math.floor(elapsed / ft) % def.frames;
                 this._drawFx(ctx, def, 1 + (fx.dir || 0) * 10 + rel, fx.x, fx.y);
                 if (elapsed < def.frames * ft) survivors.push(fx);
+            } else if (fx.kind === 'heartSpike') {
+                // 赤月恶魔地刺：mon14 410 起 6 帧×120ms。原版 TNormalDrawEffect
+                // BoBlending=FALSE（ClMain.pas:2188 传参）→ 普通混合，不是
+                // lighter 光效；固定在地刺爆出的格子（FlyX/FlyY=目标坐标）。
+                const def = FX_FRAMES.heartSpike;
+                const rel = Math.floor(elapsed / (def.ft || 120));
+                if (rel >= def.frames) continue;   // 一次性播放
+                const tex = this._fxTexture(def, rel);
+                if (tex) {
+                    const sx = this.mapActor.screenX(fx.x);
+                    const sy = this.mapActor.screenY(fx.y);
+                    ctx.drawImage(tex.canvas, sx + (tex.px || 0), sy + (tex.py || 0));
+                }
+                survivors.push(fx);
             } else if (fx.kind === 'digDust') {
                 // 僵尸出土洞口/土堆：不在这一层画——原版它在行循环里属于地面事件
                 // （PlayScn.pas:1259-1266，角色画在它上面），绘制由 MapActor 按行

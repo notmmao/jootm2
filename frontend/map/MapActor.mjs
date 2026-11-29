@@ -1304,7 +1304,8 @@ export class MapActor {
         // 光环先于身体图层绘制（被身体盖住一部分，像踩在光里）；尸体不画。
         let ring = null;
         if (e.type === 'monster' && !e.dead) {
-            if (e.rare) ring = { main: '#ffd24a', edge: '#ffe9a0' };        // 黄圈
+            if (e.boss) ring = { main: '#ff3b3b', edge: '#ffb3a6', boss: true };  // 红圈 Boss（用户 2026-11-29）
+            else if (e.rare) ring = { main: '#ffd24a', edge: '#ffe9a0' };        // 黄圈
             else if (e.elite) ring = { main: '#3ecf6a', edge: '#b8ffcf' };  // 绿圈
         }
         if (ring) {
@@ -1312,23 +1313,25 @@ export class MapActor {
             const cy = anchorY + TILE_H - 4;
             const t = performance.now() / 1000;
             const pulse = 0.75 + 0.25 * Math.sin(t * 2.4 + (e.id || 0));
+            // Boss 红圈大一圈（体型大，小圈会被身体完全盖住）
+            const s = ring.boss ? 1.35 : 1;
             ctx.save();
             // 外圈柔光（径向渐变近似，两层半透明椭圆代替 shadowBlur 省性能）
             ctx.globalAlpha = 0.28 * pulse;
             ctx.fillStyle = ring.main;
             ctx.beginPath();
-            ctx.ellipse(cx, cy, 26, 12, 0, 0, Math.PI * 2);
+            ctx.ellipse(cx, cy, 26 * s, 12 * s, 0, 0, Math.PI * 2);
             ctx.fill();
             ctx.globalAlpha = 0.55 * pulse;
             ctx.beginPath();
-            ctx.ellipse(cx, cy, 19, 8.5, 0, 0, Math.PI * 2);
+            ctx.ellipse(cx, cy, 19 * s, 8.5 * s, 0, 0, Math.PI * 2);
             ctx.fill();
             // 亮边圆环
             ctx.globalAlpha = 0.85 * pulse;
             ctx.strokeStyle = ring.edge;
-            ctx.lineWidth = 1.5;
+            ctx.lineWidth = ring.boss ? 2 : 1.5;
             ctx.beginPath();
-            ctx.ellipse(cx, cy, 22, 10, 0, 0, Math.PI * 2);
+            ctx.ellipse(cx, cy, 22 * s, 10 * s, 0, 0, Math.PI * 2);
             ctx.stroke();
             ctx.restore();
         }
