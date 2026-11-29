@@ -978,19 +978,27 @@ def _map_overlay(d: Data, mid: str) -> str:
             + ('⇄' if len(tips) > 1 else ('↗' if 'out' in cls else '↙'))
             + '</span>')
 
-    if not spawn_marks and not gate_marks:
-        return ''
+    # 底图始终渲染：即使本图刷怪全被判为守卫/摆设、也没有出入口，
+    # 也不能让整张地图消失（此前直接 return '' 会让 T131 这类图只剩一行说明文字）。
+    toggles = ''
+    if spawn_marks or gate_marks:
+        toggles = (
+            '<div class="map-toggles">'
+            + ('<label><input type="checkbox" data-layer-toggle="spawn" checked> '
+               f'怪物刷新点 ({len(spawn_marks)} 处'
+               + (f'，已滤守卫 {n_guard}' if n_guard else '') + ')</label>'
+               if spawn_marks else '')
+            + ('<label><input type="checkbox" data-layer-toggle="gate" checked> '
+               f'出入口 ({len(gates)} 处)</label>' if gate_marks else '')
+            + '</div>')
+    hint = ''
+    if n_guard and not spawn_marks:
+        hint = (f'<p class="sub">本图 {n_guard} 条刷怪配置均为守卫/摆设型'
+                '（如练功师、弓箭护卫），按约定不标注刷新点。</p>')
     return (
-        '<div class="map-toggles">'
-        + ('<label><input type="checkbox" data-layer-toggle="spawn" checked> '
-           f'怪物刷新点 ({len(spawn_marks)} 处'
-           + (f'，已滤守卫 {n_guard}' if n_guard else '') + ')</label>'
-           if spawn_marks else '')
-        + ('<label><input type="checkbox" data-layer-toggle="gate" checked> '
-           f'出入口 ({len(gates)} 处)</label>' if gate_marks else '')
-        + '</div>'
+        toggles + hint
         + '<div class="mapbox"><img class="mapbase" src="' + E(rel('assets/maps/' + safe_name(mid) + '.png', 1))
-          + '" alt="' + E(d.map_name(mid)) + '" loading="lazy">'
+        + '" alt="' + E(d.map_name(mid)) + '" loading="lazy">'
         + '<div class="map-overlay">'
         + ''.join(spawn_marks) + ''.join(gate_marks)
         + '</div></div>')
