@@ -79,7 +79,8 @@ def enter_game(page, base: str, user: str, char: str, suffix: str = "") -> None:
     page.evaluate("(c) => window.__conn.send('noticeOk', {name:c})", char)
     page.wait_for_function(
         "window.__sceneManager.current && window.__sceneManager.current.self"
-        " && Array.isArray(window.__sceneManager.current.self.items)", timeout=15000)
+        " && Array.isArray(window.__sceneManager.current.self.items)"
+        " && typeof window.__touchControls !== 'undefined'", timeout=15000)
 
 
 def main() -> int:
@@ -269,6 +270,15 @@ def main() -> int:
                 sc._cycleMapView = () => window.__ui.push('map');
                 sc._toggleSystemMenu = () => window.__ui.push('menu');
             }""")
+            check("低频键默认收起（简化平板 UI）",
+                  not p.locator("#tc-s2").is_visible()
+                  and not p.locator("#tc-s3").is_visible()
+                  and not p.locator("#tc-chat").is_visible())
+            p.locator("#tc-more").click()
+            check("点「更多」展开低频键",
+                  p.locator("#tc-s2").is_visible()
+                  and p.locator("#tc-s3").is_visible()
+                  and p.locator("#tc-chat").is_visible())
             for i in (1, 2, 3):
                 p.locator("#tc-s%d" % i).click()
             p.locator("#tc-potion").click()
@@ -278,6 +288,10 @@ def main() -> int:
             check("技能键 F1~F3 接线", r["casts"] == [1, 2, 3], str(r["casts"]))
             check("药水键接快捷栏 1", r["belts"] == [0], str(r["belts"]))
             check("背包/地图/菜单键接线", r["ui"] == ["bag", "map", "menu"], str(r["ui"]))
+            p.locator("#tc-more").click()
+            check("再点「更多」收回低频键",
+                  not p.locator("#tc-s2").is_visible()
+                  and p.locator("#tc-more").inner_text() == "更多")
 
             print("\n[5] 按钮不穿透画布 / 场景退出清理")
             p.evaluate("window.__sent.length = 0")

@@ -83,8 +83,9 @@ export class TouchControls {
           <button id="tc-pick"   style="${BTN}right:104px;bottom:16px;width:50px;height:50px;font-size:13px">拾取</button>
           <button id="tc-potion" style="${BTN}right:162px;bottom:16px;width:50px;height:50px;font-size:13px">药</button>
           <button id="tc-s1" style="${BTN}right:220px;bottom:16px;width:50px;height:50px;font-size:13px">技1</button>
-          <button id="tc-s2" style="${BTN}right:276px;bottom:16px;width:50px;height:50px;font-size:13px">技2</button>
-          <button id="tc-s3" style="${BTN}right:332px;bottom:16px;width:50px;height:50px;font-size:13px">技3</button>
+          <button id="tc-more" style="${BTN}right:332px;bottom:16px;width:50px;height:50px;font-size:13px">更多</button>
+          <button id="tc-s2" style="${BTN}right:388px;bottom:16px;width:50px;height:50px;font-size:13px">技2</button>
+          <button id="tc-s3" style="${BTN}right:444px;bottom:16px;width:50px;height:50px;font-size:13px">技3</button>
           <button id="tc-bag" style="${BTN}right:24px;top:274px;width:46px;height:46px;font-size:12px">包</button>
           <button id="tc-map" style="${BTN}right:24px;top:222px;width:46px;height:46px;font-size:12px">图</button>
           <button id="tc-menu" style="${BTN}right:78px;top:274px;width:46px;height:46px;font-size:12px">单</button>
@@ -142,6 +143,18 @@ export class TouchControls {
         for (let i = 1; i <= 3; i++) {
             bind('#tc-s' + i, () => this.handlers.onSkill && this.handlers.onSkill(i));
         }
+        // 平板简化：低频的「技2/技3/说」默认收起，点「更多」才展开；
+        // 高频的攻击/拾取/药/技1/包/图/单保持常驻（与既有回归一致）。
+        const secondary = ['#tc-s2', '#tc-s3', '#tc-chat'];
+        for (const id of secondary) root.querySelector(id).style.display = 'none';
+        const more = root.querySelector('#tc-more');
+        bind('#tc-more', () => {
+            const expanded = root.querySelector('#tc-s2').style.display !== 'none';
+            for (const id of secondary) {
+                root.querySelector(id).style.display = expanded ? 'none' : '';
+            }
+            more.textContent = expanded ? '更多' : '收起';
+        });
     }
 
     _bindLongPress(stage) {

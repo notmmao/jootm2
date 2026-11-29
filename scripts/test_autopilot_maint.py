@@ -86,6 +86,11 @@ def make_env(meat=(), equipment=None, repair_npc=True, repair_price_ok=True,
                                           price=80, acMin=0, macMin=30))
     tmpls.setdefault(703, SimpleNamespace(stdMode=26, durabilityMax=0, price=50))
     tmpls.setdefault(704, SimpleNamespace(stdMode=26, durabilityMax=0, price=900))
+    # 双回药（AC/MAC 都 >0）：清包必须永不选中
+    tmpls.setdefault(711, SimpleNamespace(stdMode=0, durabilityMax=0, price=1000,
+                                          acMin=30, macMin=40, name="太阳水"))
+    tmpls.setdefault(712, SimpleNamespace(stdMode=0, durabilityMax=0, price=2000,
+                                          acMin=50, macMin=80, name="强效太阳水"))
 
     p_map = SimpleNamespace(name="0", height=100)
     npc = SimpleNamespace(id=55, merchant=True, map=p_map, x=8, y=8, name="铁匠",
@@ -329,6 +334,38 @@ _env_p3 = SimpleNamespace(job=2, bag=[item(i, 701, std_mode=0) for i in range(1,
                                + [item(i, 702, std_mode=0) for i in range(21, 31)])
 check("道士 10红10蓝=保留线内，不过剩", len(excess_potion_cands(_env_w, _env_p3)) == 0)
 
+# 双回药（用户 2026-11-29）：仍各计红/蓝一份，但清理候选里一瓶都不许有
+_env_w2 = SimpleNamespace(item_templates={
+    701: SimpleNamespace(stdMode=0, acMin=50, macMin=0, price=80),
+    702: SimpleNamespace(stdMode=0, acMin=0, macMin=30, price=80),
+    711: SimpleNamespace(stdMode=0, acMin=30, macMin=40, price=1000),
+    712: SimpleNamespace(stdMode=0, acMin=50, macMin=80, price=2000)})
+from pyserver.afk import count_potions, is_dual_potion  # noqa: E402
+check("太阳水识别为双回药", is_dual_potion(_env_w2.item_templates[711])
+      and is_dual_potion(_env_w2.item_templates[712])
+      and not is_dual_potion(_env_w2.item_templates[701]))
+# 战士：18 纯红 + 3 太阳水 + 2 强效 → 红 have=23 keep=20 → 只卖 3 瓶纯红；
+# 蓝 have=5 keep=0，但双回药不进池 → 蓝不卖、太阳水一瓶不动
+_env_p4 = SimpleNamespace(job=0, bag=[item(i, 701, std_mode=0) for i in range(1, 19)]
+                               + [item(i, 711, std_mode=0) for i in range(41, 44)]
+                               + [item(i, 712, std_mode=0) for i in range(51, 53)])
+check("双回药各计红蓝一份", count_potions(_env_w2, _env_p4) == (23, 5),
+      f"hp/mp={count_potions(_env_w2, _env_p4)}")
+c4 = excess_potion_cands(_env_w2, _env_p4)
+mis4 = [int(i.get("makeIndex")) for i, _t in c4]
+check("双回药不进清理候选", len(c4) == 3 and all(m < 30 for m in mis4),
+      f"mis={mis4}")
+# 法师：10 红 + 20 蓝 + 2 太阳水 → 红 have=12 keep6 卖 6，蓝 have=22 keep18 卖 4
+_env_p5 = SimpleNamespace(job=1, bag=[item(i, 701, std_mode=0) for i in range(1, 11)]
+                               + [item(i, 702, std_mode=0) for i in range(21, 41)]
+                               + [item(i, 711, std_mode=0) for i in range(61, 63)])
+c5 = excess_potion_cands(_env_w2, _env_p5)
+mis5 = [int(i.get("makeIndex")) for i, _t in c5]
+check("法师双回药不算过剩（红6+蓝4）", len(c5) == 10 and not any(m >= 61 for m in mis5),
+      f"n={len(c5)} mis={mis5}")
+# 旧实现同一瓶双回药会同时进红/蓝池被列两次，这里顺便断言不重复
+check("清理候选不重复", len(set(mis5)) == len(mis5), f"mis={mis5}")
+
 print("\n[12] clean 模式：战士红药爆包（22>20）也卖过剩的 2 瓶")
 pilot, srv, w, p, calls = make_env(
     bag_items=[item(i, 701, std_mode=0) for i in range(1, 23)])
@@ -350,6 +387,22 @@ pilot.maint = flow
 run_until(pilot, srv, w, p, steps=40)
 check("丢弃 2 瓶过剩红药", len(calls["drop"]) == 2, f"drop={calls['drop']}")
 check("保命线内 6 瓶保留", len(p.bag) == 6, f"bag={len(p.bag)}")
+check("收尾 maint=None", pilot.maint is None)
+
+print("\n[14] clean 整链路：商人拒收时只丢过剩纯红，双回药留在包里")
+pilot, srv, w, p, calls = make_env(
+    sell_price=-1,
+    bag_items=[item(i, 701, std_mode=0) for i in range(1, 9)]
+              + [item(i, 711, std_mode=0) for i in range(61, 63)])
+p.job = 1                      # 法师 keep 红 6：8红+2太阳水 → 丢 4 瓶纯红
+flow = MaintenanceFlow(started_at=1000, mode="clean")
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=60)
+check("只丢 4 瓶纯红", len(calls["drop"]) == 4
+      and all(c["makeIndex"] < 30 for c in calls["drop"]), f"drop={calls['drop']}")
+check("太阳水/强效太阳水留在背包",
+      sorted(int(i["makeIndex"]) for i in p.bag) == [5, 6, 7, 8, 61, 62],
+      f"bag={[int(i['makeIndex']) for i in p.bag]}")
 check("收尾 maint=None", pilot.maint is None)
 
 print(f"\n结果: {P} PASS / {F} FAIL")

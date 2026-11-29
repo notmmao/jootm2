@@ -205,6 +205,74 @@ def main() -> None:
     send(svc, s1, {"type": "queryUserState", "id": 999999})
     check("不存在目标不给快照", not s1.has("userState"))
 
+    print("\n[7] 组队：攻击不退队 / 队员离队保留队伍 / 队长离队解散（原版 DelGroupMember）")
+    nearby(p, q)
+    s1.drain(); s2.drain()
+    send(svc, s1, {"type": "partyInvite", "name": q.name})
+    send(svc, s2, {"type": "partyAccept"})
+    check("邀请接受后双方入队",
+          w.party_of(p.id) is not None and w.party_of(q.id) is not None)
+    # 三人队才能区分「队员离队保留队伍」与「队长离队解散全队」
+    s3.drain()
+    send(svc, s1, {"type": "partyInvite", "name": r.name})
+    send(svc, s3, {"type": "partyAccept"})
+    check("三人组队成功", w.party_of(p.id) is not None
+          and len(w.party_of(p.id).member_ids) == 3)
+    check("全员收到 3 人 partyInfo",
+          all(any(m.get("type") == "partyInfo" and len(m.get("members", [])) == 3
+                  for m in s.messages) for s in (s1, s2, s3)))
+
+    # 攻击怪不应改变队伍状态（用户反馈「组队后一攻击就自动退队」）
+    from pyserver.world import Monster  # noqa: E402
+    t = w.monster_templates.get("稻草人") or next(iter(w.monster_templates.values()))
+    m = Monster(id=w.new_id(), name=t.name, x=p.x + 1, y=p.y, hp=50, max_hp=50,
+                level=t.level, exp=t.exp, race=t.race, race_img=t.raceImg,
+                appr=t.appr, template=t, spawn_x=p.x + 1, spawn_y=p.y,
+                spawn_map=p.map)
+    w.add_actor(m, p.map)
+    s1.drain(); s2.drain(); s3.drain()
+    send(svc, s1, {"type": "attack", "targetId": m.id})
+    check("攻击后队伍仍在且索引完好",
+          w.party_of(p.id) is not None and w.party_of(q.id) is not None
+          and w.party_of(r.id) is w.party_of(p.id))
+
+    # 队员离队：队长和另一名队员继续组队，离队者收到空快照
+    s1.drain(); s2.drain(); s3.drain()
+    send(svc, s2, {"type": "partyLeave"})
+    check("队员离队后其余两人仍在队伍",
+          w.party_of(p.id) is not None and w.party_of(q.id) is None
+          and w.party_of(r.id) is w.party_of(p.id)
+          and set(w.party_of(p.id).member_ids) == {p.id, r.id})
+    check("离队者收到空 partyInfo",
+          any(x.get("type") == "partyInfo" and x.get("leaderId") == -1
+              for x in s2.all_of("partyInfo")))
+    check("留下的队员收到 2 人新快照",
+          all(any(x.get("type") == "partyInfo" and len(x.get("members", [])) == 2
+                  for x in s.messages) for s in (s1, s3)))
+
+    # 队长离队 → 按原版 DelGroupMember 解散全队，双方都收到空快照
+    s1.drain(); s2.drain(); s3.drain()
+    send(svc, s1, {"type": "partyLeave"})
+    check("队长离队全队解散",
+          w.party_of(p.id) is None and w.party_of(r.id) is None)
+    check("解散时双方都收到空 partyInfo",
+          all(any(x.get("type") == "partyInfo" and x.get("leaderId") == -1
+                  for x in s.messages) for s in (s1, s3)))
+
+    # 断线路径：队员掉线不应把其余队员一起踢出队伍（旧 bug 的线上触发点）
+    s1.drain(); s2.drain(); s3.drain()
+    send(svc, s1, {"type": "partyInvite", "name": q.name})
+    send(svc, s2, {"type": "partyAccept"})
+    send(svc, s1, {"type": "partyInvite", "name": r.name})
+    send(svc, s3, {"type": "partyAccept"})
+    svc.on_disconnect(s2)
+    check("队员断线后其余两人仍在队伍",
+          w.party_of(p.id) is not None and w.party_of(p.id) is w.party_of(r.id)
+          and set(w.party_of(p.id).member_ids) == {p.id, r.id})
+    check("断线不误发空快照给留下的队员",
+          not any(x.get("type") == "partyInfo" and x.get("leaderId") == -1
+                  for x in s1.all_of("partyInfo") + s3.all_of("partyInfo")))
+
     print(f"\n===== 结果：{PASS} PASS / {FAIL} FAIL =====")
     return 1 if FAIL else 0
 

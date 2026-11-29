@@ -135,19 +135,33 @@ def potion_keep(job: int) -> tuple[int, int]:
     return POTION_KEEP.get(job, POTION_KEEP[0])
 
 
+def is_dual_potion(t) -> bool:
+    """双回药（StdMode 0 且 AC/MAC 均 >0：太阳水/强效太阳水/万年雪霜/雪莲）。
+
+    一瓶同时补红补蓝、价格高，是应急压箱底物资（在线喝药也特意排最后，
+    见 autopilot._find_potion/_find_mana_potion）。清包永不选中它；但
+    ``count_potions`` 仍把它同时计入红/蓝保留线——身上有太阳水就不该被
+    判定「缺红缺蓝」而反复进城买药。
+    """
+    return bool(t is not None and t.stdMode == 0
+                and t.acMin > 0 and t.macMin > 0)
+
+
 def excess_potion_cands(w, p) -> list:
     """按 ``POTION_KEEP`` 保留线列出全部**过剩**药水，弱药排前。
 
     返回 [(item, tpl), ...]，已按出手优先级排序（先职业最不在乎的药类，
     同类先弱药）。卖货/丢弃两条链路共用（口径必须一致，否则一边算过剩
-    一边当物资保着）。count_potions 各类超出 keep 多少瓶即列多少瓶。
+    一边当物资保着）。``count_potions`` 把双回药各计入红/蓝一份，因此
+    ``have - keep`` 就是**纯红/纯蓝**该出手的瓶数；双回药本身不进池
+    （用户 2026-11-29：太阳水/强效太阳水不许清，一瓶顶两瓶用）。
     """
     hp_keep, mp_keep = potion_keep(p.job)
     hp_have, mp_have = count_potions(w, p)
     hp_pool, mp_pool = [], []      # (回复量小=先出手, item, tpl)
     for it in p.bag:
         t = w.item_templates.get(int(it.get("index", 0)))
-        if t is None or t.stdMode != 0:
+        if t is None or t.stdMode != 0 or is_dual_potion(t):
             continue
         if t.acMin > 0:
             hp_pool.append((t.acMin, it, t))
@@ -155,9 +169,11 @@ def excess_potion_cands(w, p) -> list:
             mp_pool.append((t.macMin, it, t))
     hp_pool.sort(key=lambda c: c[0])
     mp_pool.sort(key=lambda c: c[0])
-    # 过剩部分 = 每类从弱端起数 (have - keep) 瓶
-    hp_excess = hp_pool[:max(0, len(hp_pool) - hp_keep)]
-    mp_excess = mp_pool[:max(0, len(mp_pool) - mp_keep)]
+    # 过剩部分 = 每类从弱端起数 (含双回药的 have - keep) 瓶，只从纯色池取。
+    # 例：战士 keep 红 20，背包 18 红 + 5 太阳水 → have=23，卖 3 瓶纯红，
+    # 留 15 红 + 5 太阳水（仍够 20 瓶红），太阳水一瓶不动。
+    hp_excess = hp_pool[:max(0, hp_have - hp_keep)]
+    mp_excess = mp_pool[:max(0, mp_have - mp_keep)]
     # 药类出手优先级：战士蓝最无用、法师红冗余 → prio 小先丢
     job_hp_prio = {1: 0, 2: 1, 0: 2}[p.job]
     job_mp_prio = 0 if p.job == 0 else 1
@@ -165,6 +181,28 @@ def excess_potion_cands(w, p) -> list:
         + [(job_mp_prio, w_, it, t) for w_, it, t in mp_excess]
     merged.sort(key=lambda c: (c[0], c[1]))
     return [(it, t) for _, _, it, t in merged]
+
+
+def unbind_candidate(w, p, skip_mi=frozenset()):
+    """背包里第一件能拆出**药水**的捆包（StdMode31 + UnbindList 目标 StdMode0）。
+
+    在线托管与离线补给共用同一判据（用户 2026-11-29），避免一边能拆一边
+    把捆包当杂物卖掉；`skip_mi` 是本轮已试过但没拆成的 makeIndex。
+    """
+    for it in p.bag:
+        mi = int(it.get("makeIndex", 0))
+        if mi in skip_mi:
+            continue
+        t = w.item_templates.get(int(it.get("index", 0)))
+        if t is None or t.stdMode != 31:
+            continue
+        target_name = w.unbind_item_name(t.shape)
+        if not target_name:
+            continue
+        target_t = w.item_template_by_name(target_name)
+        if target_t is not None and target_t.stdMode == 0:
+            return it
+    return None
 
 
 def pick_excess_potion(w, p, skip_mi=frozenset()) -> tuple | None:
@@ -596,8 +634,9 @@ class OfflinePilot(AutoPilot):
 
         保护名单：高价物品（> 阈值——那是玩家的钱，留着进城卖或玩家自己
         处理）、卷轴/符（补给物资）、保留线内的药水（用户 2026-11-29：
-        超出 POTION_KEEP 的过剩药水可丢，keep 线内保住）、肉（交给
-        _clean_meat 的 MEAT_KEEP 逻辑）、正在修理流程中的装备（maint_mi）。
+        超出 POTION_KEEP 的过剩药水可丢，keep 线内保住）、**双回药**
+        （太阳水/强效太阳水等一瓶顶红蓝，永不丢）、肉（交给 _clean_meat
+        的 MEAT_KEEP 逻辑）、正在修理流程中的装备（maint_mi）。
         """
         if now - self.last_clean_at < CLEAN_INTERVAL_MS:
             return
@@ -615,6 +654,8 @@ class OfflinePilot(AutoPilot):
             mi = int(it.get("makeIndex", 0))
             if mi not in self.supply_unsellable or mi == self.maint_mi:
                 continue
+            if is_dual_potion(t):
+                continue          # 太阳水/强效太阳水：应急双回药，永不丢
             if t.stdMode in (3, 25, 40, 4, 41) or t.price > SUPPLY_JUNK_MAX_PRICE:
                 continue          # 卷轴/符/肉/技能书是物资；高价货不丢
             if t.stdMode == 0 and mi not in excess:
@@ -1320,20 +1361,7 @@ class OfflinePilot(AutoPilot):
 
     def _supply_unbind_candidate(self, w, p):
         """背包里能拆出药水的卷包（StdMode 31 + UnbindList 目标是 StdMode 0）。"""
-        for it in p.bag:
-            mi = int(it.get("makeIndex", 0))
-            if mi in self.supply_unbound:
-                continue
-            t = w.item_templates.get(int(it.get("index", 0)))
-            if t is None or t.stdMode != 31:
-                continue
-            target_name = w.unbind_item_name(t.shape)
-            if not target_name:
-                continue
-            target_t = w.item_template_by_name(target_name)
-            if target_t is not None and target_t.stdMode == 0:
-                return it
-        return None
+        return unbind_candidate(w, p, skip_mi=self.supply_unbound)
 
     def _supply_maintain_equipped(self, srv, w, p, now: int) -> bool:
         """维护**身上**的武器/衣服：脱下 → 修理 → 穿回。返回 True=本 tick 已占用。

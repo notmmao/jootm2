@@ -54,6 +54,8 @@ const AUTO_TAKEOVER_KEYS = new Set([
 
 // 玩家攻击动画时长（HA.hit：6 帧 × 85ms = 510ms），动作完成才允许下一次攻击
 const ATTACK_ANIM_MS = 510;
+// 重击动画时长（HA.heavyHit：6 帧 × 90ms = 540ms，挖矿/鹤嘴锄）
+const HEAVY_ANIM_MS = 540;
 // 玩家施法动画时长（HA.spell：6 帧 × 60ms = 360ms，原版 ActSpell），与攻击动作区分
 const SPELL_ANIM_MS = 360;
 // 挖肉蹲下时长（HA.ActSitdown：2 帧 × 300ms = 600ms，原版 Actor.pas:89）
@@ -191,6 +193,9 @@ const FX_FRAMES = {
     // 神兽吐火火焰（原版 AxeMon.pas TWarriorElfMonster.RunFrameAction：攻击第 5 帧触发
     // TMapEffect.Create(WARRIORELFFIREBASE + 10*Dir + 1, 5帧, 100ms)——帧 = 820+10*Dir+1+rel，固定在神兽位置）
     elfFire:      { lib: 'mon18',  base: 820,  frames: 5,  ft: 100 },
+    // 挖矿碎石飞溅（原版 Actor.pas:2806 TMapEffect.Create(8*Dir, 3, XX, YY)，
+    // ImgLib=WEffectImg=Effect.wil，起始帧 3，共 3 帧 × 80ms）。
+    digFrag:      { lib: 'effect', base: 0,   frames: 3,  ft: 80, dirStride: 8, first: 3 },
 };
 // 战士打击光效（原版 Actor.pas 的 BoHitEffect：绘制在攻击者身上，帧 = HitEffectBase[n-1] + Dir*10 + 相对帧）
 // HitEffectNumber → HitEffectBase（magiceff.pas）：1攻杀=800 2刺杀=1410 3半月=1700 4烈火=3480 6狂风=40
@@ -1649,13 +1654,15 @@ export class PlayScene extends Scene {
     }
 
     // 方向攻击（原版 ssShift+左键 强制攻击）：朝方向挥刀，不依赖点中目标
-    _dirAttack(dir) {
+    _dirAttack(dir, heavy = false) {
         if (!this._isIdle()) return;
         if (!this._canNextHit()) return;
         this._lastHitTime = Date.now();
         if (this.self) {
             this.self.dir = dir;
-            this.self._action = 'attack';
+            // 原版 StdMode6 武器（鹤嘴锄等）走 SM_HEAVYHIT 的 ActHeavyHit 段，
+            // 不是普通挥砍；挖墙那一路显式传 heavy=true。
+            this.self._action = heavy ? 'heavyHit' : 'attack';
             this.self._actionAt = Date.now();
         }
         this.conn.send('dirAttack', { dir });
@@ -2005,7 +2012,7 @@ export class PlayScene extends Scene {
                 const wdir = this._dirTo(tx, ty);
                 if (wdir >= 0) {
                     this.chaseTargetId = null;
-                    this._dirAttack(wdir);
+                    this._dirAttack(wdir, true);
                     return;
                 }
             }
@@ -2379,15 +2386,30 @@ export class PlayScene extends Scene {
                     if (!t || msg.noDamage) return;
                     setTimeout(() => this._attackHit(msg), HIT_FRAME_MS);
                 };
+                // 挖矿走 SM_HEAVYHIT：原版 HA.ActHeavyHit（264 起 6 帧×90ms）
+                // 与普通挥砍（200 起）是两段动画，别再复用 attack。
+                const anim = msg.heavyHit ? 'heavyHit' : 'attack';
+                const onAttackStart = () => {
+                    this._attackStartFx(a, msg);
+                    if (msg.dig) {
+                        // body='DIG' → THumActor.RunFrameAction 第 5 帧（≈450ms）
+                        // 播 Effect.wil 的 8*Dir+3..5 碎石飞溅 + s_strike_stone(91)。
+                        setTimeout(() => {
+                            this._spawnFx({ kind: 'digFrag', dir: msg.dir,
+                                            x: a.x, y: a.y });
+                            sound.play(SFX.strikeStone, { gap: 80, key: 'digStone' });
+                        }, 450);
+                    }
+                };
                 // noAttackAnim：冲撞等不触发攻击者攻击动作（只播目标受击，对齐原版 RM_STRUCK）
                 if (a && !msg.noAttackAnim) {
                     // dir 对齐原版 SM_HIT 的 wParam（= m_btDirection）：怪物攻击
                     // 前已转向目标（Attack(m_TargetCret, btDir)），玩家轻微位移后
                     // 下一刀必须面向新位置。
                     this._queueAction(a, {
-                        action: 'attack',
+                        action: anim,
                         dir: msg.dir,
-                        fns: [() => this._attackStartFx(a, msg), startHit],
+                        fns: [onAttackStart, startHit],
                     });
                 } else {
                     startHit();
@@ -2424,6 +2446,21 @@ export class PlayScene extends Scene {
                     ent._action = 'digup';
                     ent._actionAt = Date.now();
                     this._spawnFx({ kind: 'digDust', x: msg.x, y: msg.y, dir: msg.dir || 0 });
+                }
+                break;
+            }
+            case 'pileStones': {
+                // 挖矿命中在原版 ET_PILESTONES 地面事件（5 分钟，EventParam 1~5
+                // 决定 Effect.wil 64+i 的碎石堆图）。同一格再命中只加高等级、
+                // 刷新存活时间，不重复建事件。
+                const cur = this.effects.find(f => f.kind === 'pileStones'
+                    && f.x === msg.x && f.y === msg.y);
+                if (cur) {
+                    cur.level = Math.max(1, Math.min(5, msg.level || 1));
+                    cur.startAt = Date.now();
+                } else {
+                    this._spawnFx({ kind: 'pileStones', x: msg.x, y: msg.y,
+                                    level: Math.max(1, Math.min(5, msg.level || 1)) });
                 }
                 break;
             }
@@ -5866,8 +5903,10 @@ export class PlayScene extends Scene {
             if (e._pendingAct) this._flushPendingAction(e, now);
             // 攻击/施法/受击/挖肉动作播放完回站立（动作完成，解除 _isIdle 锁定，可进行下一次攻击/施法）
             const animMs = e._action === 'sitdown' ? SITDOWN_ANIM_MS
-                : (e._action === 'spell' ? SPELL_ANIM_MS : ATTACK_ANIM_MS);
-            if ((e._action === 'attack' || e._action === 'spell' || e._action === 'struck'
+                : (e._action === 'spell' ? SPELL_ANIM_MS
+                   : (e._action === 'heavyHit' ? HEAVY_ANIM_MS : ATTACK_ANIM_MS));
+            if ((e._action === 'attack' || e._action === 'heavyHit'
+                 || e._action === 'spell' || e._action === 'struck'
                  || e._action === 'sitdown')
                 && (now - (e._actionAt || 0)) > animMs) {
                 e._action = 'stand';
@@ -5949,7 +5988,7 @@ export class PlayScene extends Scene {
         const groundEvents = this._groundEvents || (this._groundEvents = []);
         groundEvents.length = 0;
         for (const fx of this.effects) {
-            if (fx.kind === 'digDust') groundEvents.push(fx);
+            if (fx.kind === 'digDust' || fx.kind === 'pileStones') groundEvents.push(fx);
         }
         // 掉落物交给 MapActor 按行调度，才能被同格/下一行的角色、树木、建筑正确遮挡
         let tPhase = performance.now();
@@ -6272,12 +6311,32 @@ export class PlayScene extends Scene {
                     ctx.drawImage(tex.canvas, sx + (tex.px || 0), sy + (tex.py || 0));
                 }
                 survivors.push(fx);
+            } else if (fx.kind === 'digFrag') {
+                // 挖矿碎石飞溅：Effect.wil 8*Dir+3..5，3 帧×80ms，
+                // 原版 TMapEffect 的 boBlend=FALSE → 普通混合，不是 lighter。
+                const def = FX_FRAMES.digFrag;
+                const rel = Math.floor(elapsed / (def.ft || 80));
+                if (rel >= def.frames) continue;
+                const tex = this._fxTexture(def, (fx.dir || 0) * 8 + 3 + rel);
+                if (tex) {
+                    const sx = this.mapActor.screenX(fx.x);
+                    const sy = this.mapActor.screenY(fx.y);
+                    ctx.drawImage(tex.canvas, sx + (tex.px || 0), sy + (tex.py || 0));
+                }
+                survivors.push(fx);
             } else if (fx.kind === 'digDust') {
                 // 僵尸出土洞口/土堆：不在这一层画——原版它在行循环里属于地面事件
                 // （PlayScn.pas:1259-1266，角色画在它上面），绘制由 MapActor 按行
                 // 调度到 _drawGroundEvent。这里只负责保活（服务端事件 5 分钟超时，
                 // ObjMon.pas:1213 TEvent.Create(..., 5*60*1000)）。
                 if (elapsed < 300000) survivors.push(fx);
+            } else if (fx.kind === 'pileStones') {
+                // 碎石堆也是地面事件（交给 MapActor 按行画在角色之下），
+                // 这里只保活 5 分钟；重复命中在 onMessage 里刷新 startAt/level。
+                if (elapsed < 300000) survivors.push(fx);
+            } else if (fx.kind === 'digFrag') {
+                // 一次性碎石飞溅，3 帧×80ms（原版 TMapEffect frame=3）。
+                if (elapsed < 3 * 80) survivors.push(fx);
             } else if (fx.kind === 'fly') {
                 const def = FX_FRAMES[fx.fx];
                 const dist = Math.max(1, Math.abs(fx.x - fx.sx) + Math.abs(fx.y - fx.sy));
@@ -6418,6 +6477,12 @@ export class PlayScene extends Scene {
             // 僵尸出土留下的洞口/土堆：mon6 ZOMBIDIGUPDUSTBASE=420+dir 单帧
             // （clEvent.pas:105）。原版 m_boBlend 默认 FALSE → 普通混合，不是光效。
             const tex = this._fxTexture({ lib: 'mon6', base: 420 }, ev.dir || 0);
+            if (tex) ctx.drawImage(tex.canvas, sx + (tex.px || 0), sy + (tex.py || 0));
+        } else if (ev.kind === 'pileStones') {
+            // 挖矿碎石堆：Effect.wil STONEFRAGMENTBASE=64 + (EventParam-1)，
+            // clEvent.pas:96-101，单帧、普通混合，等级 1~5 越挖越高。
+            const tex = this._fxTexture({ lib: 'effect', base: 64 },
+                                        Math.max(0, Math.min(4, (ev.level || 1) - 1)));
             if (tex) ctx.drawImage(tex.canvas, sx + (tex.px || 0), sy + (tex.py || 0));
         }
     }

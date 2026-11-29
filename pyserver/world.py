@@ -1311,6 +1311,10 @@ class GameWorld(WorldExtra):
         # 值 [剩余量, 生成/补矿 tick]。存量创建时 Random(200)，挖空 10 分钟后
         # AddStoneMine 补 Random(80)。只对 MINE/MINE2 标志地图生效。
         self.mine_state: dict[tuple[str, int, int], list] = {}
+        # 挖掘留下的碎石堆（原版 TPileStones / ET_PILESTONES，Event.pas:155-164）：
+        # 键 (地图, x, y) → [EventParam(1..5), 到期 tick]。命中时新建或 +1，
+        # 5 分钟无人再挖即消失；前端按本地计时清理，不额外发 hide 消息省带宽。
+        self.pile_state: dict[tuple[str, int, int], list] = {}
         self._id_gen = itertools.count(1)
         # 装备耐久耗尽「爆掉」回调（用户 2026-11-25 要求挂机日志记录）：
         # OfflineAgentManager 注册后，wear 归零清槽时写一条 item_broken 事件。
@@ -1564,8 +1568,14 @@ class GameWorld(WorldExtra):
         # 活动再 ×2=100 倍），爆率口径彻底失真。0版怪一律不参与精英掷骰——
         # 判定「名以 0 结尾且去 0 基名存在模板」（骷髅战将0→骷髅战将、
         # 僵尸10→僵尸1），比逐名列举可靠。
+        # 守卫型怪（原版 SUPREGUARD=11 / PETSUPREGUARD=12 /
+        # ARCHER_POLICE=20 / RC_ARCHERGUARD=112，见 util.GUARD_RACES）是
+        # 城堡/NPC 守卫，不参与玩家向的精英机制（用户 2026-11-29：弓箭守卫
+        # 不该刷出绿圈精英）。放在这里统一拦，天然刷怪/脚本 MonGen/GM
+        # @刷怪 三条路径都覆盖。
         elite = bool(allow_elite and cfg and getattr(cfg, "elite_rate", 0) > 0
                      and t.hp > 0 and t.exp > 0
+                     and t.race not in GUARD_RACES
                      and not self._is_rare_variant(t.name)
                      and random.random() < float(cfg.elite_rate))
         hp = t.hp

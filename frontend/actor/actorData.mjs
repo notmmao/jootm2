@@ -20,6 +20,8 @@ export const HA = {
     walk:   { start: 64,  frame: 6, skip: 2, ftime: 90 },
     run:    { start: 128, frame: 6, skip: 2, ftime: 120 },
     hit:    { start: 200, frame: 6, skip: 2, ftime: 85 },
+    // 重击（挖矿/鹤嘴锄）：原版 Actor.pas:83 HA.ActHeavyHit
+    heavyHit: { start: 264, frame: 6, skip: 2, ftime: 90 },
     spell:  { start: 392, frame: 6, skip: 2, ftime: 60 },
     struck: { start: 472, frame: 3, skip: 5, ftime: 70 },
     die:    { start: 536, frame: 4, skip: 4, ftime: 120 },

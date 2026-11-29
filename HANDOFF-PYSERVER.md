@@ -1827,3 +1827,76 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **配置**：`pyserver/config.py` 新增 `autopilot.dcTuning`（JSON 覆盖三档 7 个系数，支持驼峰键、坏值忽略）；不写配置时用代码默认（safe 12~20 / balanced 18~32 / efficient 22~42）。
 - **实测**（3.10）：Lv20 战士无药 cap21.8 能打黑猪；Lv20 法师无药 cap18.4 只打红猪、带药 20.4 解锁黑猪；Lv30 战士带药 cap32 能打白猪（DC30）；BOSS 仍按 `AVOID_NAMES` 排除。新增 `scripts/test_autopilot_dc.py` 20/20；`test_autopilot` §15 改口径后 47/47；afk maintain 46 / supply 52 / offline 57 / log 47、ops_log 25 全绿。
 - **状态**：改动 `autopilot.py`、`afk.py`、`bots.py`、`config.py`、`scripts/test_autopilot.py`、新回归脚本、方案文档；已按 `[托管]` 提交并部署到阿里云。
+
+## §196 托管补刀优先：残血怪不被后来的满血怪顶掉（2026-11-29，未提交/未部署）
+- **用户反馈**：多只怪陆续过来时，战士不先打死最初打残的那只，反而转打后面的满血怪。
+- **根因实证**：`AutoPilot._choose_target` 评分只有 `经验/(1+距离*0.8)` 与路线/等级差/仇恨加权，**完全没看怪物当前 HP**；600ms 目标缓存一过就重新评分，更近且同样仇恨的满血怪必然压过 4 格外 5 血的怪。探针复现：wounded hp5@4格、full hp30@2格、都锁定玩家 → 选中 full。
+- **修复**（`pyserver/autopilot.py`）：①选怪评分乘 `1 + 4.0*(1 - hp/max_hp)`（掉血越多越优先，`FINISH_WOUNDED_BONUS`）；②对**已掉血**目标加 6 秒补刀锁（`focus_id/focus_until`，`FINISH_FOCUS_MS`），目标死亡/走远/被拉黑/换图/Bot 被真人抢走时立即解锁；满血怪不锁，避免打不死也一直耗着。Bot 被打换手仍优先于补刀锁（沿用原 600ms 节流威胁扫描）。
+- **验证**：`test_autopilot` 新增 §16（残血压过更近满血怪、缓存过期仍锁定、目标死后改打满血怪、拉黑解除锁）→ 51/51；`test_bots` 29/29（换手/不抢真人怪不回归）；`test_autopilot_dc` 20/20、afk maintain 46/supply 52/offline 57/log 47 全绿。整链路 tick 探针：wounded 8→1→0 HP 全程 target_id 不变，死后下一 tick 才转向满血怪。
+- **状态**：仅改 `pyserver/autopilot.py`、`scripts/test_autopilot.py`、本交接节；按用户明确指示**不提交、不部署**，改动停在工作区。
+
+## §197 在线玩家列表邀请组队按钮（2026-11-29，未提交/未部署）
+- **用户诉求**：在线玩家列表加入邀请组队按钮（服务端 `partyInvite` 协议早已存在，缺 UI 入口）。
+- **实现**（`frontend/ui/TradePartyUI.mjs`）：`_renderOnlineList` 每行右侧加「邀请」按钮，点击走既有 `partyInvite`（对方确认才入队，服务端 `handlers_social.py:_party_invite` 未改）；点后变「已邀请」防连点刷系统提示；自己那行不显示按钮（必被服务端拒绝）；名字列 `text-overflow:ellipsis` 防长地图名挤出按钮；平板触屏行高 30px / 按钮 24px（桌面 22/20px）。
+- **验证**：`scripts/test_multiplayer_ui.py` 新增 7 项（按钮存在、发带目标名的 partyInvite、连点只发一次、自己行无按钮、不越出列表、平板触屏热区），结果 19/22 PASS；另外 3 项（装备窗 tooltip、DUserState1 布局、Ctrl+右键）经 stash 基线对比为既有失败（基线 13/16），与本次无关。`node --check` 通过。
+- **状态**：仅改 `frontend/ui/TradePartyUI.mjs`、`scripts/test_multiplayer_ui.py`、本交接节；按用户此前指示**不提交、不部署**，改动停在工作区。
+
+## §198 组队后「自动退队」：离队实现误把整队解散（2026-11-29，未提交/未部署）
+- **用户反馈**：组队后会自动退队，怀疑一攻击就触发。
+- **复现与定位**：本地探针（组队 + `attack`）证明攻击链路**不调用** `leave_party`，打怪前后 `world.parties` 索引完好；线上日志也没有 attack handler 失败/断线记录。真正的退队只来自 `partyLeave` 与 `on_disconnect`（含队友掉线）。
+- **根因**：`World.leave_party` 无论谁离队，都执行 `for pid in party.member_ids: self.parties.pop(pid)`——把**全体成员**的队伍索引删光。队友随后收到残缺/空的 `partyInfo`，前端表现为「自动退队」。
+- **原版依据**：火炬 `M2Server/ObjBase.pas:6045-6069` `DelGroupMember`——**非队长离队只移除自己**；只有队长离队才逐个 `LeaveGroup` 解散全队；`CheckGroupValid` 无效时给队长发 `SM_GROUPCANCEL`。
+- **修复**：`pyserver/world_extra.py`：`leave_party` 记录离队前队长，只在「队长离队」或「剩不足 2 人」时清索引；新增 `broadcast_party_leave()`，仍组队者收 `partySys` + 新快照，被解散者（含主动退队者）收空 `partyInfo` 让前端清面板。`handlers_social._party_leave` / `service.on_disconnect` 统一改走该助手。
+- **验证**：`scripts/test_multiplayer_features.py` 新增 §7 11 项（三人队攻击不退队、队员离队保留队伍、队长离队解散、断线不连坐）→ 43/43；`test_trade_party` 39/39、`test_pyserver` 132/132、浏览器 `test_trade_party_ui` 24/24 全绿；`test_all_messages` 92/3 为基线预存失败。
+- **待用户确认**：若攻击时仍观察到退队，需要提供当时是队长还是队员、是否开着组队窗口、队友是否掉线——本地攻击链路已证明不触发退队。
+- **状态**：改 `world_extra.py`、`handlers_social.py`、`service.py`、`scripts/test_multiplayer_features.py`、本交接节；按用户此前指示**不提交、不部署**，改动停在工作区。
+
+## §199 弓箭守卫不刷精英（2026-11-29，未提交/未部署）
+- **用户诉求**：弓箭守卫不应该刷出精英（绿圈/绿名）。
+- **定位**：`GameWorld._spawn_monster` 的 5% 精英掷骰原来只挡 hp≤0 / exp≤0 摆设怪与黄圈 X0 稀有怪，没排除守卫；`spawn_monsters`（MonGen 天然刷怪）、`regen_monster_by_name`（脚本 MonGen）、GM `@刷怪` 三条路径都走它，所以本服 MonGen.txt 里的弓箭护卫（race=112）也会中精英。
+- **修复**（`pyserver/world.py`）：掷骰条件加 `t.race not in GUARD_RACES`（`util.py` 的原版常量 11/12 大刀/宠物卫士、20 弓箭警察、112 弓箭守卫）；守卫不再获得 HP×2 / DC×1.5 / 经验×3 与绿圈标记。普通怪不受影响，黄圈稀有互斥照旧。
+- **验证**：`scripts/test_elite_monster.py` 桩怪 race 由误填的 12（守卫 race）改为真实稻草人 83，并新增 [8] 覆盖弓箭护卫/弓箭手/恶魔弓箭手/卫士/宠物卫士/弓箭警察 → 40/40 PASS；`test_rare_mob` 27/27、`test_pyserver` 132/132、`test_autopilot` 51/51、`test_bots` 29/29。`test_tick_systems` 186/1（「MonItems 尾随空格」既有失败，stash 基线同红）、`test_all_messages` 92/3（基线预存失败）。
+- **状态**：改 `pyserver/world.py`、`scripts/test_elite_monster.py`、本交接节及 skill pitfalls §51；按用户此前指示**不提交、不部署**，改动停在工作区。
+
+## §200 药水捆包名与散药名统一风格（2026-11-29，未提交/未部署）
+- **用户诉求**：「强效金创药/魔法药」和捆装版是什么关系、是不是打捆；截图显示商店里散药是「金创药(小量)/(中量)」、捆包是「金创药(小)包/(中)包」，要求捆包名改成同一风格。
+- **关系确认**：`StdItems.csv` idx179/180「强效金创药/强效魔法药」是 StdMode=0 散药；idx193/194「超级金创药/超级魔法药」是 StdMode=31、shape=100/101 的捆包，`UnbindList.txt` 把 100/101 映射到强效散药，`handlers_items._unbundle_item` 双击解包得 6 瓶；仓库脚本则是 `take 强效金创药 6 / give 超级金创药 1`。截图中的「(小)包/(中)包」分别是「金创药(小量)/(中量)」的捆包，与强效系列无关。
+- **改名**（按截图括号风格）：`超级金创药/超级魔法药` → `金创药(大)包/魔法药(大)包`；共 31 文件 62 处（`StdItems.csv` + 30 个 Market_Def 药店/仓库/商人脚本），按原编码字节替换、不动解捆表（目标名仍是强效散药）也不动 `data/gamedata/176` 非生效数据。
+- **验证**：生效数据旧名 0 命中；服务端加载后 `item_template_by_name("金创药(大)包")` = StdMode31/shape100、解捆表 100→强效金创药；`test_pyserver` 132/132、`test_trade_party` 39/39、`test_all_messages` 92/3（基线预存失败）。
+- **状态**：仅改 gamedata 数据/脚本 + 本交接节；**不提交、不部署**（按约定 gamedata 在镜像内，需 deploy_image.sh 才线上生效）。
+
+## §201 清包永不清理太阳水/强效太阳水（2026-11-29，未提交/未部署）
+- **用户诉求**：「清理背包不要清理太阳水和强效太阳水，这个可以作为蓝药+红药处理」。
+- **定位**：`afk.excess_potion_cands` 把 StdMode0 且 AC>0 的药进红池、MAC>0 的进蓝池；双回药（AC/MAC 均>0）同时进两池，既被 `count_potions` 各计一份、又会被当成「过剩药」从红/蓝两条路径卖出或丢弃（同一瓶甚至可列两次）。在线「清理背包」按钮和离线补给卖货/满包丢弃共用这个候选表，两条链路都中招。
+- **修复**：`pyserver/afk.py` 新增 `is_dual_potion(t)`（StdMode0 且 acMin>0 且 macMin>0，覆盖太阳水/强效太阳水/万年雪霜/雪莲）；`excess_potion_cands` 不再把双回药放进红/蓝出售池，但保留线计算仍用 `count_potions` 把它各计入红蓝一份——例：战士 keep 红20，18红+5太阳水 → 只卖3瓶纯红，留15红+5太阳水。`_drop_junk_when_full` 再显式拦一道；`autopilot.MaintenanceFlow._clean_step` 的卖/丢循环同样显式跳过双回药。
+- **验证**：`test_autopilot_maint` 新增 [11] 双回药纯函数 5 项 + [14] clean 整链路 3 项 → 54/54 PASS（商人拒收时只丢 4 瓶纯红，2 瓶太阳水留在背包）；`test_afk_supply` 52、`test_afk_maintain` 46、`test_afk_offline` 57、`test_autopilot` 51、`test_bots` 29、`test_pyserver` 132、`test_afk_log` 47 全绿。
+- **状态**：改 `pyserver/afk.py`、`pyserver/autopilot.py`、`scripts/test_autopilot_maint.py` + 本交接节；按用户此前指示**不提交、不部署**，改动停在工作区。
+
+## §202 在线托管自动解捆药水（2026-11-29，未提交/未部署）
+- **用户诉求**：「托管会不会自动解捆药水？离线是会的。如果不会加入」。
+- **定位**：离线补给早有 `_supply_unbind_candidate()`，缺药且 UnbindList 目标为药水时双击拆 1 包得 6 瓶；在线 `_tick_combat()` 没有对应步骤，于是背包里攥着「金创药(大)包」也会因「无散药」触发危险停机。
+- **实现**：`pyserver/afk.py` 抽出全局 `unbind_candidate(w, p, skip_mi=frozenset())`，`OfflinePilot._supply_unbind_candidate()` 委托给它，两端判据不再漂移；`pyserver/autopilot.py` 新增 `_maybe_unbind()`，在 `_ensure_equipment()` 之后按 `count_potions/potion_keep` 判定缺红或缺蓝才拆，满包（需要 1 格换 6 格）跳过，3 秒节流；`pyserver/config.py` 新增 `autopilot.unbind`（默认 1）。
+- **验证**：新增 `scripts/test_autopilot_unbind.py` 9/9（缺药拆包、满药不拆、满包不拆、配置关闭、3 秒节流）；`test_autopilot` 51、`test_bots` 29、`test_autopilot_maint` 54、`test_afk_supply` 52、`test_afk_maintain` 46、`test_afk_offline` 57 全绿。
+- **状态**：改 `pyserver/afk.py`、`pyserver/autopilot.py`、`pyserver/config.py` + 新回归脚本 + 本交接节；**不提交、不部署**。
+
+## §203 挖矿表现对齐原版（2026-11-29，未提交/未部署）
+- **用户诉求**：先问「怎么挖矿、系统是否正常」，随后要求「修正挖矿的偏离」。
+- **原版依据**：火炬 `ObjBase.pas:24351-24474` 的 `PileStones`、`Actor.pas:2803-2815` 的 `DIG` body、`Event.pas:84-94/352-356`、`s_strike_stone=91`；命中用 RM_HEAVYHIT 广播，脚下建/加高 ET_PILESTONES，碎石飞溅用 `Effect.wil 64+`。
+- **服务端**（`pyserver/handlers_combat.py`、`pyserver/world.py`）：`_pile_stones()` 先算命中，再统一广播 `attack`（`heavyHit=True`，命中附 `dig=True`，带 `dir/x/y`）；命中在 `world.pile_state` 维护玩家脚下碎石堆，EventParam 1→5 封顶、5 分钟过期，发 `pileStones` 事件。挖矿存量/磨损/出矿/10 分钟回填逻辑保持原样。
+- **前端**（`frontend/actor/actorData.mjs`、`ActorSprite.mjs`、`frontend/scene/PlayScene.mjs`）：新增 `heavyHit` 动画段（264 起 6 帧，skip2/ftime90）与一次性动作；相邻不可走格挖矿走 `_dirAttack(wdir, true)`；attack 消息按 `heavyHit` 播动作、`dig` 延迟 450ms 播 `Effect.wil 8*dir+3..5` 碎石飞溅与敲击音；`pileStones` 按 `64+(level-1)` 画在地面层。
+- **验证**：新增 `scripts/test_mining_fx.py` 9/9（Playwright 必须用 `D:/Python39/python.exe`）：帧号、挖矿动作、digFrag、碎石堆只建一个且只升级、地面层帧号、无 JS 异常。`test_all_messages.py` 已加挖矿服务端断言，整组 96 PASS / 3 FAIL，3 项为基线预存失败（基本剑术修炼点/技能升级/下发 skills），与挖矿无关。
+- **状态**：改上述 5 个前端/服务端文件 + 新回归脚本 + `test_all_messages.py` + 本交接节；**不提交、不部署**。
+
+## §204 平板触屏 UI 简化（2026-11-29，未提交/未部署）
+- **用户诉求**：「简化平板操作 UI」。
+- **实现**（`frontend/input/TouchControls.mjs`）：新增「更多/收起」按钮；低频的技2、技3、说默认隐藏，点「更多」才展开（展开时移到右侧避免与常驻键重叠）；高频的攻击/拾取/药/技1/包/图/单保持常驻，既有键位与接线不变。
+- **验证**：`scripts/test_touch_controls.py` 新增默认隐藏与展开/收回断言 → 36/36 PASS（Python 3.9 + Playwright）；§194 的托管维护按钮与触屏圆钮不重叠布局未回退。
+- **状态**：改 `frontend/input/TouchControls.mjs`、`scripts/test_touch_controls.py` + 本交接节；**不提交、不部署**。
+
+## §205 在线托管自动解困（2026-11-29，未提交/未部署）
+- **用户诉求**：「托管会不会自动解困？如果不会加入」。
+- **中断残留**：此前只写入常量、状态字段和 `tick()` 调用 `self._auto_rescue_if_stuck(...)`，方法体未落地；导致 `AttributeError`，`test_autopilot` 32/19、`test_bots` 27/2。本轮先补齐方法，解除核心回归阻塞。
+- **实现**（`pyserver/autopilot.py`）：两层兜底——① 物理卡死（地图不存在/坐标不可走）复用 GM `@解卡` 的 `_is_stuck` / `_rescue_dest` / `_rescue_online` 链路传送到安全落点，60 秒冷却、立即落库；② 逻辑停滞先给 90 秒窗口，再用随机传送卷(shape2)/地牢逃脱卷(shape1)脱身，最多 2 次、间隔 30 秒，跳过 NORANDOMMOVE 图，绝不烧回城卷/行会卷；仍无进展才走原 3 分钟熔断。传送后清路径/目标/黑名单并重置熔断快照；真进展（经验/金币增加或背包变多）才重置卷轴次数，喝药/用卷造成的背包 -1 不算。检测每 2 秒一次，异常吞掉不改托管状态。
+- **配套**：`pyserver/config.py` 新增 `autopilot.rescue`、`autopilot.escapeScroll`（默认均 1）；`pyserver/service.py` 的 `_rescue_online(..., label="[GM]")` 支持托管传入 `[托管]`，不冒称 GM 手动操作。
+- **验证**：新增 `scripts/test_autopilot_rescue.py` 17/17（物理解困、正常不误传、脱身用卷、回城卷不动、间隔/次数/配置开关）；`test_autopilot` 51、`test_bots` 29、`test_autopilot_unbind` 9、`test_autopilot_maint` 54、`test_afk_supply` 52、`test_afk_maintain` 46、`test_afk_offline` 57、`test_pyserver` 132、`test_gm_rescue` 26、`test_afk_log` 47 全绿，`test_all_messages` 96/3 仍为同一组基线失败。
+- **状态**：改 `pyserver/autopilot.py`、`pyserver/config.py`、`pyserver/service.py` + 新回归脚本 + 本交接节；按用户此前指示**不提交、不部署**，改动停在工作区。

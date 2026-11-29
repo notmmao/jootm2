@@ -63,6 +63,8 @@ RUN_INTERVAL_MS = 360            # PlayScene.mjs:27 RUN_INTERVAL（右键跑）
 RUN_MIN_DIST = 3                 # 距离 >=3 格用跑，贴身逼近仍用走
 PICKUP_INTERVAL_MS = 300
 POTION_INTERVAL_MS = 1000
+# 解捆节流：一次拆 6 瓶，失败时别每 100ms tick 刷一条 useItem
+UNBIND_INTERVAL_MS = 3000
 STATE_PUSH_MS = 1500
 STUCK_MS = 180_000              # 零经验熔断：大图从城里走到野外可能要 1~2 分钟，
                                 # 设太短会把「正在赶路」误判成卡死
@@ -83,6 +85,13 @@ BUTCH_LOCK_MS = 15_000          # 挖肉尸体锁定（一只动物要挖 3~10 �
 BUTCH_INTERVAL_MS = 700         # 挖肉动作节奏（服务端校验 600ms，留余量防无效连点）
 UNREACHABLE_MS = 10_000         # 不可达目标黑名单时长（怪会移动，不能永久拉黑）
 BLOCKED_LIMIT = 4               # 连续被挡几步就换目标，别原地磨墙
+# 自动解困（用户 2026-11-29）：物理卡死走 GM 同款落点传送；长时间零进展
+# 先尝试用卷轴脱身，仍无进展才保留原 3 分钟熔断。检测节流避免每 100ms 读图。
+RESCUE_CHECK_MS = 2_000
+RESCUE_COOLDOWN_MS = 60_000
+ESCAPE_STALL_MS = 90_000        # STUCK_MS 的一半：给卷轴脱身留一次机会
+ESCAPE_MAX_TRIES = 2
+ESCAPE_INTERVAL_MS = 30_000     # 两次卷轴之间至少隔半分钟，别连烧
 BUTCH_BAG_RESERVE = 8           # 挖肉至少留 8 格空位；填太满就停挖，别把托管逼回城
 CLEAN_INTERVAL_MS = 2_000       # 背包整理（丢最差品质的肉）检查间隔
 MEAT_KEEP = 6                   # 背包常留多少份肉卖钱，超出部分按需丢最差的
@@ -126,6 +135,11 @@ FLEE_HURT_MEMORY_MS = 2_000    # 掉血后即使怪暂时丢了目标，也认�
 # 强怪判定（满足任一）：攻击上限够疼 或 血量够厚，避免对鸡/稻草人无脑后退
 KITE_STRONG_MAXDC = 12
 KITE_STRONG_HP = 200
+# 补刀优先（2026-11-29 用户反馈：战士放着 5 血的怪不打，去打后面的满血怪）。
+# 选怪评分按「已掉血比例」加权；同时一旦目标已受伤就短时锁定，直到它死、
+# 走远、被拉黑或（Bot）被真人抢走。两者都是为了别在多怪陆续进场时反复换手。
+FINISH_WOUNDED_BONUS = 4.0        # score *= 1 + bonus*(1 - hp/max_hp)
+FINISH_FOCUS_MS = 6_000           # 受伤目标锁定时长，每次续选刷新
 
 # ---- 默认策略档（管理员预置，玩家只选档）--------------------------------
 PRESETS: dict[str, dict] = {
@@ -589,6 +603,9 @@ def _give_up_target_impl(self, key: tuple, now: int) -> None:
     self.unreachable[key[1]] = now + UNREACHABLE_MS
     if key[0] == "monster":
         self.target_id = 0
+        if getattr(self, "focus_id", 0) == key[1]:
+            self.focus_id = 0
+            self.focus_until = 0
     else:
         self.loot_id = 0
         self.loot_until = 0
@@ -667,7 +684,7 @@ class MaintenanceFlow:
     # _drop_junk_when_full 的判定口径，但只在**当前地图**就地交易，不跨图）----
     def _clean_step(self, drv, srv, w, p, now: int) -> None:
         from .afk import (SUPPLY_JUNK_MAX_PRICE, SUPPLY_SELL_MAX_PRICE,
-                          excess_potion_cands, is_dig_junk)
+                          excess_potion_cands, is_dig_junk, is_dual_potion)
         # 1) 过剩药水优先（用户 2026-11-29 扩到三职业全类：超出 POTION_KEEP
         #    保留线的红/蓝逐瓶卖，弱药先出手；keep 线内保命药不动）
         cand = cand_t = None
@@ -687,6 +704,8 @@ class MaintenanceFlow:
                 mi = int(it.get("makeIndex", 0))
                 if mi in self.unsellable:
                     continue
+                if is_dual_potion(t):
+                    continue      # 太阳水/强效太阳水：双回应急药，清理绝不碰
                 if t.stdMode == 40 or is_dig_junk(t):
                     cand, cand_t, reason = it, t, "肉" if t.stdMode == 40 else f"挖产物({t.name})"
                     break
@@ -727,6 +746,8 @@ class MaintenanceFlow:
             mi = int(it.get("makeIndex", 0))
             if mi not in self.unsellable:
                 continue
+            if is_dual_potion(t):
+                continue          # 太阳水/强效太阳水：双回应急药，清理绝不碰
             if t.stdMode in (3, 25, 40, 4, 41) or t.price > SUPPLY_JUNK_MAX_PRICE:
                 continue
             if t.stdMode == 0 and mi not in excess:
@@ -1045,11 +1066,15 @@ class AutoPilot:
     last_pickup_at: int = 0
     last_potion_at: int = 0
     last_mp_potion_at: int = 0
+    last_unbind_at: int = 0         # 药水解捆节流（与离线补给同判据）
     last_scan_at: int = 0
     last_threat_scan_at: int = 0   # Bot 换手检查节流（nearby 是 O(全图 actor)）
     last_state_at: int = 0
     pushed_status: str = ""
     target_id: int = 0
+    # 补刀锁定：只对「已经掉血」的目标生效，避免把满血但暂时打不死的怪锁死。
+    focus_id: int = 0
+    focus_until: int = 0
     loot_id: int = 0
     loot_until: int = 0
     butch_id: int = 0              # 正在挖的尸体 id
@@ -1062,6 +1087,11 @@ class AutoPilot:
     cleaning_meat: bool = False    # 已进入清肉模式：降到 MEAT_KEEP 份才退出
     last_equip_at: int = 0         # 上次自动补戴检查时刻
     unreachable: dict[int, int] = field(default_factory=dict)  # 怪 id → 黑名单过期时刻
+    # 自动解困：上次检测/传送/用卷时刻，以及本次停滞已尝试脱身几次（有进展即清零）
+    last_rescue_check_at: int = 0
+    last_rescue_at: int = 0
+    last_escape_at: int = 0
+    escape_tries: int = 0
     path: list[int] = field(default_factory=list)
     path_key: tuple = ()
     plan: Any = None                # 跨 tick 续算中的 PathPlanner（算完即清空）
@@ -1104,6 +1134,8 @@ class AutoPilot:
         if getattr(p, "dead", False) or not p.alive:
             mgr.handle_death(p, self)
             return
+        if self._auto_rescue_if_stuck(srv, w, p, now):
+            return
         # 受击侦测：服务端有多条扣血路径（普攻/魔法/毒），不逐处打标记，
         # 用相邻 tick 的 HP 差即可覆盖；涨血（喝药/回血池）不算挨打。
         if self.last_hp_seen and p.hp < self.last_hp_seen:
@@ -1133,6 +1165,11 @@ class AutoPilot:
         progress = (p.exp != self.last_exp or len(p.bag) != self.last_bag
                     or p.gold != self.last_gold)
         if progress:
+            # 只有「真进展」才重置卷轴脱身次数：喝药/用卷导致的背包 -1 不算，
+            # 否则一次停滞可以无限烧随机卷（用户 2026-11-29 自动解困）。
+            if (p.exp > self.last_exp or p.gold > self.last_gold
+                    or len(p.bag) > self.last_bag):
+                self.escape_tries = 0
             self.last_exp = p.exp
             self.last_bag = len(p.bag)
             self.last_gold = p.gold
@@ -1143,6 +1180,80 @@ class AutoPilot:
             return True
         return False
 
+    # ---- 自动解困（用户 2026-11-29：托管无人值守，不能靠玩家手动 @解卡）----
+    def _reset_navigation_after_teleport(self, p, now: int) -> None:
+        """传送后清掉旧地图的寻路/目标锁，并按当前位置重置熔断快照。"""
+        self.path.clear()
+        self.path_key = ()
+        self.plan = None
+        self.target_id = 0
+        self.focus_id = 0
+        self.focus_until = 0
+        self.loot_id = 0
+        self.loot_until = 0
+        self.butch_id = 0
+        self.butch_until = 0
+        self.blocked_steps = 0
+        self.unreachable.clear()
+        self.last_exp = p.exp
+        self.last_bag = len(p.bag)
+        self.last_gold = p.gold
+        self.last_progress_at = now
+
+    def _auto_rescue_if_stuck(self, srv, w, p, now: int) -> bool:
+        """自动解困，返回 True 表示本 tick 已处理（不再做战斗决策）。
+
+        两层兜底：
+
+        1. **物理卡死**（地图不存在/坐标落在不可走格）：直接复用 GM @解卡
+           的落点选择 + ``_rescue_online`` 传送/广播/落库链路，60 秒冷却，
+           避免落点万一不合适时每分钟来回弹。
+        2. **逻辑停滞**（经验/金币/背包长时间不动）：先给 90 秒自然恢复窗口，
+           再用随机传送卷/地牢逃脱卷脱身，最多 2 次、间隔 30 秒。卷轴用完或
+           仍无进展，才交给原 3 分钟熔断停机。
+
+        检测按 ``RESCUE_CHECK_MS`` 节流；任何异常都吞掉并返回 False，解困
+        本身绝不能把托管搞停（此前半成品调用曾导致 AttributeError）。
+        """
+        if not getattr(srv.config, "autopilot_rescue", 1):
+            return False
+        if now - self.last_rescue_check_at < RESCUE_CHECK_MS:
+            return False
+        self.last_rescue_check_at = now
+        try:
+            map_name = p.map.name if p.map is not None else ""
+            reason = srv._is_stuck(map_name, p.x, p.y)
+            if (reason is not None
+                    and now - self.last_rescue_at >= RESCUE_COOLDOWN_MS):
+                dmap, dx, dy = srv._rescue_dest(p.home_map, p.home_x, p.home_y)
+                srv._rescue_online(p, dmap, dx, dy, label="[托管]")
+                self.last_rescue_at = now
+                self._reset_navigation_after_teleport(p, now)
+                self.escape_tries = 0
+                self.set_status(f"自动解困 · 传送至{dmap}", now, force=True)
+                return True
+
+            if not getattr(srv.config, "autopilot_escape_scroll", 1):
+                return False
+            stall = now - self.last_progress_at
+            if (stall < ESCAPE_STALL_MS
+                    or self.escape_tries >= ESCAPE_MAX_TRIES
+                    or now - self.last_escape_at < ESCAPE_INTERVAL_MS):
+                return False
+            scroll = _find_escape_scroll(w, p)
+            if scroll is None:
+                return False
+            self.last_escape_at = now
+            self.escape_tries += 1
+            self._reset_navigation_after_teleport(p, now)
+            srv._use_item(p.session, {"type": "useItem",
+                                      "makeIndex": int(scroll.get("makeIndex", 0))})
+            self.set_status("自动解困 · 卷轴脱身", now, force=True)
+            return True
+        except Exception as e:
+            print(f"[autopilot] {p.name} 自动解困异常: {type(e).__name__}: {e}")
+            return False
+
     def _tick_combat(self, srv, w, p, cfg, now: int) -> None:
         """常规决策循环（装备维护 → 生存 → 拾取 → 战斗）。
 
@@ -1152,6 +1263,7 @@ class AutoPilot:
         try:
             self.acted = False
             self._ensure_equipment(srv, w, p, now)   # 武器/符损毁后自动补戴
+            self._maybe_unbind(srv, w, p, now)       # 缺药时自动拆药水捆
             self._survive(srv, w, p, cfg, now)
             if not self.active:
                 return
@@ -1162,6 +1274,35 @@ class AutoPilot:
             self.manager.disable(p, "内部错误，托管已停止")
             return
         self.set_status(self.status, now)
+
+    # ---- 药水捆自动解包（用户 2026-11-29：在线托管要与离线挂机一致）----
+    def _maybe_unbind(self, srv, w, p, now: int) -> bool:
+        """缺药且背包有余量时拆一瓶捆装药（StdMode31 → 6 瓶 StdMode0）。
+
+        判据与离线补给的 ``afk.unbind_candidate`` 共用：UnbindList 目标必须
+        是药水，免得把无关捆包也拆了。只在红/蓝低于职业保留线
+        时拆（离线叫 SUPPLY_UNBIND_WHEN_LOW），满包则跳过——``_unbundle_item``
+        要 1 格换 6 格，满包拆了也会失败。
+        """
+        if not getattr(srv.config, "autopilot_unbind", 1):
+            return False
+        if now - self.last_unbind_at < UNBIND_INTERVAL_MS:
+            return False
+        if len(p.bag) + 5 > BAG_SIZE:
+            return False
+        from .afk import count_potions, potion_keep, unbind_candidate
+        hp_have, mp_have = count_potions(w, p)
+        hp_keep, mp_keep = potion_keep(p.job)
+        if hp_have >= hp_keep and mp_have >= mp_keep:
+            return False
+        cand = unbind_candidate(w, p)
+        if cand is None:
+            return False
+        self.last_unbind_at = now
+        srv._use_item(p.session, {"type": "useItem",
+                                  "makeIndex": int(cand.get("makeIndex", 0))})
+        self.set_status("药水解捆", now)
+        return True
 
     # ---- 生存：喝药 / 血线 / 背包满 ------------------------------------
     def _survive(self, srv, w, p, cfg, now: int) -> None:
@@ -1674,6 +1815,11 @@ class AutoPilot:
                 return
             target = far
         self.target_id = target.id
+        # 只对已掉血的怪上补刀锁：第一刀打出的那一拍还是满血，下一 tick
+        # 掉血后才锁定；满血怪打不死也不会被锁住不放。
+        if target.hp < target.max_hp:
+            self.focus_id = target.id
+            self.focus_until = now + FINISH_FOCUS_MS
         dist = p.distance_to(target)
         # 法师远程（Magic.pas:266 施法半径 8 格）：进射程优先法术，没蓝/没学
         # 不贴身砍（法师物理输出极低），原地等回蓝；超射程照常走近。
@@ -1849,6 +1995,19 @@ class AutoPilot:
     def _choose_target(self, w, p, cfg, route, now: int):
         # 动态 DC 线由 adjust_cfg 注入；直接调用（测试/内部）时用档位硬线兜底。
         dc_cap = cfg.get("dc_cap", cfg.get("max_target_dc", 0))
+        # 补刀锁定只在目标仍可打时成立。怪死了/走远/被拉黑/被真人抢走
+        # （Bot）就立刻解锁，不然会抱着残血目标空转。
+        if self.focus_id:
+            ft = w.actor(self.focus_id)
+            if (not isinstance(ft, Monster) or not ft.alive or ft.master_id >= 0
+                    or ft.template is None or ft.map is not p.map
+                    or p.distance_to(ft) > cfg["sight"] + 2
+                    or self.unreachable.get(ft.id, 0) > now
+                    or ft.template.dc > dc_cap
+                    or now >= self.focus_until
+                    or (self.avoid_real_targets and self._held_by_real(w, ft, p))):
+                self.focus_id = 0
+                self.focus_until = 0
         cached = w.actor(self.target_id)
         # Bot 被怪打必须「换手」：600ms 目标缓存不能压住正在攻击自己的怪，
         # 否则 Bot 会继续打远处高经验怪而站着挨打（用户 2026-11-18 反馈）。
@@ -1856,12 +2015,16 @@ class AutoPilot:
         # 每 tick 全图扫描（此前 CPU 32% 的根因正是这类无节流扫描）。
         cached_is_attacker = (isinstance(cached, Monster)
                               and cached.target_id == p.id)
+        # 600ms 缓存之外再给「已受伤目标」一段补刀锁：多怪陆续进场时，
+        # 后来的满血怪就算更近也不能把正在补刀的残血目标顶掉。
+        focused = (cached is not None and self.focus_id == cached.id
+                   and now < self.focus_until)
         if (isinstance(cached, Monster) and cached.alive and cached.master_id < 0
                 and cached.map is p.map
                 and cached.template is not None and cached.template.dc <= dc_cap
                 and p.distance_to(cached) <= cfg["sight"] + 2
                 and self.unreachable.get(cached.id, 0) <= now
-                and now - self.last_scan_at < 600):
+                and (focused or now - self.last_scan_at < 600)):
             if (self.avoid_real_targets and not cached_is_attacker
                     and now - self.last_threat_scan_at >= 600):
                 self.last_threat_scan_at = now
@@ -1901,6 +2064,9 @@ class AutoPilot:
                 continue
             d = p.distance_to(a)
             score = max(1, t.exp) / (1.0 + d * 0.8)
+            # 补刀优先：同一群怪里，掉血越多的越该先打死，别去开新的满血怪。
+            hp_ratio = max(0.0, min(1.0, a.hp / max(1, a.max_hp)))
+            score *= 1.0 + FINISH_WOUNDED_BONUS * (1.0 - hp_ratio)
             if self._route_match(route, a):
                 score *= 1.5
             if lv > p.level + cfg["level_delta"]:
@@ -2139,6 +2305,24 @@ def _find_town_scroll(w, p):
     return None
 
 
+def _find_escape_scroll(w, p):
+    """解困用卷只认随机卷(2)/逃脱卷(1)，绝不烧回城卷(3)/行会卷(5)。
+
+    NORANDOMMOVE 地图（幸运房等）随机卷原版直接无效且会把物品退还，
+    这里直接跳过，免得每 30 秒白发一条「无法使用」。
+    """
+    map_name = p.map.name if p.map is not None else ""
+    flags = getattr(w, "map_flags", {}).get(map_name, ())
+    shapes = ((1,) if any(str(f).startswith("NORANDOMMOVE") for f in flags)
+              else (2, 1))
+    for shape in shapes:
+        for it in p.bag:
+            t = _template(w, it)
+            if t is not None and t.stdMode == 3 and t.shape == shape:
+                return it
+    return None
+
+
 def _want_pickup(w, gi, cfg: dict) -> bool:
     if gi.is_gold():
         return True
@@ -2252,6 +2436,8 @@ class AutoPilotManager:
             pilot.path_key = ()
             pilot.plan = None
             pilot.target_id = 0
+            pilot.focus_id = 0
+            pilot.focus_until = 0
             pilot.loot_id = 0
         drv.set_status(f"一键维护 · 肉 {meat} 块 · 待修 {worn} 件", stamp,
                        force=True)
@@ -2337,6 +2523,8 @@ class AutoPilotManager:
         pilot.path_key = ()
         pilot.plan = None
         pilot.target_id = 0
+        pilot.focus_id = 0
+        pilot.focus_until = 0
         pilot.loot_id = 0
         pilot.loot_until = 0
         pilot.unreachable.clear()

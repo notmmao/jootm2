@@ -702,34 +702,51 @@ class CombatHandlers:
         存量 -1；``Random(4)=0``（nMakeMineHitRate）命中 → 武器磨损
         ``Random(15)+5``；命中且 ``Random(12)=0``（nMakeMineRate）→ MakeMine
         出矿石。存量挖空后 10 分钟补 ``Random(80)``（AddStoneMine，Event.pas:352）。
-        命中原版还会在自己脚下建 ET_PILESTONES 碎石堆视觉事件（5 分钟），
-        本项目暂无事件渲染层，略。
+        命中还会在自己脚下建/加高 ET_PILESTONES 碎石堆（5 分钟，最多 5 级）
+        并向视野内发 ``pileStones``；同时 RM_HEAVYHIT 带 body='DIG' 让客户端
+        在重击第 5 帧播碎石飞溅 + 敲击音（Actor.pas:2803-2815）。
         """
         w = self.world
         mt = w.map_mine_type(p.map.name)
-        # RM_HEAVYHIT 广播（:21924）：无论是否命中都广播挥锄动作。
-        w.broadcast_around(p.map, {"type": "attack", "attackerId": p.id,
-                                   "targetId": 0, "damage": 0,
-                                   "x": p.x + dx, "y": p.y + dy},
-                           p.x, p.y, SIGHT_RANGE)
-        if mt is None:
-            return
-        key = (p.map.name, p.x + dx, p.y + dy)
-        st = w.mine_state.get(key)
         now = now_ms()
-        if st is None:
-            # TStoneMineEvent.Create（Event.pas:84-94）：存量 Random(200)
-            st = w.mine_state[key] = [random.randrange(200), now]
-        if st[0] > 0:
-            st[0] -= 1
-            if random.randrange(4) == 0:
-                self._damage_weapon(p, random.randint(5, 19))   # Random(15)+5
+        hit = False
+        if mt is not None:
+            key = (p.map.name, p.x + dx, p.y + dy)
+            st = w.mine_state.get(key)
+            if st is None:
+                # TStoneMineEvent.Create（Event.pas:84-94）：存量 Random(200)
+                st = w.mine_state[key] = [random.randrange(200), now]
+            if st[0] > 0:
+                st[0] -= 1
+                if random.randrange(4) == 0:
+                    hit = True
+                    self._damage_weapon(p, random.randint(5, 19))   # Random(15)+5
                 if random.randrange(12) == 0:
                     self._make_mine(p, mt)
-        elif now - st[1] > 600_000:
-            # AddStoneMine（Event.pas:352-356）：补 m_nAddStoneCount = Random(80)
-            st[0] = random.randrange(80)
-            st[1] = now
+            elif now - st[1] > 600_000:
+                # AddStoneMine（Event.pas:352-356）：补 m_nAddStoneCount = Random(80)
+                st[0] = random.randrange(80)
+                st[1] = now
+        # RM_HEAVYHIT 广播（:21924）：无论是否命中都广播挥锄动作。
+        swing = {"type": "attack", "attackerId": p.id, "targetId": 0,
+                 "damage": 0, "x": p.x + dx, "y": p.y + dy,
+                 "dir": p.dir, "heavyHit": True}
+        if hit:
+            swing["dig"] = True
+        w.broadcast_around(p.map, swing, p.x, p.y, SIGHT_RANGE)
+        if hit:
+            # TPileStones.Create / EnlargePile（ObjBase.pas:9220-9227）：
+            # 落在**玩家脚下**（CX,CY），不是被挖的那格；EventParam 1→5 封顶。
+            pk = (p.map.name, p.x, p.y)
+            pile = w.pile_state.get(pk)
+            if pile is None or pile[1] <= now:
+                pile = w.pile_state[pk] = [1, now + 300_000]
+            else:
+                pile[0] = min(5, pile[0] + 1)
+                pile[1] = now + 300_000
+            w.broadcast_around(p.map, {"type": "pileStones", "x": p.x,
+                                       "y": p.y, "level": pile[0]},
+                               p.x, p.y, SIGHT_RANGE)
 
     def _make_mine(self, p, mt: str) -> None:
         """原版 ``TPlayObject.MakeMine``（ObjBase.pas:24351-24474）。

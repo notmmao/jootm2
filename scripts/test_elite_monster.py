@@ -56,7 +56,9 @@ check("默认 HP×2", cfg.elite_hp_mult == 2.0)
 check("默认 DC×1.5", cfg.elite_dc_mult == 1.5)
 check("默认经验×3", cfg.elite_exp_mult == 3.0)
 
-t = MonsterTemplate(name="稻草人", race=12, raceImg=18, appr=18, level=7,
+# race 用真实数据值 83（Monster.csv 稻草人）；旧桩写 12 会撞守卫 race，
+# 新增守卫排除后必须改用普通怪 race，否则测的是守卫而不是普通怪。
+t = MonsterTemplate(name="稻草人", race=83, raceImg=18, appr=18, level=7,
                     exp=20, hp=50, mp=0, dc=2, maxDc=5)
 
 print("\n[1] 必然精英（rate=1）")
@@ -155,6 +157,22 @@ t_spirit = MonsterTemplate(name="骷髅精灵", race=12, raceImg=18, appr=18, le
 check("名单内骷髅精灵排除（不以0结尾,走 RARE_MOBS）",
       spawn(cfg_always, t_spirit).elite is False)
 check("普通怪不受影响仍可变精英", spawn(cfg_always, t).elite is True)
+
+print("\n[8] 守卫型怪不参与精英掷骰（用户 2026-11-29：弓箭守卫不该出精英）")
+# 原版 race 常量见 pyserver/util.py GUARD_RACES：11 大刀卫士、
+# 12 宠物卫士、20 弓箭警察、112 弓箭守卫（弓箭手/弓箭护卫/恶魔弓箭手）。
+for race, name in ((112, "弓箭护卫"), (112, "弓箭手"), (112, "恶魔弓箭手"),
+                   (11, "卫士"), (12, "宠物卫士"), (20, "弓箭警察")):
+    tg = MonsterTemplate(name=name, race=race, raceImg=18, appr=18, level=30,
+                         exp=100, hp=200, mp=0, dc=5, maxDc=10)
+    mg = spawn(cfg_always, tg)
+    check(f"{name}(race={race}) 不参与精英", mg.elite is False)
+    check(f"{name}(race={race}) HP/经验无加成",
+          mg.max_hp == 200 and mg.exp == 100 and mg.slave_dc_bonus == 0)
+check("brief_json 守卫 elite=false",
+      spawn(cfg_always, MonsterTemplate(name="弓箭护卫", race=112, exp=100, hp=200))
+      .brief_json().get("elite") is False)
+check("普通怪(race=83)仍可变精英", spawn(cfg_always, t).elite is True)
 
 print(f"\n结果: {P} PASS / {F} FAIL")
 sys.exit(1 if F else 0)

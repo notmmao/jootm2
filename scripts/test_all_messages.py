@@ -560,6 +560,21 @@ def run_success_paths() -> int:
                   int(it.get("durability", 0)) < dura_before, results)
             check("矿点存量被消耗（TStoneMineEvent m_nMineCount 每锄 -1）",
                   _saw_decrement, results)
+            # 原版对齐：重击动画标记 + DIG 命中标记 + 脚下 ET_PILESTONES 事件
+            swings = [m for m in s1.messages if m.get("type") == "attack"
+                      and m.get("attackerId") == p.id and m.get("heavyHit")]
+            check(f"挖矿广播 SM_HEAVYHIT（heavyHit，n={len(swings)}）",
+                  len(swings) >= 400, results)
+            check("命中时带 DIG 标记（ClMain.pas:3830 碎石飞溅）",
+                  any(m.get("dig") for m in swings), results)
+            piles = [m for m in s1.messages if m.get("type") == "pileStones"
+                     and m.get("x") == p.x and m.get("y") == p.y]
+            levels = [m.get("level") for m in piles]
+            check(f"脚下碎石堆 ET_PILESTONES 下发（事件 {len(piles)} 次）",
+                  len(piles) > 0, results)
+            check(f"碎石堆等级 1..5 单调递增（levels={levels[:3]}…{levels[-3:]}）",
+                  bool(levels) and all(1 <= lv <= 5 for lv in levels)
+                  and all(b >= a for a, b in zip(levels, levels[1:])), results)
             # 矿点挖空 10 分钟后补矿（AddStoneMine Random(80)）
             key = next(iter(w.mine_state))
             w.mine_state[key] = [0, int(time.time() * 1000) - 601_000]

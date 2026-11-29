@@ -576,7 +576,7 @@ export class TradePartyUI {
 
     // ------------------------------------------------------------ 在线列表
 
-    /** 在线玩家名单：原版无此功能，本项目新增（名字/等级/职业/地图）。 */
+    /** 在线玩家名单：原版无此功能，本项目新增（名字/等级/职业/地图 + 邀请组队）。 */
     toggleOnlineList() {
         if (this._onlineWin && this._onlineWin.isConnected) {
             this._onlineWin.remove(); this._onlineWin = null;
@@ -612,13 +612,41 @@ export class TradePartyUI {
             return;
         }
         const JOBS = ['战士', '法师', '道士'];
+        const TP = isTouchDevice();
+        const rowH = TP ? 30 : 22;                 // 平板手指点按需要更大的行高
+        const selfName = this.scene && this.scene.self ? this.scene.self.name : '';
         for (const pl of players) {
             const row = document.createElement('div');
-            row.style.cssText = 'height:22px;line-height:22px;padding:0 6px;font-size:12px;'
-                + 'border-bottom:1px solid #3a3120;color:#e8d9b0;cursor:default;';
+            row.style.cssText = `position:relative;height:${rowH}px;line-height:${rowH}px;`
+                + `padding:0 6px;font-size:12px;border-bottom:1px solid #3a3120;`
+                + 'color:#e8d9b0;cursor:default;';
             const mt = pl.mapTitle || pl.map || '?';
-            row.textContent = `${pl.name}  Lv.${pl.level}  ${JOBS[pl.job] || '?'}  @ ${mt}`;
+            const label = document.createElement('div');
+            label.style.cssText = 'width:100%;height:100%;box-sizing:border-box;'
+                + 'padding-right:54px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;';
+            label.textContent = `${pl.name}  Lv.${pl.level}  ${JOBS[pl.job] || '?'}  @ ${mt}`;
+            row.appendChild(label);
             row.title = `${pl.name} — ${mt}${pl.map && pl.map !== mt ? ` (${pl.map})` : ''}`;
+            // 邀请组队：复用编组窗的 partyInvite 协议，对方确认后才真正入队
+            //（handlers_social.py:_party_invite）。自己那行不放按钮，免得必被拒。
+            if (pl.name && pl.name !== selfName) {
+                const btn = document.createElement('div');
+                btn.style.cssText = `position:absolute;right:4px;top:${TP ? 3 : 1}px;`
+                    + `width:48px;height:${TP ? 24 : 20}px;line-height:${TP ? 24 : 20}px;`
+                    + 'text-align:center;font-size:11px;cursor:pointer;box-sizing:border-box;'
+                    + 'background:#4a3d24;border:1px solid #8a7343;color:#ffe9a8;';
+                btn.textContent = '邀请';
+                btn.title = `邀请 ${pl.name} 加入队伍`;
+                btn.onclick = (e) => {
+                    e.stopPropagation();
+                    if (btn.dataset.sent === '1') return;   // 防连点刷系统提示
+                    this.inviteParty(pl.name);
+                    btn.dataset.sent = '1';
+                    btn.textContent = '已邀请';
+                    btn.style.color = '#9fb08a';
+                };
+                row.appendChild(btn);
+            }
             list.appendChild(row);
         }
     }

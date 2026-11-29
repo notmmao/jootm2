@@ -1361,14 +1361,42 @@ class WorldExtra:
         return True
 
     def leave_party(self, player_id: int) -> bool:
+        """离队：仅队长离队或队伍不足 2 人时解散（原版 DelGroupMember，
+        ObjBase.pas:6045-6069）。旧实现无论谁离队都把**所有**成员的索引
+        pop 掉，队友下次 partyInfo 直接变空/只剩自己，表现为「自动退队」。
+        """
         party = self.parties.pop(player_id, None)
         if party is None:
             return False
+        leader_before = party.leader_id()   # member_ids[0]，删人前记录
         if player_id in party.member_ids:
             party.member_ids.remove(player_id)
-        for pid in party.member_ids:
-            self.parties.pop(pid, None)
+        if player_id == leader_before or len(party.member_ids) < 2:
+            for pid in party.member_ids:
+                self.parties.pop(pid, None)
+            party.member_ids.clear()
         return True
+
+    def broadcast_party_leave(self, party, former_ids, leaver_name: str) -> None:
+        """离队后统一刷新：仍在队的成员收系统消息 + 新快照；
+        随队伍解散的人（含主动退队者自己）收空快照，前端才会清掉队伍面板。
+        former_ids 必须是 leave_party() 之前的 member_ids 快照。
+        """
+        from .world import Player  # 延迟导入，避免循环
+        empty = {"type": "partyInfo", "leaderId": -1, "members": []}
+        still_grouped = False
+        for pid in former_ids:
+            a = self.actor(pid)
+            if not isinstance(a, Player) or a.session is None:
+                continue
+            if self.party_of(pid) is None:
+                a.session.send_json(empty)
+            else:
+                still_grouped = True
+                a.session.send_json({"type": "partySys",
+                                     "text": f"{leaver_name} 退出了队伍。"})
+        if still_grouped:
+            self.broadcast_party_info(party)
 
     # ---- tick -----------------------------------------------------------
 

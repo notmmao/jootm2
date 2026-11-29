@@ -70,6 +70,11 @@ DEFAULTS: dict[str, str] = {
     #   autopilot.dcTuning={"balanced":{"base":18,"hpFactor":0.04,"hi":32}}
     # 可改字段：base/hp_ref/hp_factor/ac_factor/potion_bonus/lo/hi（驼峰亦可）。
     "autopilot.dcTuning": "",
+    "autopilot.unbind": "1",           # 在线托管缺药时自动拆药水捆（2026-11-29）
+    # 自动解困：物理卡死传送到安全落点；长时间零进展时最多用 2 张随机/逃脱卷。
+    # escapeScroll=0 可保留物理解困、禁止自动消耗卷轴。
+    "autopilot.rescue": "1",
+    "autopilot.escapeScroll": "1",
     # ---- 周末双倍活动（用户新增功能，全部可配）----
     "weekend.enabled": "1",            # 总开关
     "weekend.expRate": "2.0",          # 击杀经验倍率
@@ -168,6 +173,9 @@ class ServerConfig:
     autopilot_bag_full_stop: int = 0
     # 动态 DC 线系数覆盖：{preset: {base, hp_ref/hpFactor, ...}}，空=用代码默认。
     autopilot_dc_tuning: dict = field(default_factory=dict)
+    autopilot_unbind: int = 1          # 在线托管缺药时自动拆药水捆
+    autopilot_rescue: int = 1          # 在线托管自动解困总开关
+    autopilot_escape_scroll: int = 1   # 零进展时允许用随机/逃脱卷脱身
     # ---- 周末双倍活动 ----
     weekend_enabled: int = 1
     weekend_exp_rate: float = 2.0
@@ -355,6 +363,9 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         pk_decay_interval_ms=max(1, as_int("pk.decayIntervalSec", None, None, 15)) * 1000,
         autopilot_bag_full_stop=as_int("autopilot.bagFullStop", None, None, 0),
         autopilot_dc_tuning=_dc_tuning(),
+        autopilot_unbind=max(0, as_int("autopilot.unbind", None, None, 1)),
+        autopilot_rescue=max(0, as_int("autopilot.rescue", None, None, 1)),
+        autopilot_escape_scroll=max(0, as_int("autopilot.escapeScroll", None, None, 1)),
         weekend_enabled=max(0, as_int("weekend.enabled", None, None, 1)),
         weekend_exp_rate=max(0.0, as_float("weekend.expRate", None, None, 2.0)),
         weekend_drop_rate=max(0.0, as_float("weekend.dropRate", None, None, 2.0)),

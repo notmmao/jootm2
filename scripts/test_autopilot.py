@@ -401,6 +401,49 @@ def main() -> int:
         tgt_old = pilot7._choose_target(w7, p7, cfg_old, route7, _now_ms())
         check("低 dc_cap 仍会过滤黑野猪", tgt_old is None,
               f"tgt={getattr(tgt_old, 'name', None)}")
+
+        # === 16. 残血怪补刀优先（2026-11-29 用户反馈）====================
+        print("\n=== 16. 残血怪补刀优先 ===")
+        p8 = login(srv, FakeSession(), "FocusTest8")
+        w8 = srv.world
+        clear_monsters(srv, p8)
+        p8.level = 20
+        p8.recompute(w8)
+        p8.hp = p8.max_hp
+        pilot8 = AutoPilot(srv.autopilot, p8.id, preset="balanced")
+        cfg8 = pilot8.adjust_cfg(PRESETS["balanced"])
+        route8 = _route_for(20)
+        # 残血怪在 4 格、满血怪在 2 格且都锁着我：旧评分只看经验/距离/仇恨，
+        # 必然选满血怪；现在应按掉血比例加权先补刀。
+        wounded8 = spawn(srv, p8, 4, 0, hp=5, name="稻草人")
+        full8 = spawn(srv, p8, 2, 0, hp=30, name="稻草人")
+        wounded8.target_id = p8.id
+        full8.target_id = p8.id
+        tgt8 = pilot8._choose_target(w8, p8, cfg8, route8, _now_ms())
+        check("残血目标压过更近的满血怪",
+              tgt8 is not None and tgt8.id == wounded8.id,
+              f"wounded={wounded8.id} full={full8.id} tgt={getattr(tgt8, 'id', None)}")
+        # 模拟已经打过它：补刀锁生效时，即使 600ms 缓存过期也不换手
+        pilot8.target_id = wounded8.id
+        pilot8.focus_id = wounded8.id
+        pilot8.focus_until = _now_ms() + 6000
+        pilot8.last_scan_at = 0
+        tgt8b = pilot8._choose_target(w8, p8, cfg8, route8, _now_ms())
+        check("缓存过期后仍锁住残血目标",
+              tgt8b is not None and tgt8b.id == wounded8.id,
+              f"tgt={getattr(tgt8b, 'id', None)}")
+        # 目标死了就解锁，转而打后面的怪
+        wounded8.alive = False
+        tgt8c = pilot8._choose_target(w8, p8, cfg8, route8, _now_ms())
+        check("目标死亡后改打满血怪",
+              tgt8c is not None and tgt8c.id == full8.id,
+              f"tgt={getattr(tgt8c, 'id', None)}")
+        # 不可达拉黑也要解除补刀锁（否则会抱着墙后的残血怪空转）
+        pilot8.focus_id = full8.id
+        pilot8.focus_until = _now_ms() + 6000
+        pilot8._give_up_target(("monster", full8.id), _now_ms())
+        check("拉黑目标时解除补刀锁",
+              pilot8.focus_id == 0 and pilot8.focus_until == 0)
     finally:
         db.close()
         for suffix in ("", "-wal", "-shm"):

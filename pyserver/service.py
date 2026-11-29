@@ -261,8 +261,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         # 社交会话清理：退队并通知队友、取消交易并退还双方物品/金币，
         # 否则对方窗口卡死、交易栏物品随断线凭空消失。
         party = self.world.party_of(p.id)
+        former = list(party.member_ids) if party is not None else []
         if self.world.leave_party(p.id) and party is not None:
-            self.world.broadcast_party_info(party)
+            self.world.broadcast_party_leave(party, former, p.name)
         self.world.party_invites.pop(p.id, None)
         self.world.trade_requests.pop(p.id, None)
         trade = self.world.trades.get(p.id)
@@ -746,11 +747,13 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         pos = w._free_near(dmap, w.start_x, w.start_y, 5) or (w.start_x, w.start_y)
         return dmap.name, pos[0], pos[1]
 
-    def _rescue_online(self, target, map_name: str, x: int, y: int) -> None:
+    def _rescue_online(self, target, map_name: str, x: int, y: int,
+                       label: str = "[GM]") -> None:
         """在线角色解卡：SpaceMove 传送 + 快照 + 广播 + 通知 + 立即落库。
 
         立即 persist 是必要的：否则旧坐标留在内存，下次定时存档会把解卡结果
-        覆盖回去（角色又被存进卡死地图）。
+        覆盖回去（角色又被存进卡死地图）。``label`` 让托管自动解困复用同一
+        条安全落点链路，但不冒充 GM 手动操作。
         """
         w = self.world
         if w.space_move(target, map_name, x, y) is None:
@@ -759,7 +762,7 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             target.session.send_json(w.map_snapshot(target, "changeMap"))
         w.broadcast_entity_add(target)
         w.space_move_show(target)
-        w.send_system(target, f"[GM] 你已被解救，传送到 {map_name}({x},{y})。")
+        w.send_system(target, f"{label} 你已被解救，传送到 {map_name}({x},{y})。")
         self.persist(target)
 
     def _is_stuck(self, map_name: str, x: int, y: int) -> str | None:

@@ -211,15 +211,11 @@ class SocialHandlers:
             return
         w = self.world
         party = w.party_of(p.id)
+        former = list(party.member_ids) if party is not None else []
         ok = w.leave_party(p.id)
         w.send_system(p, "你退出了队伍。" if ok else "你不在队伍中。")
         if ok and party is not None:
-            w.broadcast_party_info(party)
-            for pid in party.member_ids:
-                a = w.actor(pid)
-                if isinstance(a, Player) and a.session is not None:
-                    a.session.send_json({"type": "partySys",
-                                         "text": f"{p.name} 退出了队伍。"})
+            w.broadcast_party_leave(party, former, p.name)
 
     def _party_info(self, session, msg: dict) -> None:
         p = self.find_by_session(session)

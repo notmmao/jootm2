@@ -4,7 +4,8 @@
 验证点：
 - 头顶气泡：收到 chat 后说话者实体带 _sayText/_sayUntil；渲染 snap 含 say 字段。
 - 密语：收到 whisper 在聊天板显示「[密语] ...」，特殊着色；不弹头顶气泡。
-- 在线列表：HUD「在线玩家」按钮开窗并发 onlineList；收到后显示名字/等级/地图。
+- 在线列表：HUD「在线玩家」按钮开窗并发 onlineList；收到后显示名字/等级/地图，
+  每行带「邀请组队」按钮（发 partyInvite，自己那行不显示，防连点，平板加大热区）。
 - 查看装备：收到 userState 弹装备窗，13 槽按 slot 显示物品 tooltip。
 
 用法：D:/Python39/python.exe scripts/test_multiplayer_ui.py
@@ -139,7 +140,9 @@ def main() -> int:
             check("在线玩家按钮存在且可点", opened)
             page.wait_for_timeout(120)
             check("点击发 onlineList", any(x["t"] == "onlineList" for x in sent()))
+            self_name = page.evaluate("window.__sceneManager.current.self.name")
             emit("onlineList", {"type": "onlineList", "players": [
+                {"name": self_name, "level": 50, "job": 0, "map": "比奇省"},
                 {"name": "老大", "level": 40, "job": 0, "map": "比奇省"},
                 {"name": "老二", "level": 25, "job": 1, "map": "沃玛森林"},
                 {"name": "老三", "level": 9, "job": 2, "map": "新手村"},
@@ -149,6 +152,71 @@ def main() -> int:
             check("在线列表显示名字/等级/地图", "老大" in body and "Lv.40" in body
                   and "比奇省" in body, body[-160:])
             check("显示职业", "战士" in body and "法师" in body)
+            # 每行邀请组队按钮（自己那行不显示；复用 partyInvite 协议）
+            check("其他玩家行有邀请按钮", page.evaluate("""() => {
+                const rows = [...window.__sceneManager.current.tradePartyUI._onlineListEl.children];
+                return rows.length === 4
+                    && rows.filter(r => [...r.children].some(c => c.textContent === '邀请')).length === 3;
+            }"""))
+            invited = page.evaluate("""() => {
+                const rows = [...window.__sceneManager.current.tradePartyUI._onlineListEl.children];
+                const row = rows.find(r => r.textContent.includes('老二'));
+                const btn = [...row.children].find(c => c.textContent === '邀请');
+                window.__sent.length = 0;
+                btn.click(); btn.click();
+                return {sent: window.__sent.slice(), label: btn.textContent};
+            }""")
+            check("邀请按钮发 partyInvite 且带目标名",
+                  any(x["t"] == "partyInvite" and x["m"].get("name") == "老二"
+                      for x in invited["sent"]), str(invited["sent"]))
+            check("连点只发一次并变成已邀请",
+                  len(invited["sent"]) == 1 and invited["label"] == "已邀请",
+                  str(invited))
+            check("自己那行不显示邀请按钮", page.evaluate("""(selfName) => {
+                const rows = [...window.__sceneManager.current.tradePartyUI._onlineListEl.children];
+                const me = rows.find(r => r.textContent.includes(selfName));
+                return !!me && ![...me.children].some(c => c.title && c.title.includes('加入队伍'));
+            }""", self_name))
+            check("邀请按钮不越出列表右边界", page.evaluate("""() => {
+                const list = window.__sceneManager.current.tradePartyUI._onlineListEl;
+                const lr = list.getBoundingClientRect();
+                const bs = [...list.querySelectorAll('div')]
+                    .filter(c => c.title && c.title.includes('加入队伍'));
+                return bs.length === 3 && bs.every(b => {
+                    const r = b.getBoundingClientRect();
+                    return r.left >= lr.left - 1 && r.right <= lr.right + 1;
+                });
+            }"""))
+
+            # 平板触屏（?touch=1）：行高与按钮热区放大，且仍不越界
+            tp = browser.new_page(viewport={"width": 1024, "height": 768},
+                                  has_touch=True, is_mobile=True)
+            tp.goto(base + "/?touch=1", wait_until="domcontentloaded", timeout=30000)
+            tp.wait_for_timeout(300)
+            touch_layout = tp.evaluate("""async () => {
+                const mod = await import('/ui/TradePartyUI.mjs');
+                const host = document.createElement('div');
+                host.style.cssText = 'position:absolute;left:0;top:0;width:800px;height:600px;';
+                document.body.appendChild(host);
+                const ui = new mod.TradePartyUI({container: host, conn: {send(){}},
+                    libUrl: async () => null, scene: {self: {name: '我'}}});
+                ui.toggleOnlineList();
+                ui.handleMessage('onlineList', {players: [
+                    {name:'我', level:9, job:0, map:'D001'},
+                    {name:'别人', level:20, job:0, map:'比奇省'}]});
+                const rows = [...ui._onlineListEl.children];
+                const btn = [...rows[1].children].find(c => c.title && c.title.includes('加入队伍'));
+                const lr = ui._onlineListEl.getBoundingClientRect();
+                const br = btn.getBoundingClientRect();
+                const out = {rowH: rows[0].style.height, btnH: btn.style.height,
+                             inside: br.left >= lr.left - 1 && br.right <= lr.right + 1};
+                ui.destroy(); host.remove();
+                return out;
+            }""")
+            check("平板触屏行高/按钮加大且不越界",
+                  touch_layout["rowH"] == "30px" and touch_layout["btnH"] == "24px"
+                  and touch_layout["inside"], str(touch_layout))
+            tp.close()
 
             print("\n[4] 查看装备：userState 弹窗 + 13 槽 tooltip")
             emit("userState", {"type": "userState", "id": 77, "name": "富有的玩家",

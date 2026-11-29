@@ -13,7 +13,7 @@ import * as A from './actorData.mjs';
 // 只有 SM_NOWDEATH（自己死，:1044-1050 / :2759-2765）才播完整动画。
 // 没有 death→die 映射时，_action='death' 会走 `|| 'stand'` 回退成站立帧，
 // 就是「人被打死后仍站着」的根因。
-const PLAYER_SEG = { stand: 'stand', walk: 'walk', run: 'run', rush: 'run', attack: 'hit', spell: 'spell', struck: 'struck', die: 'die', death: 'die', sitdown: 'sitdown' };
+const PLAYER_SEG = { stand: 'stand', walk: 'walk', run: 'run', rush: 'run', attack: 'hit', heavyHit: 'heavyHit', spell: 'spell', struck: 'struck', die: 'die', death: 'die', sitdown: 'sitdown' };
 const MON_SEG = { stand: 'stand', walk: 'walk', attack: 'attack', struck: 'struck', die: 'die', death: 'death', digup: 'death', alive: 'death' };
 
 export class ActorSprite {
@@ -121,8 +121,9 @@ export class ActorSprite {
         // （ActDeath.start + dir*(frame+skip) 起，ftime 同 ActDeath），播完回 stand。
         // alive（SM_ALIVE 复活）：AxeMon.pas:424 同样播 ActDeath 段（按方向取段），
         // m_boDeath/m_boSkeleton := FALSE 后播完回 stand，即「躺尸抖一下站起来」。
-        if (action === 'attack' || action === 'spell' || action === 'struck'
-            || action === 'sitdown' || action === 'digup' || action === 'alive') {
+        if (action === 'attack' || action === 'heavyHit' || action === 'spell'
+            || action === 'struck' || action === 'sitdown'
+            || action === 'digup' || action === 'alive') {
             const seg = segs[segKey] || segs.stand;
             const af = A.actionFrames(0, seg, dir);
             if (af.ftime > 0 && (now - at) > af.count * af.ftime) {
