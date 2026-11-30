@@ -725,10 +725,11 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **已知边界**：长途轮单状态超时 15 分钟（`SUPPLY_STATE_TIMEOUT_MS`，状态切换即重置），跨 1000×800 大图门链另有每段门计时，不受影响；背包修理候选仍含技能书（stdMode 4 报「无商人能修」，无害噪音，另行处理）。
 - **状态**：未部署。部署后线上才会：测试1 类场景自动进城修武器；且 §225 的耐久采样/修理事件同步生效。
 
-## §226 尸王殿隐形陷阱修复：NEEDHOLE 洞门 + NORECONNECT + 0.25 倍密度（2026-11-30，未提交/未部署）
+## §227 尸王殿隐形陷阱修复：NEEDHOLE 洞门 + NORECONNECT + 0.25 倍密度（2026-11-30，未部署）
 - **用户诉求**：在比奇矿区「莫名其妙被传进尸王殿秒杀」。要求对比原版整理机制报告、核对实现出入、给优化方向；随后批准「A+B 动手 + C 用配置把 Q004 密度改成 0.25（对齐沃玛大殿 D024）」，并要求改密度前后用 GM 账号进殿截图对比。
 - **根因（取证）**：原版 `[Q004 尸王殿] NEEDHOLE NORECALL NORECONNECT(D406)`（MapInfo.txt:1535），6 张 MINE 图各 4 格暗门→Q004(14,14)；但 ObjBase.pas:20237 规定 NEEDHOLE 门**只在脚下格有 ET_DIGOUTZOMBI 事件时放行**——洞由 race95（僵尸2/僵尸20/石墓尸王）出土时在自身格产生（ObjMon.pas:1214 `TEvent(…, 5*60*1000)`，5 分钟），原版客户端对该格常驻画洞（clEvent.pas:102-105）。本服 `gate_at` 只比坐标不查标志 → 24 格隐形门**永久必触发**；且 NORECONNECT 未实现，殿内掉线重登原地在殿里（比原版更糟）。殿内 31 只尸王（MonGen 2434-2436）正压落点。详见 `docs/SHIWANGDIAN_ENTRY_RESEARCH.md`（机制/出入/方案全量取证）。
 - **改动**：① `world.py`：`HOLE_DIGUP_MS=5min`、`hole_state[(map,x,y)→到期ms]`、race95 出土写洞、`map_flags_of`/`hole_at`/`gate_open`（NEEDHOLE 无洞=踩了等于没踩；GM 免检为调试约定，原版无）、`noreconnect_target`、tick `_expire_holes`。② `service.py`：`_move` 过门前查 `gate_open`，经 NEEDHOLE 门入殿发「地面塌陷，你掉进了尸王殿！可用回城卷/随机传送卷离开。」；`_do_enter` 登录图带 NORECONNECT(x) → `random_walk_pos` 改投 x + 「你离开了尸王殿，出现在南部矿区。」（死亡回城分支优先）。③ `config/server.properties`：`world.spawnRates` 加 `"Q004":0.25`（尸王2 28→7、尸王/尸王3 保底 1，观感对齐 D024=0.25；gamedata 零改动）。④ 新增 `scripts/test_hole_gate.py`；报告 `docs/SHIWANGDIAN_ENTRY_RESEARCH.md`。前端零改动。
 - **验证**：离线 hole_gate 15 PASS、test_pyserver 132、spawn_rate 13、autopilot 51、tick 189/1（洞蛆1 尾随空格项**既有失败**，stash 前后复跑一致）；实机 E2E（`data/shiwang_e2e.py`，进程内服务+真实 WS、非 GM 号）**17 PASS/0 FAIL**：无洞踩门不传送→门格埋僵尸2 出土 digUp→hole_state 300s→怪被清洞仍留→再踩传送 Q004(14,14)+塌陷消息→殿内存活断线落库 Q004→重登随机落 D406+改投提示；smoke_ws --live 8101 全通、test_pyserver --live 139；test_all_messages 96/3 与旧代码 8080 完全同项（修炼点×3+消息清单 4 项，**既有**，未触碰）。截图 `data/shiwang_shots/Q004_before.png`（31 只挤满殿）vs `Q004_after.png`（≈9 只，HUD 可见怪数 31→9），参照 `D024_before.png`；after 图聊天框还实录了 D024→D023 的 NORECONNECT 消息（同类秘境一并受益）。
 - **坑与注意**：矿区怪会随机站上门格挡住走位（E2E 需先清门格周边游荡怪，属环境噪声非机制）；GM 号 lv40 在满密度殿内 ~3s 阵亡，死亡遮罩毁截图（探针实例用「怪不索敌 GM」monkey-patch，仅 data/ 脚本，不进仓库）；`_do_enter` 里 NORECONNECT 改投发生在死亡回城判定**之前**，死亡态存档仍按原版回 home。test_all_messages 的消息清单落后 4 类（afk/onlineList/queryUserState/tokenLogin）待后续补齐。
-- **状态**：未提交（工作区另有并行 Agent 的 afk 改动，提交时只圈本次文件）、未部署；本地 8080 旧进程未动，线上等用户实测后另行指令。
+- **编号说明**：本节原也标 §226，与并行 Agent 的「补给死角」节撞号；其文档提交 `1015d15` 把本节文字一并带入 HEAD，故本节改号为 §227，代码与报告在本次提交落地。
+- **状态**：已提交、未部署；本地 8080 旧进程未动（用户未授权重启），线上等用户实测后另行指令。

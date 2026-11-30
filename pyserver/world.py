@@ -53,6 +53,10 @@ BIGMAP_EXTRA_ENTRIES: frozenset[str] = frozenset({"D710", "0157"})
 # 标注里隐去（原版大地图本无门点标注，这是本项目增强，遵从产品决策）。
 BIGMAP_HIDE_ENTRIES: frozenset[str] = frozenset({"D701"})
 
+# 僵尸出土「洞」的存续毫秒数——原版 TDigOutZombi.sub_4AA8DC（ObjMon.pas:1214）
+# TEvent.Create(..., ET_DIGOUTZOMBI, 5*60*1000)，5 分钟到点消失。
+HOLE_DIGUP_MS = 5 * 60_000
+
 
 def _dedup_gate_marks(gates: list[Gate], titles: dict[str, str]) -> list[dict]:
     """每个目标图只发一个大地图标注，避免文字标签重复/重叠。
@@ -1412,6 +1416,10 @@ class GameWorld(WorldExtra):
         # 键 (地图, x, y) → [EventParam(1..5), 到期 tick]。命中时新建或 +1，
         # 5 分钟无人再挖即消失；前端按本地计时清理，不额外发 hide 消息省带宽。
         self.pile_state: dict[tuple[str, int, int], list] = {}
+        # 僵尸出土洞（原版 g_EventManager 的 ET_DIGOUTZOMBI 事件，ObjMon.pas:1214）：
+        # 键 (地图, x, y) → 到期 tick(ms)。NEEDHOLE 图（尸王殿 Q004）的门只允许
+        # 踩在有洞的格子上通过（ObjBase.pas:20237），洞由 race95 出土时登记。
+        self.hole_state: dict[tuple[str, int, int], int] = {}
         self._id_gen = itertools.count(1)
         # 装备耐久耗尽「爆掉」回调（用户 2026-11-25 要求挂机日志记录）：
         # OfflineAgentManager 注册后，wear 归零清槽时写一条 item_broken 事件。
@@ -1851,6 +1859,48 @@ class GameWorld(WorldExtra):
     def gate_at(self, map_id: str, x: int, y: int) -> Gate | None:
         return next((g for g in self.gates_by_src.get(map_id, ())
                      if g.src_x == x and g.src_y == y), None)
+
+    def map_flags_of(self, map_name: str) -> frozenset[str]:
+        """按 MapInfo 标志集查询（地图 id 磁盘/配置大小写不一，见 __init__ 注释）。"""
+        if not map_name:
+            return frozenset()
+        flags = self.map_flags.get(map_name)
+        if flags:
+            return flags
+        ml = map_name.lower()
+        for k, v in self.map_flags.items():
+            if k.lower() == ml:
+                return v
+        return frozenset()
+
+    def hole_at(self, map_name: str, x: int, y: int, now: int | None = None) -> bool:
+        """格上是否有未过期出土洞（到期顺带清除，原理事件到点移除）。"""
+        until = self.hole_state.get((map_name, x, y), 0)
+        if until <= 0:
+            return False
+        if (now if now is not None else now_ms()) >= until:
+            self.hole_state.pop((map_name, x, y), None)
+            return False
+        return True
+
+    def gate_open(self, p: "Player", gate: Gate, now: int | None = None) -> bool:
+        """踩门可否传送。原版 ObjBase.pas:20237：目标图 NEEDHOLE 时，脚下格必须
+        存在 ET_DIGOUTZOMBI 洞（race95 出土登记，5 分钟），否则踩了等于没踩。
+        GM 放行是本项目调试便利（截图/验证），原版无对应物。"""
+        if "NEEDHOLE" not in self.map_flags_of(gate.dst_map):
+            return True
+        if getattr(p, "is_gm", False):
+            return True
+        return self.hole_at(gate.src_map, p.x, p.y, now)
+
+    def noreconnect_target(self, map_name: str) -> str | None:
+        """NORECONNECT(x) 标志 → x。原版 ObjBase.pas:16607-16608：登录时所在图
+        带该标志则 MapRandomMove 到指定图（尸王殿掉线重登不落殿内，随机落 D406）。"""
+        for f in self.map_flags_of(map_name):
+            if f.startswith("NORECONNECT(") and f.endswith(")"):
+                t = f[len("NORECONNECT("):-1].strip()
+                return t or None
+        return None
 
     def change_map(self, p: Player, dst_map_id: str, x: int, y: int) -> GameMap | None:
         target = self.get_or_load_map(dst_map_id)
@@ -2412,6 +2462,7 @@ class GameWorld(WorldExtra):
         self.tick_extra(now)          # 地面物品过期 + 攻城计时
         self._tick_zilkin_revive(now)  # race 96 复活僵尸（TZilKinZombi.Run）
         self._expire_corpses(now)     # 尸体到点移除（原版 MakeGhost）
+        self._expire_holes(now)       # 出土洞到点消失（原版 g_EventManager 事件过期）
         self._respawn_dead(now)
         if now - self._last_despawn_check >= DESPAWN_CHECK_MS:
             self._last_despawn_check = now
@@ -2708,6 +2759,12 @@ class GameWorld(WorldExtra):
                         self.kill_monster(t, now, None)
         self.combat_state["pending_ranged"] = keep
 
+    def _expire_holes(self, now: int) -> None:
+        """清理到期的出土洞（数量级 = 活跃 race95 出土次数，逐键扫可接受）。"""
+        for k, until in list(self.hole_state.items()):
+            if now >= until:
+                self.hole_state.pop(k, None)
+
     def _expire_corpses(self, now: int) -> None:
         """尸体到 ``corpse_until`` 后移除并广播（原版 ``MakeGhost`` → RM_DISAPPEAR）。
 
@@ -2898,6 +2955,9 @@ class GameWorld(WorldExtra):
                          "x": m.x, "y": m.y, "dir": m.dir},
                         m.x, m.y, SIGHT_RANGE)
                     m.next_move_at = now + 1000   # 原版 m_dwWalkTick := +1000
+                    # 洞开在出土格上（ObjMon.pas:1214 AddEvent，5 分钟）：
+                    # 尸王殿等 NEEDHOLE 门的唯一通行凭证。
+                    self.hole_state[(m.map.name, m.x, m.y)] = now + HOLE_DIGUP_MS
                     break
             return
         if m.chicken_deer:

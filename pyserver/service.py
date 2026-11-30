@@ -464,6 +464,19 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             rec["home_map"] = world.default_map.name
             rec["home_x"], rec["home_y"] = world.start_x, world.start_y
             target_map = world.default_map
+        # 原版 boNORECONNECT（ObjBase.pas:16607-16608）：登录时所在图带
+        # NORECONNECT(x)（尸王殿 Q004→D406）则 MapRandomMove 随机落 x，不原坐标
+        # 还原——防止在往返回程门的秘境里掉线重登「原地等死」。
+        nr_relocated_from: str | None = None
+        nr_map = world.noreconnect_target(rec["map_name"])
+        if nr_map:
+            alt = world.get_or_load_map(nr_map)
+            if alt is not None:
+                nr_relocated_from = world.map_titles.get(
+                    rec["map_name"], rec["map_name"])
+                rec["map_name"] = alt.name
+                rec["x"], rec["y"] = world.random_walk_pos(alt)
+                target_map = alt
 
         # 旧存档的 exp 是累计值，先换算成原版的「本级内经验」再建 Player
         lv, ex = normalize_exp(rec["level"], rec["exp"])
@@ -530,6 +543,11 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         session.send_json(world.map_snapshot(p, "enterGame"))
         world.send_stats(p)
         world.broadcast_entity_add(p)
+        # NORECONNECT 改投提示（若死亡复活分支已把人送回城镇则不再报，地图对不上）。
+        if nr_relocated_from and p.map is target_map:
+            world.send_system(
+                p, f"你离开了{nr_relocated_from}，出现在"
+                   f"{world.map_titles.get(target_map.name, target_map.name)}。")
         # 登录时下发离线修炼的待读报告/通知（重启续挂、结算摘要等）。
         self.afk.on_login(p)
         # 活动状态提示（周末双倍 / 法定节假日双倍经验，各一行，不打扰战斗）。
@@ -574,6 +592,10 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             return
         world.update_sight(p)
         gate = world.gate_at(p.map.name if p.map else "", p.x, p.y)
+        if gate is not None and not world.gate_open(p, gate):
+            # NEEDHOLE 门无洞（尸王殿，ObjBase.pas:20237）：踩了等于没踩，
+            # 洞只能由 race95 僵尸在同一格出土产生（world.hole_state）。
+            return
         if gate is not None:
             # 残影修复（A2）：先确认目标地图能加载，**再**发离场 remove。
             # 旧顺序在 change_map 失败（地图缺失）时人已留下，但周围玩家
@@ -587,6 +609,12 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             if target is not None:
                 session.send_json(world.map_snapshot(p, "changeMap"))
                 world.broadcast_entity_add(p)
+                # B 可读性：原版洞本身是常驻贴图（clEvent ET_DIGOUTZOMBI），
+                # 本服只有一帧出土尘土，用消息补足「发生了什么/怎么离开」。
+                if "NEEDHOLE" in world.map_flags_of(gate.dst_map):
+                    title = world.map_titles.get(gate.dst_map, gate.dst_map)
+                    world.send_system(
+                        p, f"地面塌陷，你掉进了{title}！可用回城卷/随机传送卷离开。")
 
     # ---- 在线托管（一期：策略档开关，无 LLM）----------------------------
     def _autopilot(self, session: Any, msg: dict) -> None:
