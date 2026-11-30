@@ -2401,8 +2401,15 @@ export class PlayScene extends Scene {
                     if (msg.dc !== undefined) e.dc = msg.dc;
                     if (msg.mc !== undefined) e.mc = msg.mc;
                     if (msg.sc !== undefined) e.sc = msg.sc;
-                    if (msg.hit !== undefined) e.hit = msg.hit;     // 准确（装备 AC 字段映射）
-                    if (msg.speed !== undefined) e.speed = msg.speed; // 敏捷（装备 MAC 字段映射）
+                    if (msg.hit !== undefined) e.hit = msg.hit;     // 准确（与战斗判定同源的完整值）
+                    if (msg.speed !== undefined) e.speed = msg.speed; // 敏捷（与战斗判定同源的完整值）
+                    // 原版 SM_SUBABILITY 的五项抗性/恢复（FState.pas:2582-2595）。
+                    // 服务端此前从不下发，面板恒显 +0%；补上后换装/状态药实时刷新。
+                    if (msg.antiMagic !== undefined) e.antiMagic = msg.antiMagic;
+                    if (msg.antiPoison !== undefined) e.antiPoison = msg.antiPoison;
+                    if (msg.poisonRecover !== undefined) e.poisonRecover = msg.poisonRecover;
+                    if (msg.healthRecover !== undefined) e.healthRecover = msg.healthRecover;
+                    if (msg.spellRecover !== undefined) e.spellRecover = msg.spellRecover;
                     // 状态特效：魔法盾 / 隐身 / 中毒 / 定身 / 战士开关
                     if (msg.shield !== undefined) {
                         if (msg.shield && !e._shield) e._shieldAt = Date.now();   // 护盾开启时间（成形动画用）
@@ -5023,7 +5030,7 @@ export class PlayScene extends Scene {
                     + Math.floor(it.durabilityMax / 100) + ' 张';
             }
         } else if ([5, 6, 10, 11, 15, 19, 20, 21, 22, 23, 24, 26, 30, 52, 54].includes(std)) {
-            // 装备：重量 + 持久 + 攻击/魔法/道术/防御/魔御 + 需要等级
+            // 装备：重量 + 持久 + 攻击/魔法/道术 + 特殊属性 + 需要等级
             if (it.weight) line1 += '重量' + it.weight;
             if (it.durabilityMax > 0) {
                 line1 += (line1 ? '  ' : '') + '持久 ' + Math.round(it.durability / 1000) + '/' + Math.round(it.durabilityMax / 1000);
@@ -5041,8 +5048,24 @@ export class PlayScene extends Scene {
             if (it.dc || it.dcMax) line2 += '攻击 ' + (it.dc || 0) + '-' + (it.dcMax || 0) + ' ';
             if (it.mc || it.mcMax) line2 += '魔法 ' + (it.mc || 0) + '-' + (it.mcMax || 0) + ' ';
             if (it.sc || it.scMax) line2 += '道术 ' + (it.sc || 0) + '-' + (it.scMax || 0) + ' ';
-            if (it.ac || it.acMax) line2 += '防御 ' + (it.ac || 0) + '-' + (it.acMax || 0) + ' ';
-            if (it.mac || it.macMax) line2 += '魔御 ' + (it.mac || 0) + '-' + (it.macMax || 0) + ' ';
+            // 原版 FState.pas:3628-3629/3736-3739：武器(5/6)与项链/手镯(20/24)
+            // 的 AC 高字节是「准确」、MAC 高字节是「敏捷度」，不是防御/魔御；
+            // 服务端 instance_json 的 acMax/macMax 正是原版 AC/MAC 高字节。
+            // 旧实现一律显示成「防御 0-2」，于是加准确的武器（破魂/银蛇等）
+            // 只看到防御区间、看不到「准确+N」（2026-11-30 用户反馈）。
+            if (std === 5 || std === 6) {
+                if (it.acMax > 0) line3 += '准确+' + it.acMax + ' ';
+                // 武器 MAC 高字节：>10 为加速、<=10 为减速（FState.pas:3630-3635）
+                if (it.macMax > 10) line3 += '攻击速度+' + (it.macMax - 10) + ' ';
+                else if (it.macMax > 0) line3 += '攻击速度-' + it.macMax + ' ';
+            } else if (std === 20 || std === 24) {
+                if (it.acMax > 0) line2 += '准确+' + it.acMax + ' ';
+                if (it.macMax > 0) line2 += '敏捷度+' + it.macMax + ' ';
+            } else {
+                // 其余类型 AC/MAC 仍是防御/魔御
+                if (it.ac || it.acMax) line2 += '防御 ' + (it.ac || 0) + '-' + (it.acMax || 0) + ' ';
+                if (it.mac || it.macMax) line2 += '魔御 ' + (it.mac || 0) + '-' + (it.macMax || 0) + ' ';
+            }
             if (it.needLevel) line3 += '需要等级 ' + it.needLevel;
         } else {
             // 其他（食物 std=40 等）：只显示重量

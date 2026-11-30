@@ -795,6 +795,12 @@ class Player(Actor):
         self.super_strength_ring = False
         self.hset_weight_pair = False
         pset, hset, yset = [False] * 3, [False] * 3, [False] * 3
+        # 吸血套（虹魔套）三件套：shape 136/137/138 = 戒指/手镯/项链
+        # （ObjBase.pas:74-76 RING/BRACELET/NECKLACE_OF_SUCKHEALTH）；
+        # 原版 :4687-4688 三件齐 → AddAbil.HIT + 2（准确 +2）。
+        # 注意与「记忆套」区分：记忆套 shape 122-125 是 cghi[0..3]（天地合一），
+        # 原版不加准确，本项目 time_recall 已实现其传送功能，不动。
+        suck_ring = suck_bracelet = suck_necklace = False
         hp_add = mp_add = 0
 
         for slot, it in enumerate(self.equipment):
@@ -855,6 +861,13 @@ class Player(Actor):
                 self.mana_to_health += t.aniCount
             if shape in SHAPE_SUCK_HEALTH:
                 self.suck_health_rate += t.aniCount
+                # 三件套准确 +2 的判定槽位（ObjBase.pas:74-76 的 shape 编号）
+                if shape == 136:
+                    suck_ring = True
+                elif shape == 137:
+                    suck_bracelet = True
+                elif shape == 138:
+                    suck_necklace = True
             if shape == SHAPE_SUPER_STRENGTH_RING:
                 self.super_strength_ring = True
             for shapes, flags in ((PSET_SHAPES, pset), (HSET_SHAPES, hset),
@@ -877,10 +890,18 @@ class Player(Actor):
         self.luck = max(-10, min(10, c["luck"] + oil - c["unluck"]))
 
         if pset[1] and pset[2]:
-            c["hit"] += 1
+            # 原版 ObjBase.pas:4713-4717：战士套装(圣战)手镯+戒指 → HitSpeed +1
+            # （攻击速度），不是准确 +1。旧实现误写成 c["hit"] += 1，把攻速加成
+            # 塞进了命中；按原版口径改回 hitSpeed。
+            c["hitSpeed"] += 1
             if pset[0]:
                 c["dcMin"] += 1
                 c["dcMax"] += 3
+        if suck_ring and suck_bracelet and suck_necklace:
+            # 原版 ObjBase.pas:4687-4688：吸血套(虹魔)戒指+手镯+项链 → HIT +2。
+            # 上一轮分析报告把这条 +2 误标成「记忆套」，实际记忆套是 shape 122-125
+            # 的 cghi 标志（天地合一），不加准确；此处按原版挂回吸血套。
+            c["hit"] += 2
         if hset[1] and hset[2]:
             # 记忆套 手镯+戒指：负重上限 +20、 wear 上限 +5（ObjBase.pas:4739-4741）
             self.hset_weight_pair = True
@@ -1071,7 +1092,6 @@ class Player(Actor):
         return r
 
     def to_player_json(self, world: "GameWorld") -> dict:
-        c = self.combat
         return {
             "id": self.id, "name": self.name, "type": "player",
             "sex": self.sex, "hair": self.hair, "job": self.job,
@@ -1092,7 +1112,21 @@ class Player(Actor):
             "maxWeight": self.max_weight,
             "wearWeight": self.wear_weight(world), "maxWearWeight": self.max_wear_weight(),
             "handWeight": self.hand_weight(world), "maxHandWeight": self.max_hand_weight(),
-            "hit": c.get("hit", 0), "speed": c.get("speed", 0),
+            # 原版 SM_SUBABILITY 下发的 AccuracyPoint/SpeedPoint = 基础 + 装备 + 技能，
+            # 界面「精确度/敏捷度」与战斗掷骰共用同一个值（ObjBase.pas:12362/5253）。
+            # 这里必须发 hit_point()/speed_point()（与 melee_hit 同源），不能发
+            # combat["hit"]（只有装备加值）——否则面板显示 2、实战命中却是 16。
+            "hit": hit_point(self), "speed": speed_point(self),
+            # 原版 SM_SUBABILITY（ObjBase.pas:12362）另带 AntiMagic/AntiPoison/
+            # PoisonRecover/HealthRecover/SpellRecover 五项，FState.pas:2582-2595
+            # 界面按 ×10% 显示。此前 recompute 算了这五项、前端面板也读了，但
+            # 服务端两处下发都没有它们 → 面板五项恒显 +0%（穿虎齿项链的魔躲
+            # 也看不到）。与 hit/speed 同口径：把 combat 里的值下发。
+            "antiMagic": self.combat.get("antiMagic", 0),
+            "antiPoison": self.combat.get("antiPoison", 0),
+            "poisonRecover": self.combat.get("poisonRecover", 0),
+            "healthRecover": self.combat.get("healthRecover", 0),
+            "spellRecover": self.combat.get("spellRecover", 0),
             "skills": self.skills_json(world), "items": self.items_json(world),
             "quickSlots": [v if v else 0 for v in self.quick_slots[:6]],
         }
@@ -2029,7 +2063,15 @@ class GameWorld(WorldExtra):
                      dc=f"{c.get('dcMin', 0)}-{c.get('dcMax', 0)}",
                      mc=f"{c.get('mcMin', 0)}-{c.get('mcMax', 0)}",
                      sc=f"{c.get('scMin', 0)}-{c.get('scMax', 0)}",
-                     hit=c.get("hit", 0), speed=c.get("speed", 0))
+                     # 与 to_player_json 同口径：发完整命中/敏捷点（基础+装备+技能），
+                     # 与 melee_hit 判定同源，避免「面板 2 / 实战 16」的割裂。
+                     hit=hit_point(a), speed=speed_point(a),
+                     # 原版 SM_SUBABILITY 的五项抗性/恢复：换装、吃状态药后 F10
+                     # 第二页要实时刷新，不能只靠登录时的 to_player_json 快照。
+                     antiMagic=c.get("antiMagic", 0), antiPoison=c.get("antiPoison", 0),
+                     poisonRecover=c.get("poisonRecover", 0),
+                     healthRecover=c.get("healthRecover", 0),
+                     spellRecover=c.get("spellRecover", 0))
         o["poison"] = getattr(a, "poison_ticks", 0) > 0
         o["poisonArmor"] = getattr(a, "poison_armor_until", 0) > now
         if isinstance(a, Monster):

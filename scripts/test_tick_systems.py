@@ -150,17 +150,42 @@ def test_recompute(w, p):
     check("recompute 重置特殊属性（不会残留）",
           p.mana_to_health == 0 and not p.revival_ring)
 
-    # 战士三件套 153/154/155：命中 +1，DC 上限 +3
+    # 战士三件套 153/154/155：原版 ObjBase.pas:4713-4717
+    #   手镯+戒指(154/155) → HitSpeed +1（攻击速度，非命中）
+    #   再戴项链(153)        → DC 上限 +1-3
+    # 旧实现误把 HitSpeed +1 写成命中 +1，2026-11-30 按原版改回。
     p.equipment = [None] * 13
     equip(p, weapon, 1)
     p.recompute(w)
-    plain_dc, plain_hit = p.combat["dcMax"], p.combat["hit"]
+    plain_dc, plain_hit, plain_speed = p.combat["dcMax"], p.combat["hit"], p.combat["hitSpeed"]
     for i, shape in enumerate((153, 154, 155)):
         equip(p, add_template(w, stdMode=22, shape=shape), 3 + i)
     p.recompute(w)
     check("战士套装 DC 上限 +3", p.combat["dcMax"] == plain_dc + 3,
           f"{plain_dc} -> {p.combat['dcMax']}")
-    check("战士套装命中 +1", p.combat["hit"] == plain_hit + 1,
+    check("战士套装攻击速度 +1（原版 HitSpeed，非命中）",
+          p.combat["hitSpeed"] == plain_speed + 1,
+          f"{plain_speed} -> {p.combat['hitSpeed']}")
+    check("战士套装不加命中（旧实现误加命中已修正）",
+          p.combat["hit"] == plain_hit,
+          f"{plain_hit} -> {p.combat['hit']}")
+
+    # 吸血套（虹魔）戒指136+手镯137+项链138：原版 ObjBase.pas:4687-4688
+    # 三件齐 → AddAbil.HIT +2（准确 +2）。注意不是记忆套（shape 122-125）。
+    p.equipment = [None] * 13
+    equip(p, weapon, 1)
+    p.recompute(w)
+    plain_hit = p.combat["hit"]
+    equip(p, add_template(w, stdMode=22, shape=136), 7)   # 戒指
+    equip(p, add_template(w, stdMode=24, shape=137), 6)   # 手镯
+    equip(p, add_template(w, stdMode=19, shape=138), 3)   # 项链
+    p.recompute(w)
+    check("吸血套三件齐 → 命中 +2（原版 HIT+2）",
+          p.combat["hit"] == plain_hit + 2,
+          f"{plain_hit} -> {p.combat['hit']}")
+    p.equipment[3] = None                                  # 拆项链 → 加成消失
+    p.recompute(w)
+    check("吸血套缺一件 → 命中加成消失", p.combat["hit"] == plain_hit,
           f"{plain_hit} -> {p.combat['hit']}")
 
     # 负重上限加成（ObjBase.pas:4739-4741 / :4868-4871）
