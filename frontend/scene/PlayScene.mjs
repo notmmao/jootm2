@@ -2701,6 +2701,13 @@ export class PlayScene extends Scene {
                 const vfx = MAGIC_VFX[msg.magicId];
                 const tx = msg.targetX ?? (c ? c.x : 0);
                 const ty = msg.targetY ?? (c ? c.y : 0);
+                // 施法发动音效（Actor.pas:2605-2608）：弹道魔法播发射音(+1)，
+                // 定点/无弹道魔法播爆炸音(+2)。bofly=TRUE ⇔ EffectType ∈
+                // {mtFly1, mtExploBujauk8, mtBujaukGroundEffect9}（PlayScn.pas:1531/1703/1713），
+                // 恰好等价于 MAGIC_VFX 的 fly 系；雷电术 11 走后者 → 10112 雷声。
+                // 音效跟视觉同步：施法动作排队时（上面 __deferred 分支）不会走到这里。
+                if (vfx && vfx.fly) sound.magicFire(msg.magicId);
+                else sound.magicExplode(msg.magicId);
                 if (vfx && vfx.fly && c) {
                     // 服务端已算好符纸飞行终点（撞高墙时中断在墙前，targetX/Y=中断点）；
                     // blocked 表示撞墙：符纸停在墙前消失，不转命中爆炸
@@ -2710,6 +2717,7 @@ export class PlayScene extends Scene {
                         sx: c.x, sy: c.y,
                         x: tx, y: ty,
                         hit: msg.blocked ? null : (vfx.hit || null),
+                        magicId: msg.magicId,
                         dir16: this._dir16From(c.x, c.y, tx, ty),   // 灵魂火符等按飞行方向选帧
                     });
                 } else if (vfx && vfx.firegun && c) {
@@ -6491,7 +6499,12 @@ export class PlayScene extends Scene {
                 const dirOffset = def.dirStride ? (fx.dir16 || 0) * def.dirStride : 0;
                 this._drawFx(ctx, def, dirOffset + Math.floor(elapsed / (def.ft || 80)) % def.frames, cx, cy);
                 if (p >= 1) {
-                    if (fx.hit) this._spawnFx({ kind: 'hit', fx: fx.hit, x: fx.x, y: fx.y });
+                    if (fx.hit) {
+                        this._spawnFx({ kind: 'hit', fx: fx.hit, x: fx.x, y: fx.y });
+                        // 弹道命中瞬间播爆炸音（原版 magiceff.pas:822/1369
+                        // PlaySound(m_nMagicExplosionSound)）；撞墙 blocked 时 fx.hit 为空不播。
+                        if (fx.magicId != null) sound.magicExplode(fx.magicId);
+                    }
                     continue;   // 飞行结束，转为命中
                 }
                 survivors.push(fx);

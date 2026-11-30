@@ -682,15 +682,48 @@ class SoundManager {
         return this._entType.get(id) === 'player' || id === this.selfId;
     }
 
-    /** 技能起手音：Actor.pas:2319 `m_nMagicStartSound = 10000 + MagicSerial*10`。 */
+    /**
+     * 技能起手音：Actor.pas:2319 `m_nMagicStartSound = 10000 + MagicSerial*10`，
+     * SM_SPELL 到达时播（Actor.pas:2405-2408）。资源缺该音 → 静默（原版 PlaySound
+     * 对不存在编号就是跳过）；旧实现缺音时拿 118 物品点击音顶替，而本资源包
+     * sound.lst 的 10110/10111（M11-1.wav）文件缺失，雷电术因此听成了点击声——
+     * 「施法音效不对」的根因。真正的雷声是爆炸音 10112（M11-2.wav），原版在
+     * 施法发动时机播（见 magicExplode）。
+     */
     _magic(magicId) {
         const id = 10000 + Number(magicId || 0) * 10;
-        if (this.fallback || !this.sounds[String(id)]) {
-            // 资源没收这个魔法音时退回短促点击音，别整段静默。
+        if (this.fallback) {
+            // 索引加载失败模式无从判断编号存在性，退回点击音保底。
             this.play(SFX.itemClick, { gap: 120, key: 'magic' });
             return;
         }
+        if (!this.sounds[String(id)]) return;   // 资源无此起手音 → 静默
         this.play(id, { gap: 120, key: 'magic' });
+    }
+
+    /**
+     * 发射音（弹道出手）：Actor.pas:2320/2605-2606 `m_nMagicFireSound =
+     * 10000 + MagicSerial*10 + 1`。原版 bofly=TRUE 才在施法帧播它
+     * （PlayScn.pas:1531/1703/1713：mtFly / mtExploBujauk / mtBujaukGroundEffect，
+     * 对应我们 MAGIC_VFX 的 fly 系）。由 PlayScene 在 magicFire 特效生成处调用。
+     */
+    magicFire(magicId) { this._magicSlot(magicId, 1); }
+
+    /**
+     * 爆炸音（雷击/命中）：Actor.pas:2321/2607-2608 `m_nMagicExplosionSound =
+     * 10000 + MagicSerial*10 + 2`。原版两个触发点：
+     *   1) 定点法术的施法帧（bofly=FALSE，Actor.pas:2605-2608）——雷电术 11 即
+     *      10112 = M11-2.wav 雷声，治愈/冰咆哮/圣言等都在这条；
+     *   2) 飞行弹道击中目标瞬间（magiceff.pas:822 TMagicEff / :1369
+     *      TBujaukGroundEffect）——火球 10012、灵魂火符 10132 等。
+     */
+    magicExplode(magicId) { this._magicSlot(magicId, 2); }
+
+    _magicSlot(magicId, off) {
+        if (this.fallback) return;   // 兜底模式无索引可判，不出声（起手音已有点击保底）
+        const id = 10000 + Number(magicId || 0) * 10 + off;
+        if (!this.sounds[String(id)]) return;   // 资源无此音 → 静默（同 _monSound 规则）
+        this.play(id, { gap: 120, key: `magic${id}` });
     }
 
     /**

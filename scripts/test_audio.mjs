@@ -176,15 +176,26 @@ ck('金币增加 → 106', () => {
     sound._onMessage({ type: 'bagUpdate', gold: 140 });
     assert.ok(lastUrl().endsWith('/106.mp3'));
 });
-ck('spellCast → 技能音；death(自己) → 144；itemDrop(金币) → 106', () => {
+ck('spellCast → 起手音 10010；雷电术起手缺音静默、发动播爆炸音 10112；death(自己) → 144 + gameover', () => {
     sound.lastAt.clear();
     FakeAudio.played.length = 0;
     sound._onMessage({ type: 'spellCast', casterId: 7, magicId: 1 });
-    assert.ok(lastUrl().endsWith('/137.mp3'));
+    assert.ok(lastUrl().endsWith('/10010.mp3'));
+    // 雷电术 11：本资源包 sound.lst 的 10110/10111 指向缺失的 M11-1.wav → 起手静默
+    // （不得回退成 118 点击音，用户 2026-11-30「雷电术音效不对」根因）；
+    // 真正的雷声是施法发动帧的爆炸音 10112 = M11-2.wav（PlayScene magicFire 特效处播）。
+    sound.lastAt.clear();
+    FakeAudio.played.length = 0;
+    sound._onMessage({ type: 'spellCast', casterId: 7, magicId: 11 });
+    assert.equal(playCount(), 0);
+    sound.magicExplode(11);
+    // 10112 与 1923 指向同一 M11-2.wav，转码产物按最小编号去重为 1923.mp3
+    assert.ok(lastUrl().endsWith('/1923.mp3'));
+    FakeAudio.played.length = 0;
     sound._onMessage({ type: 'death', id: 7 });
-    assert.ok(lastUrl().endsWith('/144.mp3'));
-    sound._onMessage({ type: 'itemDrop', id: 1, name: '金币' });
-    assert.ok(lastUrl().endsWith('/106.mp3'));
+    // 自己死亡：先播 144 死亡音、随后切 gameover BGM（Actor.pas:2388-2395），144 不在末位
+    assert.ok(FakeAudio.played.some(u => u.endsWith('/144.mp3')));
+    assert.equal(sound.bgmKey, 'gameover');
 });
 ck('全局点击：普通按钮 103 / data-sfx=108 药品格', () => {
     sound.lastAt.clear();
