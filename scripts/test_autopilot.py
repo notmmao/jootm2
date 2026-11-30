@@ -444,6 +444,110 @@ def main() -> int:
         pilot8._give_up_target(("monster", full8.id), _now_ms())
         check("拉黑目标时解除补刀锁",
               pilot8.focus_id == 0 and pilot8.focus_until == 0)
+
+        # === 17. 杀怪优先于主动拾取（用户 2026-11-30 反馈 #11）============
+        print("\n=== 17. 杀怪优先于主动拾取 ===")
+        from pyserver.autopilot import KITE_STEP_MS, RUN_INTERVAL_MS
+        p9 = login(srv, FakeSession(), "LootThreat9")
+        w9 = srv.world
+        clear_monsters(srv, p9)
+        for gid in list(w9.ground_items):
+            del w9.ground_items[gid]
+        p9.level = 20
+        p9.recompute(w9)
+        p9.hp = p9.max_hp
+        p9.map_change_at = 0        # 绕开换图短锁，让 _step_to 能真实移动
+        pilot9 = AutoPilot(srv.autopilot, p9.id, preset="balanced")
+        cfg9 = pilot9.adjust_cfg(PRESETS["balanced"])
+        now9 = _now_ms()
+        # 金币在 5 格外，怪在 3 格外逼近中（还没锁定我）——旧口径
+        # _nearby_threat=False 会被金币锁牵走；新口径：视野内能打的怪即威胁。
+        gx, gy = p9.x + 5, p9.y
+        if not (p9.map.can_walk(gx, gy) and not p9.map.occupied(gx, gy)):
+            gx, gy = p9.x + 4, p9.y
+        gold9 = GroundItem(w9.new_id(), None, 90, gx, gy, 0, p9.map)
+        w9.add_ground_item(gold9)
+        m9 = spawn(srv, p9, 0, 3, hp=4000, name="稻草人")   # 高血：3 秒内打不死
+        check("视野内可打怪（未锁定）即算威胁",
+              pilot9._nearby_threat(w9, p9, cfg9, now9))
+        gold_before9 = p9.gold
+        for i in range(30):        # 3 秒：贴身逼近 → 出刀（真实时钟会拦大部分）
+            pilot9._pickup(srv, w9, p9, cfg9, now9 + i * 100)
+            pilot9._fight(srv, w9, p9, cfg9, now9 + i * 100)
+        check("有怪期间不设金币锁", pilot9.loot_id == 0,
+              f"loot_id={pilot9.loot_id}")
+        check("有怪期间金币还在地上",
+              gold9.id in w9.ground_items and p9.gold == gold_before9,
+              f"gold {gold_before9} → {p9.gold}")
+        check("有怪期间锁定战斗目标", pilot9.target_id == m9.id,
+              f"target_id={pilot9.target_id} vs {m9.id}")
+        # 威胁口径细化：dc 超线（打不动）的怪——锁定我仍算威胁；
+        # 既没锁我也不贴身则不挡拾取（否则托管会抱着打不动的怪永远不捡钱）。
+        cfg_nocap = dict(cfg9, dc_cap=0)
+        m9.x, m9.y = p9.x, p9.y + 5     # 拉回 5 格外，排除贴身因素
+        m9.target_id = p9.id
+        check("打不动但锁定我的怪仍是威胁",
+              pilot9._nearby_threat(w9, p9, cfg_nocap, now9 + 9000))
+        m9.target_id = 0
+        check("打不动且未逼近的怪不挡拾取",
+              not pilot9._nearby_threat(w9, p9, cfg_nocap, now9 + 9000))
+        # 清怪后拾取恢复：移除怪 → 下一轮 _fight 重新走向金币并捡起
+        p9.map.remove(m9.id)
+        w9.actors.pop(m9.id, None)
+        for i in range(70):
+            t9 = now9 + 10_000 + i * 100
+            pilot9._pickup(srv, w9, p9, cfg9, t9)
+            pilot9._fight(srv, w9, p9, cfg9, t9)
+        check("清怪后恢复拾取金币", p9.gold > gold_before9
+              and gold9.id not in w9.ground_items,
+              f"gold {gold_before9} → {p9.gold}")
+
+        # === 18. 放风筝回退改跑（用户 2026-11-30 反馈 #11）================
+        print("\n=== 18. 放风筝回退发 run:True ===")
+        p10 = login(srv, FakeSession(), "KiteRun10")
+        w10 = srv.world
+        clear_monsters(srv, p10)
+        p10.job = 1
+        p10.level = 20
+        p10.recompute(w10)
+        p10.hp = p10.max_hp
+        p10.mp = p10.max_mp = 200
+        p10.map_change_at = 0
+        pilot10 = AutoPilot(srv.autopilot, p10.id, preset="balanced")
+        check("回退节拍已对齐跑步", KITE_STEP_MS == RUN_INTERVAL_MS,
+              f"KITE_STEP_MS={KITE_STEP_MS}")
+        m10 = spawn(srv, p10, 1, 0, hp=400, name="稻草人")
+        m10.target_id = p10.id
+        now10 = _now_ms()
+        s10 = p10.session
+        s10.messages.clear()
+        kept = pilot10._kite_step(srv, w10, p10, m10, now10)
+        kmove = [m for m in s10.messages
+                 if m.get("type") == "move" and m.get("dir") is not None]
+        check("贴身强怪触发回退", kept and len(kmove) == 1,
+              f"msgs={len(kmove)}")
+        check("回退消息带 run:True",
+              kmove and kmove[0].get("run") is True,
+              f"move={kmove[0] if kmove else None}")
+        check("回退后与怪拉开 1 格", p10.distance_to(m10) >= 2,
+              f"dist={p10.distance_to(m10)}")
+        check("动作锁时长用跑拍", pilot10.last_move_dur == RUN_INTERVAL_MS,
+              f"dur={pilot10.last_move_dur}")
+        s10.messages.clear()
+        kept2 = pilot10._kite_step(srv, w10, p10, m10, now10 + 100)
+        check("跑节拍未到不连发回退",
+              kept2 and not [m for m in s10.messages if m.get("type") == "move"])
+        kept3 = pilot10._kite_step(srv, w10, p10, m10, now10 + 500)
+        check("跑节拍到了继续撤", kept3 and p10.distance_to(m10) >= 3,
+              f"dist={p10.distance_to(m10)}")
+        # 拉开到 KITE_SAFE_DIST 后停步交还施法权
+        for _ in range(6):
+            m10.x = p10.x + 6
+            m10.y = p10.y
+            if pilot10._kite_step(srv, w10, p10, m10, now10 + 5000) is False:
+                break
+        check("拉开到安全距离后停止回退",
+              pilot10.kite_until == 0 and pilot10.kite_target_id == 0)
     finally:
         db.close()
         for suffix in ("", "-wal", "-shm"):

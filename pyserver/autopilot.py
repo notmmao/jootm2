@@ -132,7 +132,9 @@ BUFF_REFRESH_MS = 15_000               # buff 剩余不足这个时长才续
 # 这是托管策略（原版无托管，玩家手动走位），不是原版对齐项，数值为可调经验值。
 KITE_TRIGGER_DIST = 2          # 怪贴到 2 格内才考虑走位（切比雪夫）
 KITE_SAFE_DIST = 4             # 拉开到 4 格就停手重新施法（仍在 8 格射程内）
-KITE_STEP_MS = WALK_INTERVAL_MS  # 后撤走一步沿用走/跑节拍，不额外加速
+KITE_STEP_MS = RUN_INTERVAL_MS   # 回退按跑步节拍发 run:True（用户 2026-11-30 #11：
+                                 # 走路撤太慢，贴着怪永远拉不到安全距离）；
+                                 # 代价是跑动多扣回血进度（RUN_REGEN_PENALTY_MS）
 # 回蓝期被盯上时的「偷跑」：法师没蓝可放时绝不站桩挨打，也不朝怪走近，
 # 拉开到施法半径（8 格）外再停；与放风筝共用动作锁/走位节拍但不共用目标锁。
 FLEE_TRIGGER_DIST = 8          # 被 8 格内的怪锁定（或刚掉血）就撤
@@ -1277,6 +1279,10 @@ class AutoPilot:
     def _tick_combat(self, srv, w, p, cfg, now: int) -> None:
         """常规决策循环（装备维护 → 生存 → 拾取 → 战斗）。
 
+        拾取分两层：脚下物品的顺手捡（``_pickup``，不占移动权）与主动
+        走向掉落物（``_fight`` 里的 loot 锁）；后者在视野内有贴身/可打
+        怪时被 ``_nearby_threat`` 冻结——杀怪优先（用户 2026-11-30 #11）。
+
         独立成方法是为了让离线代理（OfflinePilot）能在补给状态下替换
         _fight 段，同时完整复用装备维护与生存逻辑。
         """
@@ -1744,7 +1750,11 @@ class AutoPilot:
             or int(getattr(t, "hp", 0) or 0) >= KITE_STRONG_HP
 
     def _kite_step(self, srv, w, p, target, now: int) -> bool:
-        """被强怪贴身时后撤一步，拉开到 KITE_SAFE_DIST 再恢复施法。
+        """被强怪贴身时**跑步**后撤一步，拉开到 KITE_SAFE_DIST 再恢复施法。
+
+        跑一步仍只走一格（``world.try_move`` 对 run 只改回血/回蓝消耗），
+        快的是节拍（540→360ms），与没蓝偷跑 ``_flee_step`` 同款模式；
+        拉开判定按格数收敛（每步恰好 +1 格距离），不会过冲抖动。
 
         返回 True = 本 tick 已被走位占用（含「该走但还在硬直/走位节拍未到」
         的等待），调用方不要再施法；False = 已拉开到安全距离 / 无路可退，
@@ -1788,8 +1798,8 @@ class AutoPilot:
         self.kite_until = now + 6_000
         self.last_move_at = now
         self.last_move_dur = KITE_STEP_MS
-        srv._move(p.session, {"type": "move", "dir": best_dir, "run": False})
-        self.set_status(f"放风筝 · 拉开到 {KITE_SAFE_DIST} 格", now)
+        srv._move(p.session, {"type": "move", "dir": best_dir, "run": True})
+        self.set_status(f"放风筝 · 跑开拉开到 {KITE_SAFE_DIST} 格", now)
         return True
 
     def _flee_threat(self, w, p, now: int):
@@ -1869,8 +1879,9 @@ class AutoPilot:
             if expire <= now:
                 del self.unreachable[tid]
 
-        # 贴身威胁优先：被怪追着打的时候别跑去捡东西送死。
-        loot = None if self._nearby_threat(w, p) else self._choose_loot(w, p, cfg, now)
+        # 杀怪优先（用户 2026-11-30 #11）：视野内有贴身/能打的怪时冻结
+        # 主动拾取（不设/不续 loot 锁），先清怪；清完后拾取自然恢复。
+        loot = None if self._nearby_threat(w, p, cfg, now) else self._choose_loot(w, p, cfg, now)
         if loot is not None:
             d = max(abs(p.x - loot.x), abs(p.y - loot.y))
             if d == 0:                       # 同格才能捡（原版 GetItem 自身坐标）
@@ -1958,13 +1969,44 @@ class AutoPilot:
             self._step_to(srv, w, p, target.x, target.y,
                           ("monster", target.id), f"前往 {target.name}", now)
 
-    def _nearby_threat(self, w, p) -> bool:
-        """两格内有活怪贴身 / 正在锁定我就先战斗（召唤物不算威胁——
-        宝宝贴着主人是常态，敌对玩家的宝宝也不会主动锁玩家）。"""
-        for a in w.nearby(p.map, p.x, p.y, 2):
-            if (isinstance(a, Monster) and a.alive and a.master_id < 0
-                    and (a.target_id == p.id or p.distance_to(a) <= 1)):
+    def _nearby_threat(self, w, p, cfg, now: int) -> bool:
+        """身边是否有该先打的怪 —— 决定本轮是否冻结主动拾取。
+
+        用户 2026-11-30 反馈 #11：法师身边有怪还走向金币。旧口径只挡
+        「2 格内且已锁定我/贴身」的怪，怪还在逼近路上（未锁定时）金币
+        锁照牵人。现改为**杀怪优先**：
+
+        * 敌对活怪**正在锁定我**或**已贴身（≤1 格）**：一律算威胁，
+          不管打不打得动——挨打本身就证明此刻不该跑去捡东西；
+        * 战斗视野（cfg["sight"]）内**能打**的怪：过滤口径与
+          ``_choose_target`` 的硬条件一致（模板存在、不在 AVOID_NAMES、
+          未拉黑、dc ≤ dc_cap、非「血牛+高等级」打不动项；Bot 再排除
+          真人锁定怪）。有能打的怪就先清，清完自然恢复拾取。
+
+        召唤物不算威胁（宝宝贴着主人是常态，敌对玩家的宝宝也不会主动
+        锁玩家）。脚下站着的掉落物仍由 ``_pickup`` 顺手捡——那不需要
+        移动权，不构成「丢下怪去捡钱」。
+        """
+        sight = max(2, int(cfg.get("sight", 9)))
+        dc_cap = cfg.get("dc_cap", cfg.get("max_target_dc", 0))
+        for a in w.nearby(p.map, p.x, p.y, sight):
+            if not isinstance(a, Monster) or not a.alive or a.master_id >= 0:
+                continue
+            d = p.distance_to(a)
+            if a.target_id == p.id or d <= 1:
                 return True
+            t = a.template
+            if t is None or any(k in a.name for k in AVOID_NAMES):
+                continue
+            if self.unreachable.get(a.id, 0) > now:
+                continue
+            if self.avoid_real_targets and self._held_by_real(w, a, p):
+                continue
+            if t.dc > dc_cap:
+                continue
+            if t.hp > max(120, p.max_hp * 5) and max(1, t.level) > p.level + 10:
+                continue
+            return True
         return False
 
     def _butch_corpses(self, srv, w, p, cfg, now: int) -> bool:

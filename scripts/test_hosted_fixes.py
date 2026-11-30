@@ -124,8 +124,11 @@ def main() -> None:
     check("_choose_target 选中真怪", tgt is real, f"target={tgt.name if tgt else None}")
     near = pilot._nearest_monster(w, p, cfg, now_ms())
     check("_nearest_monster 跳过宝宝", near is real)
-    check("贴脸宝宝不触发威胁优先", not pilot._nearby_threat(w, p)
-          or baby.target_id == p.id)
+    # #11 新口径：_nearby_threat 需 cfg/now，且视野内可打的敌对怪即算威胁；
+    # 本用例只锁「自有宝宝贴脸永不算威胁」，故先移除真怪再验。
+    p.map.remove(real.id)
+    w.actors.pop(real.id, None)
+    check("贴脸宝宝不触发威胁优先", not pilot._nearby_threat(w, p, cfg, now_ms()))
 
     print("\n[2] 捡拾落点被占 → 跳过不追（治来回掉头震荡）")
     p.gold = 100
