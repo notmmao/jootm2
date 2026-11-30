@@ -1049,7 +1049,16 @@ class CombatHandlers:
             ny = random.randrange(max(1, gm.height - edge - 1)) + edge
             if not gm.can_walk(nx, ny) or gm.occupied(nx, ny):
                 continue
-            w.space_move(p, gm.name, nx, ny, variant=1)
+            # space_move 只负责「离开旧图」那一段（entityRemove + spaceMoveHide），
+            # 「到达新图」的三段由调用方补齐：changeMap 快照（本人镜头/坐标的唯一
+            # 来源，前端 _viewX 只在 changeMap 里重置）→ entityAdd（让周围人重新
+            # 看见我）→ spaceMoveShow（到达特效）。顺序见 world.py 里 space_move 的
+            # docstring，正确实现对照 service.py 的 GM「@移动」分支。
+            if w.space_move(p, gm.name, nx, ny, variant=1) is None:
+                return False
+            if p.session is not None:
+                p.session.send_json(w.map_snapshot(p, "changeMap"))
+            w.broadcast_entity_add(p)
             w.space_move_show(p, 1)
             return True
         return False

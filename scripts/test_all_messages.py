@@ -616,17 +616,64 @@ def run_success_paths() -> int:
               hide_msg.get("variant") == 0, results)
 
         # 2) 瞬息移动（magicId 21）→ variant=1 两段（HIDE2 1590 / SHOW2 1600）
-        p.skills[21] = {"level": 0}
+        #    原版 Random(11) < lv*2+4，3 级也只有 10/11，会掷空；重试到成功一次
+        #    为止（失败的施法只放 magicFire，不发任何 spaceMove* 消息）。
+        p.skills[21] = {"level": 3}
         p.mp = 9999
-        p.skill_cooldown.clear()
         s1.messages.clear()
-        h["castMagic"](s1, {"type": "castMagic", "magicId": 21,
-                            "targetX": p.x, "targetY": p.y, "targetId": -1})
+        # 观察者侧抓取：broadcast_entity_add 走 broadcast_around，本人不在
+        # 「附近玩家」之列，只能拦函数看它到底给周围发了什么。
+        bcasts: list[dict] = []
+        orig_broadcast = w.broadcast_around
+
+        def spy_broadcast(gm, msg, x, y, *a, **kw):
+            bcasts.append(dict(msg))
+            return orig_broadcast(gm, msg, x, y, *a, **kw)
+
+        w.broadcast_around = spy_broadcast
+        tele_pos = None
+        try:
+            for _ in range(40):
+                p.skill_cooldown.clear()
+                h["castMagic"](s1, {"type": "castMagic", "magicId": 21,
+                                    "targetX": p.x, "targetY": p.y, "targetId": -1})
+                if bcasts and any(m.get("type") == "spaceMoveShow" for m in bcasts):
+                    tele_pos = (p.map.name, p.x, p.y)
+                    break
+        finally:
+            w.broadcast_around = orig_broadcast
+        seq = [m.get("type") for m in s1.messages]
         tele = [m for m in s1.messages if m.get("type") in ("spaceMoveHide", "spaceMoveShow")]
         check("瞬息移动下发两段特效（原版 Magic.pas:959 FIRE2 + SpaceMove nInt=1）",
               len(tele) == 2, results)
         check("瞬息移动特效 variant=1（1590/1600，非卷轴 250/260）",
               all(m.get("variant") == 1 for m in tele), results)
+        # 第 23 轮（#7 瞬息移动后本人镜头/坐标不更新）：本人必须收到 changeMap
+        # 快照——前端 PlayScene._viewX 只在 changeMap 里重置（PlayScene.mjs:2932），
+        # 漏发就表现为「人过去了镜头还留在原地」。口径同 GM @移动（service.py:919-923）。
+        check("瞬息移动本人收到 changeMap 快照（镜头重定位的唯一来源）",
+              "changeMap" in seq, results)
+        check("瞬息移动本人消息顺序 spaceMoveHide→changeMap→spaceMoveShow",
+              "changeMap" in seq
+              and seq.index("spaceMoveHide") < seq.index("changeMap") < seq.index("spaceMoveShow"),
+              results)
+        cm = next((m for m in s1.messages if m.get("type") == "changeMap"), {})
+        cm_pl = cm.get("player") or {}
+        check(f"changeMap 自带新坐标且与本人实际位置一致（{cm_pl.get('x')},{cm_pl.get('y')} "
+              f"vs {tele_pos}）",
+              bool(tele_pos) and cm_pl.get("x") == tele_pos[1]
+              and cm_pl.get("y") == tele_pos[2]
+              and (cm.get("map") or {}).get("name") == tele_pos[0], results)
+        check("瞬息移动向周围补发 entityAdd（新位置让人重新看见我）",
+              any(m.get("type") == "entityAdd"
+                  and (m.get("entity") or {}).get("id") == p.id
+                  and (m.get("entity") or {}).get("x") == p.x
+                  and (m.get("entity") or {}).get("y") == p.y for m in bcasts), results)
+        check("瞬息移动消息顺序：entityAdd 在 spaceMoveShow 之前（space_move docstring）",
+              any(m.get("type") == "entityAdd" for m in bcasts)
+              and max(i for i, m in enumerate(bcasts) if m.get("type") == "entityAdd")
+              < max(i for i, m in enumerate(bcasts) if m.get("type") == "spaceMoveShow"),
+              results)
 
         # 3) 过门不带特效（原版 EnterAnotherMap ObjBase.pas:20266 只有 RM_CHANGEMAP）
         import inspect
