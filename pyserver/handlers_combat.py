@@ -1511,16 +1511,22 @@ class CombatHandlers:
                 if isinstance(a, Monster) and a.alive and a.master_id == p.id:
                     live.append(a)
             p.summon_ids[:] = [a.id for a in live]
-            # nMaxMob：骷髅 = g_Config.nSkeletonCount、神兽 = g_Config.nDragonCount，
-            # 官方默认都是 1（M2Share.pas:2062/:2066）；骷髅与神兽各算各的、
-            # 也不占诱惑名额，是本服既有分工（诱惑容量 lv+2 见 _tamming）。
+            # m_SlaveList 是**共用单池**：骷髅、神兽、诱惑怪全进同一列表
+            # （诱惑成功也 m_SlaveList.Add，Magic.pas:853），MakeSlave 只看
+            # Count < nMaxMob（ObjBase.pas:7165）。nMaxMob：骷髅 =
+            # g_Config.nSkeletonCount、神兽 = g_Config.nDragonCount，官方默认
+            # 都是 1（M2Share.pas:2062/:2066，!setup.txt 可配，本服按默认）。
+            # → 池里只要有任何存活奴隶（哪怕是被诱惑的怪）就召不出新宝宝
+            # （用户 2026-12-01 拍板撤销旧「同类别各算各的」定制，还原原版）。
             summon_name = "变异骷髅" if magic_id == 17 else "神兽"
-            if any(a.name == summon_name for a in live):
-                # 原版宝宝存活期间不再造新：MakeSlave 返回 nil → Result=False
-                # → **不加熟练度**。骷髅（MagMakeSlave Magic.pas:1411-1412）
-                # 失败后什么都不做，旧宝宝原地保留；神兽（MagMakeSinSuSlave
-                # :1378-1381）失败后走 RecallSlave（ObjBase.pas:21940-21964）
-                # 按名字（神兽/神兽1）从列表尾部找一只 SpaceMove 召到面前。
+            if live:
+                # 池满：MakeSlave 返回 nil → Result=False → **不加熟练度**。
+                # 骷髅（MagMakeSlave Magic.pas:1411-1412）失败后什么都不做，
+                # 旧宝宝原地保留；神兽（MagMakeSinSuSlave Magic.pas:1378-1381）
+                # 失败后走 RecallSlave（ObjBase.pas:21940-21964）：
+                # sSlaveName='神兽' 命中 nFlag=1，从列表**尾部**往前找第一只
+                # 「神兽/神兽1」SpaceMove 召到面前；池满的是其它奴隶且无神兽
+                # 时召回找不到对象，仅失败。
                 if magic_id == 30:
                     pet = next((a for a in reversed(live)
                                 if a.name in ("神兽", "神兽1")), None)
@@ -1713,17 +1719,19 @@ class CombatHandlers:
         1. ``Random(4-lv)=0`` 才进入判定（0 级 25%，3 级 100%）；
         2. ``Random(2)`` 一半概率「被定住」（OpenHolySeizeMode）；
         3. 等级 ≤ 自己+2、``RandomRange(自身等级, 自身等级+20)+lv*5 > 目标等级+10``
-           才有机会；再受 50 级上限、宝宝数上限（官服 lv+2 = 2/3/4/5 只）、
-           非不死系、未被训过 限制；
+           才有机会；再受 50 级上限、奴隶池容量（原版 nMagTammingCount 固定
+           5，与骷髅/神兽共用单池）、非不死系、未被训过 限制；
         4. 成功概率 = 1/n14（n14 由目标最大 HP/100 决定，低于 2 取 2，否则 ×2）。
         """
         w = self.world
-        # 原版 m_SlaveList 只统计存活宝宝；这里先剔掉已死/失效的 id，
+        # 原版 m_SlaveList 是共用单池（骷髅/神兽/诱惑怪同进同出，Magic.pas:853
+        # 诱惑成功也 Add），TBaseObject.Run 每轮剔除「已死/已消失/已易主」
+        # （ObjBase.pas:4011-4018）。这里同召唤分支口径：先剔死/易主条目，
         # 否则宝宝被打死后 id 残留会永久占住名额。
         live_ids = []
         for sid in p.summon_ids:
             a = w.actor(sid)
-            if isinstance(a, Monster) and a.alive:
+            if isinstance(a, Monster) and a.alive and a.master_id == p.id:
                 live_ids.append(sid)
         p.summon_ids[:] = live_ids
         if lv >= 4 or random.randrange(4 - lv) != 0:
@@ -1735,12 +1743,17 @@ class CombatHandlers:
                 roll = random.randint(p.level, p.level + 20) + lv * 5
                 if roll > target.level + 10:
                     undead = target.template.undead if target.template else 0
+                    # 池容量 = g_Config.nMagTammingCount，官方默认 **5**，固定值
+                    # 不随技能等级变化（M2Share.pas:2084；判定原文
+                    # `BaseObject.m_SlaveList.Count < g_Config.nMagTammingCount`，
+                    # Magic.pas:812——行尾括号注释 (nMagicLevel+2) 只是旧版说明，
+                    # 代码读的是固定配置。用户 2026-12-01 拍板撤销本服 lv+2 定制）。
                     if (target.level <= 50 and undead != 1
-                            and target.master_id < 0 and len(p.summon_ids) < lv + 2):
+                            and target.master_id < 0 and len(p.summon_ids) < 5):
                         hp_rate = max(2, target.max_hp // 100)
                         n14 = hp_rate * 2
                         if random.randrange(n14) == 0:
-                            # 官服可同时带多只，不再替换旧宝宝
+                            # 池内可同时带多只（≤5），新诱惑不替换旧宝宝
                             target.master_id = p.id
                             target.slave_make_level = lv
                             target.target_id = -1

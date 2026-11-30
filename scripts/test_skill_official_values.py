@@ -143,7 +143,7 @@ def test_sword_values() -> None:
 
 
 def test_summon_ids() -> None:
-    print("\n[6] 诱惑之光多宝宝 2/3/4/5 只（BV1nQrkYYEM7）")
+    print("\n[6] 奴隶池 summon_ids 多宝宝（原版 m_SlaveList 共池，诱惑上限固定 5）")
     p = Player(id=1)
     check("初始无宝宝 → summon_id=-1", p.summon_id == -1)
     for sid in (11, 12, 13, 14, 15):

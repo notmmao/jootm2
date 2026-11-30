@@ -583,7 +583,9 @@ class Player(Actor):
     # （ObjBase.pas:4739-4741）。recalc 时置位，max_* 属性读取时应用。
     super_strength_ring: bool = False
     hset_weight_pair: bool = False
-    # 诱惑之光可带 2/3/4/5 只（官服口径，lv+2）；骷髅/神兽仍只占第一只。
+    # 对应原版 m_SlaveList **共用单池**：骷髅/神兽/诱惑怪同进同出
+    # （召唤上限 nSkeletonCount/nDragonCount=1，诱惑上限 nMagTammingCount=5，
+    # M2Share.pas:2062/:2066/:2084；用户 2026-12-01 拍板还原原版口径）。
     summon_ids: list[int] = field(default_factory=list)
     target_id: int = -1
     inc_healing: int = 0
@@ -671,7 +673,8 @@ class Player(Actor):
     def summon_id(self) -> int:
         """兼容视图：第一只召唤物，无则 -1（原字段语义）。
 
-        真正的状态在 ``summon_ids``（诱惑之光官服可带 lv+2 只）。
+        真正的状态在 ``summon_ids``（对应原版 m_SlaveList 共用单池：
+        骷髅/神兽/诱惑怪同列表，召唤上限 1、诱惑上限 5）。
         """
         return self.summon_ids[0] if self.summon_ids else -1
 

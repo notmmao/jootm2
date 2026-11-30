@@ -681,14 +681,17 @@ def run_success_paths() -> int:
         check("过门路径不带传送特效（原版 EnterAnotherMap 无特效）",
               "spaceMove" not in move_src, results)
 
-        # 第 24 轮（#10 召唤骷髅可无限召唤）：原版口径是
+        # 第 24 轮（#10 召唤骷髅可无限召唤）+ 共池还原（2026-12-01 拍板）：
         #   ① TBaseObject.Run 每轮把「已死/已消失/已易主」的宝宝从 m_SlaveList
         #      剔除（ObjBase.pas:4011-4018）；
         #   ② MakeSlave 只在 m_SlaveList.Count < nMaxMob 时放行
         #      （ObjBase.pas:7159-7185），nMaxMob 骷髅取 g_Config.nSkeletonCount、
-        #      神兽取 g_Config.nDragonCount，官方默认都是 1（M2Share.pas:2062/2066）。
+        #      神兽取 g_Config.nDragonCount，官方默认都是 1（M2Share.pas:2062/2066）；
+        #   ③ m_SlaveList 是**共用单池**：骷髅/神兽/诱惑怪全进同一列表
+        #      （诱惑成功也 Add，Magic.pas:853）→ 池里有任何奴隶就召不出新的。
         # 旧实现只看 summon_ids 列表头（Player.summon_id 属性），头一
-        # 只是死骷髅就永远放行 → 活宝宝无限堆积。
+        # 只是死骷髅就永远放行 → 活宝宝无限堆积；本服曾定制「骷髅/神兽各算
+        # 各的、诱惑 lv+2」，已还原原版口径。
         from pyserver.util import U_ARMRINGL as _U_AL, now_ms as _now
         p.summon_ids.clear()
 
@@ -731,9 +734,18 @@ def run_success_paths() -> int:
         cast_skill(17, 4)
         check("反复施法不再堆积（修复前每次施法都放行）",
               len(alive_slaves("变异骷髅")) == 1, results)
-        # 神兽与骷髅各自计上限（本服既有分工），第二次召唤神兽走召回
+        # 共用单池（2026-12-01 还原原版）：骷髅已占池名额 → 神兽召不出
+        # （nMaxMob=1 且 Count 已满，ObjBase.pas:7165）；池内无神兽时
+        # RecallSlave 也找不到对象，仅失败（Magic.pas:1378-1381）。
         cast_skill(30, 3)
-        check("召唤神兽成功造出 1 只（骷髅在场不受影响）",
+        check("骷髅占池时召不出神兽（共用单池）",
+              len(alive_slaves("神兽")) == 0, results)
+        # 清池后首召出神兽；再召走 RecallSlave（从列表尾找神兽/神兽1 挪到面前）
+        for a in alive_slaves("变异骷髅"):
+            w.remove_summon(a)
+        p.summon_ids.clear()
+        cast_skill(30, 3)
+        check("清池后召唤神兽成功造出 1 只",
               len(alive_slaves("神兽")) == 1, results)
         dragon = alive_slaves("神兽")[0] if alive_slaves("神兽") else None
         if dragon is not None:          # 先支开，才能看出召回有没有真的挪位置
@@ -748,43 +760,62 @@ def run_success_paths() -> int:
         for a in alive_slaves("变异骷髅") + alive_slaves("神兽"):
             w.remove_summon(a)
         p.summon_ids.clear()
-        # 诱惑之光容量 lv+2 不回归（_tamming 不在本次修改范围内，只验证判定式
-        # 仍在生效：满 5 只后再诱惑不得收服，第 5 个名额能收服）。
-        def tame_target():
+        # 诱惑容量 = 原版 nMagTammingCount 固定 5，不随技能等级变化
+        # （M2Share.pas:2084；判定原文 Magic.pas:812
+        # `BaseObject.m_SlaveList.Count < g_Config.nMagTammingCount`）。
+        # 本服旧定制 lv+2 已还原。用 monkeypatch 让 _tamming 的随机掷点全部
+        # 通过，断言只针对容量边界（pool=4 时 lv0 仍放行 = 固定 5 的证据）。
+        def tame_target(max_lv):
             cands = [a for a in w.actors.values()
                      if isinstance(a, Monster) and a.alive and a.master_id < 0
-                     and a.level <= 50
+                     and a.level <= max_lv
                      and (a.template.undead if a.template else 0) != 1]
             return min(cands, key=lambda a: a.max_hp) if cands else None
 
-        tgt = tame_target()
-        # 先占满 5 个名额（拿现存怪当已诱惑的宝宝，只动 master_id）
+        import random as _rnd
+        tgt = tame_target(p.level - 11)     # 保证掷点后 p.level > tgt.level+10
+        # 拿现存怪当已诱惑的宝宝占 4 个名额（只动 master_id）
         pool = [a for a in w.actors.values()
                 if isinstance(a, Monster) and a.alive and a.master_id < 0
-                and a is not tgt][:5]
-        if tgt is None or len(pool) < 5:
+                and a is not tgt][:4]
+        if tgt is None or len(pool) < 4:
             check("诱惑容量回归（环境怪不足，跳过）", True, results)
         else:
-            for a in pool:
-                a.master_id = p.id
-                p.summon_ids.append(a.id)
-            for _ in range(120):
-                p.skill_cooldown.clear()
-                service._tamming(p, tgt, 3, _now())
-            check(f"诱惑满员（lv+2={len(pool)}）后再诱惑不收新（目标 master_id={tgt.master_id}）",
-                  len(p.summon_ids) == 5 and tgt.master_id < 0, results)
-            for a in pool[4:]:
-                a.master_id = -1
-                p.summon_ids.remove(a.id)
-            for _ in range(200):
-                service._tamming(p, tgt, 3, _now())
-                if tgt.master_id == p.id:
-                    break
-            check("留出名额后仍可诱惑到第 5 只", tgt.master_id == p.id, results)
-            for a in [w.actor(i) for i in list(p.summon_ids)] + [tgt]:
+            _orig_rr, _orig_ri = _rnd.randrange, _rnd.randint
+            tgt2 = None
+            try:
+                _rnd.randrange = lambda n=0: 0
+                _rnd.randint = lambda a, b: a
+                for a in pool:
+                    a.master_id = p.id
+                    p.summon_ids.append(a.id)
+                # 池 4 只 + lv=0：旧定制上限 lv+2=2 会拒绝，原版固定 5 放行
+                service._tamming(p, tgt, 0, _now())
+                check("lv=0 池内 4 只仍能诱惑第 5 只（原版上限固定 5，非 lv+2）",
+                      tgt.master_id == p.id and len(p.summon_ids) == 5, results)
+                # 池满 5：任何技能等级都拒绝（nMagTammingCount=5 即上限）
+                tgt2 = tame_target(p.level - 11)
+                if tgt2 is not None:
+                    service._tamming(p, tgt2, 3, _now())
+                    check(f"诱惑满员（5）后再诱惑不收新（目标 master_id={tgt2.master_id}）",
+                          len(p.summon_ids) == 5 and tgt2.master_id < 0, results)
+                else:
+                    check("诱惑满员拒绝（环境怪不足，跳过）", True, results)
+                # 共用单池：池被诱惑怪占满 → 骷髅召不出（同召唤分支的池检查）
+                cast_skill(17, 1)
+                check("诱惑怪占满池后召不出骷髅（共用单池）",
+                      len(alive_slaves("变异骷髅")) == 0, results)
+            finally:
+                _rnd.randrange, _rnd.randint = _orig_rr, _orig_ri
+            for a in [w.actor(i) for i in list(p.summon_ids)] + [tgt, tgt2]:
                 if a is not None:
                     a.master_id = -1
             p.summon_ids.clear()
+        # 本套件是串行确定性设计：全局随机流自 seed(20261113) 段起逐段顺次
+        # 消费。本轮改动（共池还原）改变了召唤/诱惑段的掷点次数与路径，为使
+        # 后续分段（Bot 还手、大刀守卫、弓箭守卫 tick 链路）不受本段消费数
+        # 影响，这里沿用套件既有的 20261113 重新播种固定其随机流（2026-12-01）。
+        _rnd.seed(20261113)
 
 
         # 返回人物选择：保留登录态与连接，不能像 logout 那样断开
