@@ -642,6 +642,11 @@ class Player(Actor):
     # 正由离线代理驱动（经验系数、离线报告都认这个旗标）。
     afk_plan: dict | None = None
     afk_offline: bool = False
+    # 原版 RM_POISON 的 SetPKFlag/SetLastHiter（ObjBase.pas:4607-4611）需要一个
+    # 「谁给我下的毒」的索引，本服 Player 没有 last_hiter_id 槽位，故只为毒死人
+    # 的 PK 归因保留最小字段（毒跳致死时把击杀者算给下毒者，见 _apply_poison）。
+    # 追加在末尾，不改动既有字段顺序。
+    poison_hiter_id: int = -1
 
     def bag_item(self, make_index: int) -> dict | None:
         return next((it for it in self.bag
@@ -2222,6 +2227,38 @@ class GameWorld(WorldExtra):
         if delphi_round(dura / 1000) != old_point:
             self.send_dura_change(p, U_WEAPON, it)
 
+    def pvp_block_reason(self, p: Player, target: Player) -> str:
+        """玩家对玩家的攻击闸门——**近战与魔法共用这一份**（原
+        ``CombatHandlers._pvp_block_reason`` 搬到这里，火墙在 world 侧 tick 也要
+        用同一个口径，不能再写第二套）。
+
+        对照原版 ``TBaseObject.IsAttackTarget`` 的 HAM_GROUP 分支
+        （ObjBase.pas:21441-21450，队友不可打）与 ``IsProtectTarget``
+        （:21258-21330，红名/等级压制）：
+        * 和平模式（本服 ``attack_mode == 0``）→ 原版 HAM_PEACE（:21395-21399）
+          ``Result := BaseObject.m_btRaceServer >= RC_ANIMAL``，玩家不是动物系
+          → 一切攻击手段（含魔法）对玩家无效；
+        * 同队 → False；
+        * 高级红名不能打低级白名、低级白名不能打高级红名
+          （:21308-21325，本服阈值沿用既有 Lv>10 / PKLevel>=2 口径）。
+        安全区（:21262）与换图 3 秒保护（:21327）本项目地图无对应标志，
+        与近战一致不实现。
+        """
+        if p is target:
+            return "不能攻击自己。"          # 原版 :21341 BaseObject = Self → False
+        if p.attack_mode == 0:
+            return "和平模式下无法攻击玩家。"
+        party = self.party_of(p.id)
+        if party is not None and target.id in party.member_ids:
+            return "不能攻击队友。"
+        me_red = p.pk_point >= RED_NAME_PK_POINT
+        tg_red = target.pk_point >= RED_NAME_PK_POINT
+        if me_red and p.level > 10 and target.level <= 10 and not tg_red:
+            return "对方是低级玩家，不能攻击。"
+        if not me_red and p.level <= 10 and tg_red and target.level > 10:
+            return "对方等级比你高，无法攻击。"
+        return ""
+
     def mark_illegal_attack(self, attacker: Player, victim: Player, now: int) -> None:
         """原版 ``AddPkHiter``（ObjBase.pas:2824-2837）：白/黄名玩家主动攻击
         另一个白/黄名玩家时，给攻击者置 ``BoIllegalAttack`` 灰名 60 秒。
@@ -2676,6 +2713,14 @@ class GameWorld(WorldExtra):
             a.poison_ticks = ticks - 1
             if a.poison_ticks <= 0:
                 a.last_poison_at = 0
+                if isinstance(a, Player):
+                    a.poison_hiter_id = -1  # 毒已跳完，不再归因下毒者
+            if isinstance(a, Player):
+                # 原版绿毒每跳 `m_nHealthTick := 0; m_nSpellTick := 0`
+                # （ObjBase.pas:4262-4263）——中毒期间自然回血/回蓝计时清零，
+                # 与挨打断回血（:12559，本项目 wear_struck）同一口径。
+                a.health_tick = 0
+                a.spell_tick = 0
             # 原版 ObjBase.pas:4255-4260：绿毒每跳对 m_boAnimal 还扣
             # m_nMeatQuality 1000——中毒打死的动物肉品质很低。
             if isinstance(a, Monster) and a.meat_quality > 0:
@@ -2686,7 +2731,11 @@ class GameWorld(WorldExtra):
                 if isinstance(a, Monster):
                     self.kill_monster(a, now, None)
                 elif isinstance(a, Player):
-                    self.kill_player(a)
+                    # 毒死人归因下毒者（原版 Die 用 m_LastHiter，RM_POISON
+                    # :4611 SetLastHiter；本服 Player 无该槽，用 poison_hiter_id）。
+                    # 被野怪毒死时该字段是 -1 → killer=None，不加 PK 点。
+                    hiter = self.actor(getattr(a, "poison_hiter_id", -1))
+                    self.kill_player(a, hiter if isinstance(hiter, Player) else None)
                 return
         until = getattr(a, "poison_armor_until", 0)
         if 0 < until <= now:
@@ -2730,8 +2779,20 @@ class GameWorld(WorldExtra):
                 continue
             f["last_tick"] = now
             gm = f["map"]
+            owner = self.actor(f["owner"])
             for a in list(gm.actors.values()):
-                if not isinstance(a, Monster) or not a.alive or a.id == f["owner"]:
+                if not a.alive or a.id == f["owner"]:
+                    continue
+                # 原版 TFireBurnEvent.Run（Event.pas:255）的过滤条件是
+                # m_OwnBaseObject.IsProperTarget(对象)——**没有** race 闸门，
+                # 站在火墙上的玩家同样烧（RM_MAGSTRUCK_MINE 与打怪同一条结算）。
+                # 玩家的敌我判定复用近战 PvP 那一套闸门（pvp_block_reason）。
+                if isinstance(a, Player):
+                    if not isinstance(owner, Player):
+                        continue
+                    if self.pvp_block_reason(owner, a):
+                        continue
+                elif not isinstance(a, Monster):
                     continue
                 if a.x != f["x"] or a.y != f["y"]:
                     continue
@@ -2739,13 +2800,22 @@ class GameWorld(WorldExtra):
                 if dmg <= 0:
                     continue
                 a.hp = max(0, a.hp - dmg)
+                if isinstance(a, Player):
+                    # 原版 RM_MAGSTRUCK → StruckDamage（ObjBase.pas:22461-22560）：
+                    # 扣血同时磨装备、断回血回蓝、攻击者是玩家则置灰名。
+                    self.wear_struck(a, dmg, attacker=owner)
                 self.broadcast_around(gm, {"type": "attack", "attackerId": f["owner"],
                                            "targetId": a.id, "damage": dmg,
                                            "magicId": 22, "x": a.x, "y": a.y},
                                       a.x, a.y)
                 self.send_stats(a)
                 if a.hp <= 0:
-                    owner = self.actor(f["owner"])
+                    if isinstance(a, Player):
+                        # 火墙烧死人走近战同一死亡链路（PK 点/掉落/尸体）；
+                        # 原版玩家杀人不给经验（boKillHumanWinExp 默认 False，
+                        # M2Share.pas:1781）。
+                        self.kill_player(a, owner if isinstance(owner, Player) else None)
+                        continue
                     self.kill_monster(a, now, owner)
                     if isinstance(owner, Player):
                         t = a.template

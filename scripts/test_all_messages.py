@@ -1494,6 +1494,350 @@ def run_guard_summon() -> int:
     return failed
 
 
+def run_magic_pvp() -> int:
+    """攻击魔法对玩家开伤害（用户 2026-12-01 拍板「还原原版」）。
+
+    原版取证：DoSpell 的闸门只有 IsProperTarget + MagCanHitTarget +
+    Random(10) >= m_nAntiMagic（Magic.pas:281-283/408-409/437-440），
+    **没有 race 闸门**；结算 RM_DELAYMAGIC / RM_MAGSTRUCK（ObjBase.pas:4500-4526、
+    4565-4581）走 GetMagStruckDamage → StruckDamage → DamageHealth，玩家与怪
+    同一条路，区别只有：玩家不吃 ×1.2（:4578 RaceServer >= RC_ANIMAL）、
+    没有近战那条 max(1,…) 保底（:22446 _MAX(0, dmg - MAC)）、打人不算熟练度
+    （:293/:415/:444 boTrain 同样要求 RaceServer >= RC_ANIMAL）。
+    """
+    cfg, db, db_path, service = build_world()
+    results: list[tuple[str, bool]] = []
+
+    def ck(name: str, cond, detail: str = "") -> None:
+        check(name + ("" if cond or not detail else f"  [{detail}]"), bool(cond), results)
+
+    try:
+        from pyserver.util import PK_POINT_PER_KILL, now_ms
+        s1, s2, p, mate, monster, npc, eq_mi, con_mi = prepare(service)
+        w = service.world
+        # 消掉随机项：施法者 MC 固定、受害者魔躲=0（必中）/魔防=0（必掉血）
+        p.combat["mcMin"] = p.combat["mcMax"] = 60
+        p.combat["scMin"] = p.combat["scMax"] = 60
+        p.luck = 0
+        p.attack_mode = 1                      # 全体攻击（本服默认）
+        mate.combat["antiMagic"] = 0
+        mate.combat["macMin"] = mate.combat["macMax"] = 0
+        mate.shield_until = 0
+        mate.hp = mate.max_hp = 4000
+        mate.x, mate.y = p.x + 1, p.y
+        p.dir = 2
+
+        def cast(mid: int, target, **kw) -> None:
+            p.skill_cooldown.pop(mid, None)
+            p.mp = 9999
+            msg = {"type": "castMagic", "magicId": mid, "targetId": target.id,
+                   "targetX": target.x, "targetY": target.y}
+            msg.update(kw)
+            service._cast_magic(s1, msg)
+
+        def struck(target) -> list[dict]:
+            return [m for m in s2.messages if m.get("type") == "attack"
+                    and m.get("targetId") == target.id and m.get("damage", 0) > 0]
+
+        def reset():
+            s1.messages.clear()
+            s2.messages.clear()
+
+        # ---- 1 火球术 ----
+        reset()
+        hp0 = mate.hp
+        p.target_id = -1
+        cast(1, mate)
+        dmg1 = hp0 - mate.hp
+        ck("火球术打玩家掉血（原版 Magic.pas:281-292 无 race 闸门）",
+           dmg1 > 0, f"dmg={dmg1} hp={mate.hp}")
+        ck("火球命中后广播带伤害数字与 magicId",
+           any(m.get("magicId") == 1 and m.get("damage", 0) > 0 for m in struck(mate)),
+           f"msgs={[(m.get('magicId'), m.get('damage')) for m in struck(mate)]}")
+        ck("施法者 target_id 记为玩家目标（ObjBase.pas:4576 SetTargetCreat）",
+           p.target_id == mate.id, f"target_id={p.target_id}")
+        ck("受害者记仇后果链：断回血 + 攻击者置灰名（近战同一套 wear_struck）",
+           mate.health_tick == 0 and p.illegal_attack_until > now_ms(),
+           f"health_tick={mate.health_tick} gray={p.illegal_attack_until}")
+        ck("打玩家不加技能熟练度（Magic.pas:293 boTrain 要求 RC_ANIMAL）",
+           p.skills[1]["train"] == 0, f"train={p.skills[1]['train']}")
+
+        # ---- 11 雷电术 ----
+        reset()
+        hp0 = mate.hp
+        cast(11, mate)
+        ck("雷电术打玩家掉血", hp0 - mate.hp > 0, f"dmg={hp0 - mate.hp}")
+
+        # ---- 13 灵魂火符（道士 SC 公式）----
+        reset()
+        hp0 = mate.hp
+        cast(13, mate)
+        ck("灵魂火符打玩家掉血（走 SC，无不死系加成）",
+           hp0 - mate.hp > 0, f"dmg={hp0 - mate.hp}")
+
+        # ---- 33 冰咆哮（范围）----
+        reset()
+        hp0 = mate.hp
+        cast(33, mate)
+        ck("冰咆哮扫到玩家（MagBigExplosion Magic.pas:1182 逐个 IsProperTarget）",
+           hp0 - mate.hp > 0, f"dmg={hp0 - mate.hp}")
+
+        # ---- 22 火墙（world 侧 tick 结算）----
+        reset()
+        hp0 = mate.hp
+        cast(22, mate)
+        now = int(time.time() * 1000) + 4000
+        w.tick(now)
+        ck("火墙烧到玩家（Event.pas:255 IsProperTarget 无 race 闸门）",
+           mate.hp < hp0, f"dmg={hp0 - mate.hp} walls={len(w.combat_state['fire_walls'])}")
+
+        # ---- 魔防吸满 = 0 伤害：原版没有近战那条 max(1,…) ----
+        reset()
+        mate.combat["macMin"] = mate.combat["macMax"] = 9000
+        hp0 = mate.hp
+        for _ in range(5):
+            cast(1, mate)
+        ck("魔防足够高时魔法对玩家可 0 伤害（ObjBase.pas:22446 无保底）",
+           mate.hp == hp0, f"dmg={hp0 - mate.hp}")
+        mate.combat["macMin"] = mate.combat["macMax"] = 0
+
+        # ---- 闸门 ----
+        reset()
+        hp0 = mate.hp
+        p.attack_mode = 0                      # 和平模式（原版 HAM_PEACE）
+        cast(1, mate)
+        ck("和平模式下魔法打不了玩家（ObjBase.pas:21395-21399）",
+           mate.hp == hp0, f"dmg={hp0 - mate.hp}")
+        ck("和平模式拒绝有提示（与近战同文案）",
+           any("和平模式" in m.get("text", "") for m in s1.messages),
+           f"msgs={[m.get('text') for m in s1.messages][:4]}")
+        p.attack_mode = 1
+
+        reset()
+        hp0 = mate.hp
+        w.create_party(p.id, mate.id)
+        cast(1, mate)
+        ck("同队玩家不被攻击魔法选中（ObjBase.pas:21445-21447 HAM_GROUP）",
+           mate.hp == hp0, f"dmg={hp0 - mate.hp}")
+        w.leave_party(p.id)
+        w.leave_party(mate.id)
+
+        reset()
+        hp0 = mate.hp
+        pk0, lv0 = p.pk_point, p.level
+        p.pk_point = 300                       # 红名
+        p.level = 30
+        mate.pk_point = 0
+        mate.level = 5                         # 低级白名
+        cast(1, mate)
+        ck("高级红名魔法打不了低级白名（IsProtectTarget :21308-21315）",
+           mate.hp == hp0, f"dmg={hp0 - mate.hp}")
+        p.pk_point, p.level = pk0, lv0
+        mate.level = 30
+
+        # ---- 辅助魔法对玩家不受影响（回归护栏）----
+        reset()
+        mate.hp = 100
+        cast(2, mate)                          # 治愈术
+        ck("治愈术仍能加玩家血（本次改动不碰辅助系）",
+           mate.hp > 100 or mate.inc_healing > 0,
+           f"hp={mate.hp} inc={mate.inc_healing}")
+        reset()
+        hp0 = mate.hp
+        cast(20, mate)                         # 诱惑之光：仍只认怪
+        ck("诱惑之光对玩家仍无效（仍限 Monster）", mate.hp == hp0,
+           f"dmg={hp0 - mate.hp}")
+
+        # ---- 打敌方宝宝：受害者侧 last_hiter 记仇仍生效（Monster 路径不变）----
+        reset()
+        pet_name = ("骷髅" if "骷髅" in w.monster_templates
+                    else "变异骷髅" if "变异骷髅" in w.monster_templates else None)
+        pet = w.spawn_summon(mate, pet_name) if pet_name else None
+        ck("存在可当目标的敌方宝宝", pet is not None)
+        if pet is not None:
+            pspot = w._free_near(mate.map, mate.x + 1, mate.y, 2)
+            pet.x, pet.y = pspot[0], pspot[1]
+            pet.max_hp = pet.hp = 4000
+            cast(11, pet)
+            ck("魔法打敌方宝宝照旧记仇（last_hiter/target_id = 施法者）",
+               pet.last_hiter_id == p.id and pet.target_id == p.id,
+               f"last_hiter={pet.last_hiter_id} target={pet.target_id}")
+
+        # ---- 6 施毒术 vs 玩家（还原原版：Magic.pas:357 闸门只有 IsProperTarget）----
+        from pyserver.util import POISON_INTERVAL_MS, U_BUJUK
+        powders = {}
+        for tt in w.item_templates.values():
+            if tt.stdMode == 25 and tt.shape in (1, 2):
+                powders.setdefault(tt.shape, tt)
+        ck("毒药粉夹具存在（Shape=1 绿毒 / Shape=2 红毒）",
+           set(powders) == {1, 2}, f"shapes={sorted(powders)}")
+
+        def equip_powder(shape: int) -> bool:
+            tt = powders.get(shape)
+            if tt is None:
+                return False
+            p.equipment[U_BUJUK] = w.new_item_instance(tt, 5000)
+            return True
+
+        if equip_powder(1):
+            reset()
+            mate.poison_ticks = mate.poison_damage = 0
+            mate.last_poison_at = 0
+            mate.health_tick = 5000
+            mate.spell_tick = 5000
+            mate.hp = mate.max_hp = 4000
+            p.target_id = -1
+            train0 = p.skills[6]["train"]
+            cast(6, mate)
+            ck("施毒术（绿毒）能给玩家上毒状态（Magic.pas:368 POISON_DECHEALTH）",
+               mate.poison_ticks > 0 and mate.poison_damage > 0,
+               f"ticks={mate.poison_ticks} dmg={mate.poison_damage}")
+            ck("施毒术对玩家也 SetTargetCreat（Magic.pas:378）",
+               p.target_id == mate.id, f"target_id={p.target_id}")
+            ck("施毒术打玩家也涨熟练度（Magic.pas:375 RC_PLAYOBJECT 或 RC_ANIMAL）",
+               p.skills[6]["train"] > train0, f"train={p.skills[6]['train']}")
+            ck("中毒玩家收到原版提示（ObjBase.pas:22752-22753 / M2Share.pas:2972）",
+               any("你中毒了" in (m.get("text") or "") for m in s2.messages),
+               f"texts={[m.get('text') for m in s2.messages][:3]}")
+            hp0 = mate.hp
+            w._apply_poison(mate, now_ms() + POISON_INTERVAL_MS + 10)
+            ck("绿毒每跳对玩家掉血（ObjBase.pas:4255-4261，2500ms/跳）",
+               mate.hp < hp0, f"hp {hp0} → {mate.hp}")
+            # 玩家毒状态必须能在 world.tick 里自己跑起来（活服的真实路径）
+            cast(6, mate)
+            ticks_seen = []
+            tnow = now_ms() + POISON_INTERVAL_MS + 20
+            for _ in range(6):
+                tnow += POISON_INTERVAL_MS + 20      # 合成时钟推进，才能连着跳
+                w.tick(tnow)
+                ticks_seen += [m.get("poisonDamage") for m in s2.messages
+                               if m.get("type") == "stats" and m.get("id") == mate.id
+                               and m.get("poisonDamage")]
+            ck("world.tick 驱动玩家绿毒跳（活服同一路径下发 poisonDamage）",
+               len(ticks_seen) >= 2, f"ticks={ticks_seen}")
+            ck("绿毒每跳清零玩家回血/回蓝计时（ObjBase.pas:4262-4263）",
+               mate.health_tick == 0 and mate.spell_tick == 0,
+               f"health_tick={mate.health_tick} spell_tick={mate.spell_tick}")
+            # 毒人 = 动手（RM_POISON 双方玩家 → SetPKFlag/SetLastHiter :4607-4611）
+            reset()
+            mate.poison_ticks = mate.poison_damage = 0
+            mate.poison_hiter_id = -1
+            p.illegal_attack_until = 0
+            p.pk_point = 0
+            cast(6, mate)
+            ck("施毒术毒玩家给施法者置灰名（SetPKFlag 等价，受害者可正当防卫）",
+               p.illegal_attack_until > now_ms(), f"gray={p.illegal_attack_until}")
+            ck("下毒者被记进 poison_hiter_id", mate.poison_hiter_id == p.id,
+               f"hiter={mate.poison_hiter_id}")
+            mate.hp = 3
+            tnow = now_ms() + POISON_INTERVAL_MS + 10
+            for _ in range(5):
+                w._apply_poison(mate, tnow)
+                tnow += POISON_INTERVAL_MS + 10
+            ck("被毒死的玩家把 PK 点算给下毒者（_apply_poison → kill_player）",
+               p.pk_point >= PK_POINT_PER_KILL, f"pk={p.pk_point} hp={mate.hp}")
+            mate.dead = False
+            mate.alive = True
+            mate.hp = mate.max_hp = 4000
+            p.pk_point = 0
+            p.illegal_attack_until = 0
+            # 红毒：状态挂上 + StruckDamage 的 ×1.2（ObjBase.pas:22472-22475）
+            equip_powder(2)
+            reset()
+            mate.poison_armor_until = 0
+            mate.hp = mate.max_hp = 9000
+            d_plain = service._direct_magic(p, mate, 400, 33, now_ms())
+            mate.poison_armor_until = now_ms() + 30_000
+            mate.hp = mate.max_hp = 9000
+            d_red = service._direct_magic(p, mate, 400, 33, now_ms())
+            ck("红毒对玩家挂上状态（POISON_DAMAGEARMOR）",
+               mate.poison_armor_until > now_ms())
+            ck("红毒放大玩家所受魔法伤害 ×1.2（ObjBase.pas:22472-22475）",
+               d_plain > 0 and d_red > d_plain, f"{d_plain} → {d_red}")
+            equip_powder(1)
+            # 闸门：和平模式 / 同队都不能毒人
+            reset()
+            p.attack_mode = 0
+            mate.poison_ticks = mate.poison_damage = 0
+            cast(6, mate)
+            ck("和平模式下不能毒玩家（同近战/其他魔法同一份闸门）",
+               mate.poison_ticks == 0
+               and any("和平模式" in (m.get("text") or "") for m in s1.messages),
+               f"ticks={mate.poison_ticks} texts={[m.get('text') for m in s1.messages][:3]}")
+            p.attack_mode = 1
+            reset()
+            party = w.create_party(p.id, mate.id)
+            mate.poison_ticks = mate.poison_damage = 0
+            cast(6, mate)
+            ck("同队队友不能被施毒术（ObjBase.pas:21441-21450 HAM_GROUP）",
+               mate.poison_ticks == 0
+               and any("队友" in (m.get("text") or "") for m in s1.messages),
+               f"ticks={mate.poison_ticks} party={len(party.member_ids)}")
+            w.leave_party(p.id)
+            w.leave_party(mate.id)
+            # PvE 不回归：毒怪照旧
+            reset()
+            monster.poison_ticks = monster.poison_damage = 0
+            monster.x, monster.y = p.x + 1, p.y
+            monster.alive = True
+            cast(6, monster)
+            ck("施毒术毒怪不回归（PvE 路径未变）",
+               monster.poison_ticks > 0 and monster.poison_damage > 0,
+               f"ticks={monster.poison_ticks}")
+
+        # ---- 23/33 的范围魔法：施法者记目标（Magic.pas:1183）----
+        reset()
+        mate.hp = mate.max_hp = 4000
+        mate.poison_armor_until = 0
+        mate.x, mate.y = p.x + 1, p.y
+        monster.x, monster.y = p.x + 1, p.y + 1
+        monster.alive = True
+        monster.hp = monster.max_hp = 4000
+        monster.target_id = monster.last_hiter_id = -1
+        p.target_id = -1
+        cast(33, mate)
+        ck("冰咆哮后施法者 target_id = 圈内目标（Magic.pas:1183，BaseObject=施法者）",
+           p.target_id in (mate.id, monster.id), f"target_id={p.target_id}")
+        ck("范围魔法打怪仍让怪转火施法者（RM_MAGSTRUCK→SetLastHiter 不回归）",
+           monster.last_hiter_id == p.id and monster.target_id == p.id,
+           f"last_hiter={monster.last_hiter_id} target={monster.target_id}")
+        reset()
+        p.target_id = -1
+        cast(24, mate)
+        ck("地狱雷光不改施法者 target_id（Magic.pas:1209 SetTargetCreat 被注释）",
+           p.target_id == -1, f"target_id={p.target_id}")
+
+        # ---- 击杀走死亡链路 ----
+        reset()
+        mate.hp = 5
+        p.pk_point = 0
+        cast(11, mate)
+        ck("雷电补刀打死玩家 → 死亡链路（kill_player）",
+           mate.dead and not mate.alive, f"hp={mate.hp} dead={mate.dead}")
+        ck("魔法击杀同样 +PK 点（近战同一结算）",
+           p.pk_point >= PK_POINT_PER_KILL, f"pk_point={p.pk_point}")
+        ck("死亡广播到旁观会话",
+           any(m.get("type") == "death" and m.get("id") == mate.id
+               for m in s1.messages + s2.messages))
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        check(f"run_magic_pvp 异常: {type(e).__name__}: {e}", False, results)
+    finally:
+        db.close()
+        for suffix in ("", "-wal", "-shm"):
+            q = Path(str(db_path) + suffix)
+            if q.exists():
+                q.unlink()
+    print("\n=== 攻击魔法 vs 玩家（还原原版魔法 PvP）===")
+    for name, ok, *detail in results:
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}"
+              + (f"  {detail[0]}" if detail else ""))
+    failed = sum(1 for _, ok in results if not ok)
+    print(f"  魔法 PvP 小计: {len(results) - failed} PASS / {failed} FAIL")
+    return failed
+
+
 def run_live(port: int) -> int:
     try:
         ws = WS("127.0.0.1", port, "/ws", timeout=0.5)
@@ -1515,7 +1859,7 @@ def main() -> int:
     ap.add_argument("--live", type=int, metavar="PORT", help="追加真实 WS 冒烟")
     a = ap.parse_args()
     failed = (run_offline() + run_success_paths() + run_bots()
-              + run_guard_summon())
+              + run_guard_summon() + run_magic_pvp())
     code = 0 if failed == 0 else 1
     if a.live and code == 0:
         code = run_live(a.live)

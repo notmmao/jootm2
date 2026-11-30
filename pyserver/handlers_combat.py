@@ -10,7 +10,7 @@ import random
 from typing import Any
 
 from .util import (
-    BAG_SIZE, RED_NAME_PK_POINT, SIGHT_RANGE, U_ARMRINGL, U_BUJUK, U_WEAPON, _int,
+    BAG_SIZE, SIGHT_RANGE, U_ARMRINGL, U_BUJUK, U_WEAPON, _int,
     calc_get_exp, delphi_round, direction_delta, direction_toward, java_div,
     java_round, now_ms, random_mine_dura,
 )
@@ -235,14 +235,36 @@ class CombatHandlers:
         m.last_hiter_id = p.id
         m.target_id = p.id
 
+    def _magic_can_struck(self, p, target) -> bool:
+        """攻击魔法能否对该目标结算伤害（原版 ``IsProperTarget`` 在本服两类
+        目标上的口径，Magic.pas:282/408/438、MagBigExplosion :1182）：
+        怪 = 活物（自家宝宝另由调用方排除）；玩家 = 活物且过近战同一套 PvP 闸门。
+        """
+        if target is None or target is p or not target.alive:
+            return False          # 原版 IsAttackTarget 开头：BaseObject = Self → False
+        if isinstance(target, Monster):
+            return True
+        if isinstance(target, Player):
+            return not self.world.pvp_block_reason(p, target)
+        return False
+
     def _broadcast_magic_hit(self, p, m, damage: int, magic_id: int) -> None:
         w = self.world
         if damage > 0:
-            self._hate(m, p)
-            # 原版 ObjBase.pas:4515-4517：魔法伤害对 m_boAnimal 扣
-            # m_nMeatQuality（nDamage*1000），魔法打死的动物肉品质极低。
-            if isinstance(m, Monster) and m.meat_quality > 0:
-                m.meat_quality = max(0, m.meat_quality - damage * 1000)
+            if isinstance(m, Player):
+                # 原版 RM_MAGSTRUCK → StruckDamage（ObjBase.pas:22461-22560）：
+                # 玩家在魔法上只吃 MAC 减伤、没有 max(1,…) 兜底，扣血同时磨
+                # 装备/断回血，攻击者是玩家再置灰名——与近战 PvP 同一条链路
+                # （world.wear_struck）。受害者侧的记仇（SetLastHiter，
+                # ObjBase.pas:5481）本服 Player 无 last_hiter_id 槽位、也没有
+                # 消费方，故不写；反击依赖施法者的 target_id（见 _delayed_magic）。
+                w.wear_struck(m, damage, attacker=p)
+            else:
+                self._hate(m, p)
+                # 原版 ObjBase.pas:4515-4517：魔法伤害对 m_boAnimal 扣
+                # m_nMeatQuality（nDamage*1000），魔法打死的动物肉品质极低。
+                if isinstance(m, Monster) and m.meat_quality > 0:
+                    m.meat_quality = max(0, m.meat_quality - damage * 1000)
         # noAttackAnim：原版 RM_MAGSTRUCK 只给目标发挥击，施法者的动作由
         # RM_SPELL（spellCast）负责——不带此标记前端会把施法动作覆盖成挥砍
         # （表现为「法师施法动作像砍怪」，道士同病）。
@@ -317,6 +339,12 @@ class CombatHandlers:
 
     def _kill_if_dead(self, p, m, now: int) -> None:
         if m.hp <= 0:
+            if isinstance(m, Player):
+                # 魔法打死玩家：走近战同一死亡链路（PK 点/灰名结算/掉落/尸体）。
+                # 不给击杀经验——原版玩家杀人得经验由 g_Config.boKillHumanWinExp
+                # 控制，默认 False（M2Share.pas:1781），本服近战亦然。
+                self.world.kill_player(m, p)
+                return
             self.world.kill_monster(m, now, p)
             self._grant_exp(p, m)
 
@@ -437,26 +465,13 @@ class CombatHandlers:
             return 12, 0
         return 0, 0
 
-    def _is_teammate(self, p, target) -> bool:
-        """同队玩家不可互相攻击（原版 HAM_GROUP，Grobal2.pas:580）。
-        本服无攻击模式切换 UI，直接用「同队互助」兜底。"""
-        party = self.world.party_of(p.id)
-        return party is not None and target.id in party.member_ids
-
     def _pvp_block_reason(self, p, target) -> str:
-        """原版 CheckAttackRule2（ObjBase.pas:7917-7935）的等级压制：
-        高级红名（Lv>10, PKLevel>=2）不能攻击低级（Lv<=10）非红名，反之亦然。
-        安全区（:7922）与换图 3 秒保护（:7938）本项目无对应状态，暂不实现。
+        """玩家目标是否被 PvP 闸门挡下（返回拒绝理由，"" = 放行）。
+
+        实现已搬到 ``GameWorld.pvp_block_reason``（world.py）——攻击魔法与火墙
+        在 world 侧结算，必须和近战读同一份闸门，不能有第二套口径。
         """
-        if self._is_teammate(p, target):
-            return "不能攻击队友。"
-        me_red = p.pk_point >= RED_NAME_PK_POINT
-        tg_red = target.pk_point >= RED_NAME_PK_POINT
-        if me_red and p.level > 10 and target.level <= 10 and not tg_red:
-            return "对方是低级玩家，不能攻击。"
-        if not me_red and p.level <= 10 and tg_red and target.level > 10:
-            return "对方等级比你高，无法攻击。"
-        return ""
+        return self.world.pvp_block_reason(p, target)
 
     def _attack_player(self, p, target) -> None:
         w = self.world
@@ -895,7 +910,9 @@ class CombatHandlers:
             if not p.map.inside(x, y):
                 break
             a = self._find_target_at(p.map, x, y)
-            if isinstance(a, Monster) and a.alive and magic_hits(a):
+            # 原版每格取一个 GetMovingObject，闸门只有 IsProperTarget +
+            # Random(10) >= m_nAntiMagic（ObjBase.pas:2547-2549）——玩家也在列。
+            if self._magic_can_struck(p, a) and magic_hits(a):
                 # 每个目标都从原始 pwr 重新算，不能沿用上一个目标的结果累乘
                 # （旧实现写成 cur_pwr *= 1.5，第 n 个目标变成 1.5ⁿ，已修正）。
                 cur_pwr = delphi_round(pwr * 1.5) if undead_attack else pwr
@@ -1218,10 +1235,12 @@ class CombatHandlers:
         # 石像态不可选中（IsProperTarget 排除 BoStoneMode，ObjBase.pas:8062）
         if isinstance(target, Monster) and target.stone:
             target = None
-        # 同队/等级压制玩家不可被攻击魔法选中（原版 HAM_GROUP / CheckAttackRule2）；
-        # 治疗系不受限。
+        # 和平模式/同队/等级压制的玩家不可被攻击魔法选中（原版 IsAttackTarget 的
+        # HAM_PEACE/HAM_GROUP + IsProtectTarget）；治疗系不受限。闸门与近战共用
+        # world.pvp_block_reason，拒绝理由照近战一样回给施法者。
         if (not is_heal_magic(magic_id) and isinstance(target, Player)
-                and self._pvp_block_reason(p, target)):
+                and (block := self._pvp_block_reason(p, target))):
+            w.send_system(p, block)
             target = None
         if isinstance(target, Monster):
             p.target_id = target.id
@@ -1232,7 +1251,8 @@ class CombatHandlers:
 
         cast_tx, cast_ty = tx, ty
         blocked = False
-        if magic_id in (1, 5, 13) and isinstance(target, Monster):
+        # MagCanHitTarget 只看法球能不能飞过去，与目标的种类无关（怪/人都查）。
+        if magic_id in (1, 5, 13) and isinstance(target, (Monster, Player)):
             bp = self._blocked_point(p, target)
             if bp is not None:
                 cast_tx, cast_ty, blocked = bp[0], bp[1], True
@@ -1285,37 +1305,57 @@ class CombatHandlers:
         return int(a.combat.get("antiPoison", 0)) if isinstance(a, Player) else 0
 
     def _delayed_magic(self, p, target, pwr: int, magic_id: int, now: int) -> int:
-        """``RM_DELAYMAGIC`` 结算（ObjBase.pas:7393-7410）。
+        """``RM_DELAYMAGIC`` 结算（ObjBase.pas:4565-4581）。
 
         原版是**两步**：先用原始 magpwr 调一次 ``GetMagStruckDamage`` 当门槛
         （``n > 0`` 才继续），然后对 ``RaceServer >= RC_ANIMAL`` 把**原始**
         magpwr ×1.2，最后 RM_MAGSTRUCK 用放大后的值再扣一次 MAC / 过魔法盾。
         两处调用都掷 MAC 随机，这是原版行为，照抄。
+
+        目标可以是怪也可以是玩家（``IsProperTarget`` 无 race 闸门，
+        Magic.pas:282/408/438）；玩家走 :4576 的 SetTargetCreat + 近战同一套
+        受害者结算（``_broadcast_magic_hit`` / ``_kill_if_dead``）。
         """
         if target is None or not target.alive:
             return 0
-        # 门槛：原版 :7400 `n := target.GetMagStruckDamage(self, magpwr)`，
+        # 门槛：原版 :4573 `if target.GetMagStruckDamage(self, magpwr) > 0`，
         # 只看结果是否 >0，不把 n 作为后续伤害。
         if mag_struck_damage(target, pwr, now) <= 0:
             return 0
-        # 原版 :7403 对动物/怪物 ×1.2（怪比玩家多掉血），玩家 race=0 不受影响。
+        # 原版 :4576 门槛一过就 SetTargetCreat：施法者记住打中的目标。
+        # （怪在 castMagic 里已置位，这里补上玩家目标——Bot 的 _find_attacker
+        # 与托管的反击选怪都读这个字段。）
+        p.target_id = target.id
+        # 原版 :4578 只对 RaceServer >= RC_ANIMAL 折算 ×1.2（怪比玩家多吃魔法），
+        # 玩家 race=RC_PLAYOBJECT=0 不受影响。
         if getattr(target, "race", 0) >= RC_ANIMAL:
             pwr = delphi_round(pwr * 1.2)
         dmg = mag_struck_damage(target, pwr, now)
         if dmg <= 0:
             return 0
+        # RM_MAGSTRUCK 之后仍要过 StruckDamage（ObjBase.pas:4513 → :22461），
+        # 红毒在那里把受击伤害放大 1.2（:22472-22475），怪/人同一条。
+        dmg = green_poison_bonus(target, dmg)
         target.hp = max(0, target.hp - dmg)
         self._broadcast_magic_hit(p, target, dmg, magic_id)
         self._kill_if_dead(p, target, now)
         return dmg
 
     def _direct_magic(self, p, target, pwr: int, magic_id: int, now: int) -> int:
-        """``RM_MAGSTRUCK`` 直接结算（爆裂火焰/冰咆哮/地狱雷光/火墙）。"""
+        """``RM_MAGSTRUCK`` 直接结算（爆裂火焰/冰咆哮/地狱雷光/穿透魔法/火墙）。
+
+        原版这一步对玩家同样生效（ObjBase.pas:4500-4526 无 race 闸门）：
+        扣 MAC、过魔法盾，**没有** 近战那条 ``max(1, …)`` 保底——魔防够高就
+        是 0 伤害（``_MAX(0, nDamage - n14)``，:22446）。
+        """
         if target is None or not target.alive:
             return 0
         dmg = mag_struck_damage(target, pwr)
         if dmg <= 0:
             return 0
+        # 同 RM_DELAYMAGIC：RM_MAGSTRUCK → StruckDamage，红毒放大 1.2
+        # （ObjBase.pas:22472-22475）。
+        dmg = green_poison_bonus(target, dmg)
         target.hp = max(0, target.hp - dmg)
         self._broadcast_magic_hit(p, target, dmg, magic_id)
         self._kill_if_dead(p, target, now)
@@ -1330,7 +1370,7 @@ class CombatHandlers:
 
         # 1 火球术 / 5 大火球（Magic.pas:279-300）
         if magic_id in (1, 5):
-            if not isinstance(target, Monster) or blocked or not magic_hits(target):
+            if not self._magic_can_struck(p, target) or blocked or not magic_hits(target):
                 return False
             pwr = magic_power(p, t, lv)
             self._delayed_magic(p, target, pwr, magic_id, now)
@@ -1342,7 +1382,8 @@ class CombatHandlers:
                     if push > 0:
                         self._push_creature(target, direction_from(p.x, p.y,
                                                                   target.x, target.y), push)
-            return True
+            # 原版 :293 ``boTrain := (RaceServer >= RC_ANIMAL)``：打玩家不掉熟练度。
+            return isinstance(target, Monster)
 
         # 2 治愈术（:301）：IsProperFriend（ObjBase.pas:24192-24196）主人=自己
         # 的宝宝恒为友方，可作治疗目标；别的怪 / 别人的宝宝不可。
@@ -1366,10 +1407,12 @@ class CombatHandlers:
                 w.send_stats(target, extras={"healed": target.hp - before})
             return True
 
-        # 6 施毒术（:318-383）：毒药粉 1 张；AntiPoison 越高中毒越难
+        # 6 施毒术（:318-383）：闸门是 IsProperTarget（:357），**没有** race 过滤
+        # ——玩家可被毒（RM_POISON 结算里 :4604 同样只过 IsProperTarget）。
+        # 目标被 PvP 闸门挡下时 _cast_magic 已回过拒绝文案，这里按原版
+        # boSpellFail（:355/:379）静默软失败，不再补「没有目标。」。
         if magic_id == 6:
-            if not isinstance(target, Monster):
-                w.send_system(p, "没有目标。")
+            if not self._magic_can_struck(p, target):
                 return False
             am = self._find_amulet(p, 2, 1)
             if am is None:
@@ -1377,6 +1420,8 @@ class CombatHandlers:
                 return False
             slot, item, st = am
             self._use_amulet(p, slot, item, 1)
+            # 原版 :378 SetTargetCreat 在 :364 的抵抗判定**之外**——抵抗了也记目标。
+            p.target_id = target.id
             if random.randrange(self._anti_poison(target) + 7) > 6:
                 w.send_system(p, f"{target.name} 抵抗了施毒术。")
                 return False
@@ -1390,6 +1435,15 @@ class CombatHandlers:
             else:                                        # 黄色药粉 = POISON_DAMAGEARMOR（红毒，降防）
                 target.poison_armor_until = now + n * 1000
                 w.send_system(p, f"对 {target.name} 施放了红毒。")
+            if isinstance(target, Player):
+                # 原版 RM_POISON 里双方都是玩家 → SetPKFlag(施法者) + SetLastHiter
+                # （ObjBase.pas:4607-4611）：毒人也是「动手」，受害者获得正当防卫
+                # 资格，毒跳致死的 PK 点归道士（_apply_poison 读 poison_hiter_id）。
+                w.mark_illegal_attack(p, target, now)
+                target.poison_hiter_id = p.id
+                # 原版 MakePosion 只对 RC_PLAYOBJECT 发提示
+                # （ObjBase.pas:22752-22753，文案 M2Share.pas:2972）。
+                w.send_system(target, f"你中毒了[时间:{n}秒，点数:{point}点].")
             w.send_stats(target)
             return True
 
@@ -1420,17 +1474,21 @@ class CombatHandlers:
                     return False
                 slot, item, _st = am
                 self._use_amulet(p, slot, item, 1)
-            if not isinstance(target, Monster) or blocked or not magic_hits(target):
+            if not self._magic_can_struck(p, target) or blocked or not magic_hits(target):
                 return False
             if magic_id == 11:
                 pwr = magic_power(p, t, lv)
-                undead = target.template.undead if target.template else 0
+                # 不死系加成只看模板（Magic.pas:412 m_btLifeAttrib = LA_UNDEAD），
+                # 玩家无 template → 不加成。
+                tpl = getattr(target, "template", None)
+                undead = tpl.undead if tpl is not None else 0
                 if undead == 1:
                     pwr = delphi_round(pwr * 1.5)   # 只有雷电术对不死系 ×1.5
             else:
                 pwr = taoist_power(p, t, lv)        # 灵魂火符走 SC，无不死系加成
             self._delayed_magic(p, target, pwr, magic_id, now)
-            return True
+            # 原版 :415 / :444 boTrain 同样要求 RaceServer >= RC_ANIMAL。
+            return isinstance(target, Monster)
 
         # 14 幽灵盾 / 15 神圣战甲术（:451-460 MagMakeDefenceArea）
         # 同属 CheckAmulet(1,1) 的 case 块（Magic.pas:414-416），两种盾都吃 1 张护身符。
@@ -1590,9 +1648,21 @@ class CombatHandlers:
             pwr = magic_power(p, t, lv)
             hit = 0
             for nb in w.nearby(p.map, tx, ty, 1):
-                if isinstance(nb, Monster) and nb.alive and nb.master_id != p.id:
-                    if self._direct_magic(p, nb, pwr, magic_id, now) > 0:
-                        hit += 1
+                # MagBigExplosion（Magic.pas:1180-1187）逐个 IsProperTarget，
+                # **没有 race 闸门**——站在圈里的玩家同样挨一发 RM_MAGSTRUCK。
+                if nb is p or not self._magic_can_struck(p, nb):
+                    continue
+                if isinstance(nb, Monster) and nb.master_id == p.id:
+                    continue        # 自家宝宝不是攻击目标（IsProperTarget :21510）
+                # :1170 函数签名 `MagBigExplosion(BaseObject: TBaseObject; …)`
+                # 且 :511 以 `MagBigExplosion(PlayObject, …)` 调用 → :1183 的
+                # BaseObject.SetTargetCreat(TargeTBaseObject) 是**施法者**记目标
+                # （逐个覆盖，最后一个为准），不是受害者转火。受害者转火走
+                # RM_MAGSTRUCK → SetLastHiter（本服 _broadcast_magic_hit 的
+                # _hate 已覆盖 Monster 侧）。
+                p.target_id = nb.id
+                if self._direct_magic(p, nb, pwr, magic_id, now) > 0:
+                    hit += 1
             w.send_system(p, f"{t.name} 击中了 {hit} 个目标。" if hit > 0 else "没有命中目标。")
             return hit > 0
 
@@ -1601,11 +1671,17 @@ class CombatHandlers:
             pwr = magic_power(p, t, lv)
             hit = 0
             for nb in w.nearby(p.map, p.x, p.y, 2):
-                if isinstance(nb, Monster) and nb.alive and nb.master_id != p.id:
-                    undead = nb.template.undead if nb.template else 0
-                    part = pwr if undead == 1 else pwr // 10
-                    if self._direct_magic(p, nb, part, magic_id, now) > 0:
-                        hit += 1
+                # MagElecBlizzard（Magic.pas:1202-1213）同样只过 IsProperTarget；
+                # 非不死系只吃 pwr div 10，玩家不是不死系 → 同样只有 1/10。
+                if nb is p or not self._magic_can_struck(p, nb):
+                    continue
+                if isinstance(nb, Monster) and nb.master_id == p.id:
+                    continue
+                tpl = getattr(nb, "template", None)
+                undead = tpl.undead if tpl is not None else 0
+                part = pwr if undead == 1 else pwr // 10
+                if self._direct_magic(p, nb, part, magic_id, now) > 0:
+                    hit += 1
             w.send_system(p, f"{t.name} 击中了 {hit} 个目标。" if hit > 0 else "没有命中目标。")
             return hit > 0
 
