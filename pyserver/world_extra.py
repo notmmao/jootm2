@@ -1158,6 +1158,7 @@ class WorldExtra:
                     hp=t.hp, max_hp=t.hp, level=t.level, race=t.race,
                     race_img=t.raceImg, appr=t.appr, template=t,
                     spawn_x=pos[0], spawn_y=pos[1], master_id=owner.id)
+        m.master_name = owner.name
         m.exp = t.exp
         self.add_actor(m, owner.map)
         self.combat_state.setdefault("pets", {})[m.id] = owner.id

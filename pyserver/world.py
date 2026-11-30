@@ -1154,6 +1154,10 @@ class Monster(Actor):
     pending_respawn: bool = False
     target_id: int = -1
     master_id: int = -1
+    # 主人名（原版 GetShowName 的「名(主人名)」后缀来源，ObjBase.pas:2660-2662）。
+    # 召唤怪出生即带（spawn_summon）；诱惑怪的 master_id 在 handlers_combat 直改，
+    # 由 _summon_ai 首轮补上并广播刷新（用户 2026-11-30 #9）。
+    master_name: str = ""
     last_hiter_id: int = -1
     slave_exp: int = 0
     slave_exp_level: int = 0
@@ -1267,9 +1271,15 @@ class Monster(Actor):
             # 普通怪仍是原版默认白；增强模式打开时前端按这个索引着色。
             o["nameColor"] = NAME_COLOR_DEFAULT
         if self.master_id >= 0:
-            # 原版客户端靠名字里的「名(主人名)」括号识别宝宝（ClMain.pas:2852），
-            # 本服宝宝名字不带括号 → 显式下发 masterId 供前端过滤误伤。
+            # 显式下发 masterId 供前端过滤误伤（小地图自家宝宝点色同用此字段）。
             o["masterId"] = self.master_id
+            if self.master_name:
+                # 原版 GetShowName（ObjBase.pas:2660-2662）：基名先过
+                # FilterShowName，再拼「(主人名)」——后缀不经截断过滤，主人名
+                # 含数字不会被吃掉；客户端靠括号识别宝宝（ClMain.pas:2870）。
+                # 诱惑怪的 master_id 由 handlers_combat 直改，master_name 由
+                # _summon_ai 首轮补齐（用户 2026-11-30 #9）。
+                o["name"] = o["name"] + "(" + self.master_name + ")"
         # 尸体仍要作为实体下发给客户端（原版 SM_DEATH 保留 actor，画 ActDeath 帧）
         o["alive"] = self.alive
         o["corpse"] = (not self.alive and self.corpse_until > 0)
@@ -3798,6 +3808,13 @@ class GameWorld(WorldExtra):
         master = self.actor(m.master_id)
         if not isinstance(master, Player) or not master.alive:
             return
+        if m.master_name != master.name:
+            # 诱惑成功的怪 master_id 就地改写（handlers_combat._tamming），
+            # 客户端此前收到的 entityAdd 没有主人信息 → 首轮补名并重播
+            # entityAdd，名字「(主人名)」后缀与小地图蓝点即时生效
+            # （原版靠 GetShowName 括号，ObjBase.pas:2660-2662）。
+            m.master_name = master.name
+            self.broadcast_entity_add(m)
         # 原版 TSlave.Run（ObjMon.pas:489-495）：主人换图、或拉开超过 20 格时
         # ``SpaceMove(master.map, backX, backY, 1)`` 直接瞬移跟过去（不是留在原地）。
         if (master.map is not m.map

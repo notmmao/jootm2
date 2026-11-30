@@ -3,7 +3,7 @@
 
 import { Scene } from './Scene.mjs';
 import { SelectCharScene } from '../ui/SelectCharScene.mjs';
-import { MapActor, FLOOR_FALLBACK } from '../map/MapActor.mjs';
+import { MapActor, FLOOR_FALLBACK, paletteFill } from '../map/MapActor.mjs';
 import { ActorSprite } from '../actor/ActorSprite.mjs';
 import * as A from '../actor/actorData.mjs';
 import { getLib } from '../image/Images.mjs';
@@ -2205,8 +2205,8 @@ export class PlayScene extends Scene {
         return null;
     }
 
-    /** 自家召唤物（原版 ClMain.pas:2852 靠名字带「(主人名)」识别不攻击；
-     *  本服宝宝名字无括号，服务端显式下发 masterId）。 */
+    /** 自家召唤物（原版 ClMain.pas:2870 靠名字带「(主人名)」括号识别不攻击；
+     *  本服服务端已按原版口径下发带括号名字，但判归属仍用 masterId，不解析名字）。 */
     _isOwnSlave(e) {
         return !!e && e.type === 'monster' && e.masterId === (this.self && this.self.id);
     }
@@ -3221,10 +3221,14 @@ export class PlayScene extends Scene {
             ctx.fillStyle = color;
             ctx.fillRect(mx - 1, my - 1, 3, 3);
         };
+        // 自家宝宝（召唤/诱惑，masterId=自己）：原版 DrawMiniMap 按名字括号
+        // 匹配主人后画调色板 252 蓝点（PlayScn.pas:867-874），本服按 masterId
+        // 判归属；他人宝宝与野怪仍红（用户 2026-11-30 #9）。
+        const petDot = paletteFill(252) || '#4a7bff';
         for (const e of this.entities.values()) {
             if (e.id === p.id || e.alive === false) continue;
             if (e.type === 'monster') {
-                dot(e.x, e.y, '#f87171');
+                dot(e.x, e.y, e.masterId === p.id ? petDot : '#f87171');
             } else if (e.type === 'npc') {
                 dot(e.x, e.y, '#e5c07b');
             } else {
@@ -3455,9 +3459,11 @@ export class PlayScene extends Scene {
             ctx.fillStyle = color;
             ctx.fillRect(dx - 1, dy - 1, 3, 3);
         };
+        // 自家宝宝蓝点（与小地图/原版 PlayScn.pas:867-874 同口径）
+        const petDot = paletteFill(252) || '#4a7bff';
         for (const e of this.entities.values()) {
             if (e.alive === false || e.id === this.self.id) continue;
-            if (e.type === 'monster') dot(e.x, e.y, '#f87171');
+            if (e.type === 'monster') dot(e.x, e.y, e.masterId === this.self.id ? petDot : '#f87171');
             else if (e.type === 'npc') dot(e.x, e.y, '#e5c07b');
             else dot(e.x, e.y, '#7dd3fc');
         }

@@ -28,7 +28,7 @@ const HUD_DEFAULTS = Object.freeze({
 });
 
 /** 调色板索引 → CSS 颜色（原版 GetRGB 用 DefColorTable 同一张表）。 */
-function paletteFill(idx) {
+export function paletteFill(idx) {
     if (idx == null) return null;
     const i = Number(idx) * 4;
     if (!Number.isInteger(i) || i < 0 || i + 2 >= PALETTE_RGBA.length) return null;
