@@ -318,17 +318,24 @@ def run_success_paths() -> int:
               results)
         h["magicKeyChange"](s1, {"type": "magicKeyChange", "magicId": 7, "key": 0})
 
-        # 丢弃 → 拾取
+        # 丢弃 → 走上落点格 → 拾取（玩家丢弃走 GetDropPosition 半径 1 散射，
+        # 脚下格被自己占，物品必落邻格；拾取要求站在物品格上，ObjBase.pas:1696）
         s1.messages.clear()
         h["drop"](s1, {"type": "drop", "makeIndex": eq_mi})
         ground = [g for g in w.ground_items.values() if g.item is not None]
         check("丢弃生成地面物品", len(ground) > 0, results)
         if ground:
             gi = ground[0]
+            check("丢弃不落脚下格（原版散射，2026-11-30 对齐）",
+                  (gi.x, gi.y) != (p.x, p.y)
+                  and max(abs(gi.x - p.x), abs(gi.y - p.y)) == 1, results)
+            old_x, old_y = p.x, p.y
+            p.x, p.y = gi.x, gi.y      # 走上落点格
             s1.messages.clear()
             h["pickup"](s1, {"type": "pickup", "itemId": gi.id})
             check("拾取后物品回背包且地面项消失",
                   gi.id not in w.ground_items and p.bag_item(eq_mi) is not None, results)
+            p.x, p.y = old_x, old_y    # 归位：后续交易/组队段依赖 p↔mate 的相对站位
 
         # 购买：原版 TMerchant.ClientBuyItem 只在 m_GoodsList（[goods] 货单）
         # 里找商品，货单外的 StdItems 模板一律不能买。

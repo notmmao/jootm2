@@ -543,18 +543,30 @@ class WorldExtra:
             a.seen_ground.discard(gi.id)
 
     def drop_instance(self, p, it: dict) -> GroundItem:
-        # 原版玩家丢物品也走 DropItemDown(1) 的 GetDropPosition，但脚下格通常
-        # 空着，这里保留「丢在脚下」的交互；格上限/金币合并仍按 AddToMap。
-        gi = GroundItem(self.new_id(), it, 0, p.x, p.y, now_ms(), p.map)
+        # 原版玩家丢弃走 GetDropPosition（用户 2026-11-30「一块地应只扔一件」
+        # 取证）：ClientDropItem → DropItemDown(UserItem, 1, False)
+        # （ObjBase.pas:16265 → :1620），半径 nRange=1 逐格找**完全空格**
+        # （GetItemEx=nil 且 bo2C，Envir.pas:1276-1310）。丢物者自己是脚下格
+        # 的活 OS_MOVINGOBJECT → bo2C=False，物品**不会落在脚下**，而是散射到
+        # 周围第一块空格——这就是原版「一块地一件」的常态；8 邻格全占时才回退
+        # 占用最少格（原版 n24<8），AddToMap 的 5 件硬上限仍生效。
+        # （金币丢弃是另一条：DropGoldDown 半径 3，见 drop_gold。）
+        pos = self.scatter_pos(p.map, p.x, p.y, 1)
+        x, y = pos if pos is not None else (p.x, p.y)
+        gi = GroundItem(self.new_id(), it, 0, x, y, now_ms(), p.map)
         self.add_ground_item(gi)
         return gi
 
     def drop_item(self, p, make_index: int) -> bool:
         for i, it in enumerate(p.bag):
             if int(it.get("makeIndex", 0)) == make_index:
-                p.bag.pop(i)
-                self.drop_instance(p, it)
-                return True
+                # 原版 DropItemDown 失败（AddToMap 拒绝）时 Dispose(MapItem)、
+                # 物品留在背包不丢（ObjBase.pas:1622,1641-1644）。
+                gi = self.drop_instance(p, it)
+                if gi.id in self.ground_items:
+                    p.bag.pop(i)
+                    return True
+                return False
         return False
 
     def _can_pick_owner(self, p, gi) -> bool:
