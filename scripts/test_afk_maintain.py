@@ -103,10 +103,14 @@ def make_env(bag, repairable=True, repair_calls=None, use_calls=None,
         100: SimpleNamespace(stdMode=5, durabilityMax=100, name="破魂"),   # 武器
         200: SimpleNamespace(stdMode=31, shape=9, name="卷包"),            # 卷包
         300: SimpleNamespace(stdMode=0, name="金创药"),                    # 药水
+        301: SimpleNamespace(stdMode=0, acMin=0, macMin=50, price=80, name="魔法药"),
     }
     npc = SimpleNamespace(id=55, merchant=True, map=None, x=10, y=10, name="铁匠",
                           script=None)
     p = SimpleNamespace(bag=bag, equipment=eq, x=10, y=10, job=0,
+                        # unbind_need（#12 按类型触发）要读血量/蓝量：默认
+                        # 「红有缺口、蓝满」，与打怪耗血的托管实况一致。
+                        hp=50, max_hp=100, mp=100, max_mp=100,
                         map=SimpleNamespace(name="0"), session=object(),
                         bag_item=lambda mi: next(
                             (x for x in bag if int(x.get("makeIndex", 0)) == mi),
@@ -161,14 +165,20 @@ pilot = make_pilot()
 srv, w, p = make_env([item(2, 200), item(3, 300)], use_calls=uses)
 acted = pilot._supply_maintain(srv, w, p, now=10000)
 check("有散药时不解捆", acted is False and len(uses) == 0, str(uses))
-# 蓝药也算可喝（macMin>0），不该因为「只补红」而拆捆
+# #12（用户 2026-11-30）反向：红枯竭、包里只有散装蓝药时，红捆**该拆**——
+# 旧「任一散药在手就不拆」口径把法师锁死在散装红药上，永不拆蓝捆。
 uses = []
 pilot = make_pilot()
-w.item_templates[300] = SimpleNamespace(stdMode=0, acMin=0, macMin=50,
-                                        price=80, name="魔法药")
-srv, w, p = make_env([item(2, 200), item(3, 300)], use_calls=uses)
+srv, w, p = make_env([item(2, 200), item(3, 301)], use_calls=uses)   # 红捆 + 蓝散
 acted = pilot._supply_maintain(srv, w, p, now=10000)
-check("只有蓝药也不解捆", acted is False and len(uses) == 0, str(uses))
+check("红枯竭且只有蓝散药 → 拆红捆", acted is True and len(uses) == 1, str(uses))
+# 对照：蓝枯竭但包里只有红捆 → 类型不符，不拆（等新类型的捆，别拆错）
+uses = []
+pilot = make_pilot()
+srv, w, p = make_env([item(2, 200), item(3, 300)], use_calls=uses)   # 红捆 + 红散
+p.mp = 0                                                             # 蓝枯竭
+acted = pilot._supply_maintain(srv, w, p, now=10000)
+check("蓝枯竭但只有红捆 → 不拆", acted is False and len(uses) == 0, str(uses))
 
 print("\n[4] 开关关闭")
 for key, label in (("repair_enabled", "修理关闭"), ("unbind_enabled", "解捆关闭")):

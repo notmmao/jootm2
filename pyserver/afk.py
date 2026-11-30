@@ -247,11 +247,14 @@ def amulet_sheets(w, p) -> int:
     return total
 
 
-def unbind_candidate(w, p, skip_mi=frozenset()):
-    """背包里第一件能拆出**药水**的捆包（StdMode31 + UnbindList 目标 StdMode0）。
+def unbind_candidate(w, p, skip_mi=frozenset(), need: str = ""):
+    """背包里第一件能拆出**所需类型药水**的捆包（StdMode31 + UnbindList 目标 StdMode0）。
 
     在线托管与离线补给共用同一判据（用户 2026-11-29），避免一边能拆一边
     把捆包当杂物卖掉；`skip_mi` 是本轮已试过但没拆成的 makeIndex。
+    ``need``（用户 2026-11-30 #12）："" = 任意药捆（旧行为）；"hp"/"mp" = 只拆
+    目标能补该资源的捆（双回目标两边都算）；"both" = 目标补红或补蓝皆可。
+    与 ``count_potions`` 同口径：按目标模板 acMin/macMin 分类。
     """
     for it in p.bag:
         mi = int(it.get("makeIndex", 0))
@@ -264,8 +267,15 @@ def unbind_candidate(w, p, skip_mi=frozenset()):
         if not target_name:
             continue
         target_t = w.item_template_by_name(target_name)
-        if target_t is not None and target_t.stdMode == 0:
-            return it
+        if target_t is None or target_t.stdMode != 0:
+            continue
+        if need == "hp" and target_t.acMin <= 0:
+            continue
+        if need == "mp" and target_t.macMin <= 0:
+            continue
+        if need == "both" and target_t.acMin <= 0 and target_t.macMin <= 0:
+            continue
+        return it
     return None
 
 
@@ -325,20 +335,34 @@ def count_potions(w, p) -> tuple[int, int]:
     return hp, mp
 
 
-def has_drinkable_potion(w, p) -> bool:
-    """背包里还有**能直接喝**的散装药吗（StdMode0 且补红或补蓝）。
+def unbind_need(w, p) -> str:
+    """当前该拆**哪类**药捆："hp" / "mp" / "both" / ""（= 什么都不该拆）。
 
-    用户 2026-11-29「解捆必须保守」：只要有散药可喝就**绝不拆捆**。
-    拆一捆是 1 格换 6 格，角色一边打一边喝、补给又不断买药，反复拆
-    会把背包迅速撑满（捆包本身只占 1 格）。在线托管与离线补给共用
-    本判据，避免一边能拆一边为了「低于保留线」而爆包。
+    用户 2026-11-29「解捆必须保守」的本意是**同类散装药没喝完不拆**
+    （拆一捆 1 格换 6 格，反复拆会撑爆背包）；旧实现用
+    ``hp>0 or mp>0`` 一刀切，副作用（用户 2026-11-30 #12）：法师背包
+    有散装红药、MP 已空、蓝药只剩捆 → 永远不拆蓝捆 → 没蓝停手。
+    现改为按类型枯竭触发：
 
-    口径与 ``count_potions`` / ``_find_potion`` / ``_find_mana_potion``
-    一致（含双回药），不做职业过滤：任一职业喝任一药都有效，只是
-    策略上优先级不同；只要有药就先喝完再考虑拆捆。
+    * 红：同类散药（补红的 StdMode0，含双回药）为 0 **且** hp < max_hp；
+    * 蓝：同类散药（补蓝的 StdMode0，含双回药）为 0 **且** mp < max_mp；
+    * 两类都枯竭 → "both"。
+
+    口径与 ``count_potions`` / ``unbind_candidate`` 一致，不做职业过滤
+    （战士没有散装蓝药也不会因"mp"去拆——只有 mp 确有缺口时才触发）。
+    在线托管 ``AutoPilot._maybe_unbind`` 与离线补给
+    ``OfflinePilot._supply_maintain`` 共用本判据。
     """
-    hp, mp = count_potions(w, p)
-    return hp > 0 or mp > 0
+    hp_loose, mp_loose = count_potions(w, p)
+    need_hp = hp_loose == 0 and p.hp < p.max_hp
+    need_mp = mp_loose == 0 and p.mp < p.max_mp
+    if need_hp and need_mp:
+        return "both"
+    if need_hp:
+        return "hp"
+    if need_mp:
+        return "mp"
+    return ""
 
 
 def claim_gift(world, p) -> tuple[bool, str]:
@@ -1499,8 +1523,11 @@ class OfflinePilot(AutoPilot):
         return best
 
     def _supply_unbind_candidate(self, w, p):
-        """背包里能拆出药水的卷包（StdMode 31 + UnbindList 目标是 StdMode 0）。"""
-        return unbind_candidate(w, p, skip_mi=self.supply_unbound)
+        """背包里能拆出**所需类型**药水的卷包（判据 unbind_need，与在线同口径）。"""
+        need = unbind_need(w, p)
+        if not need:
+            return None
+        return unbind_candidate(w, p, skip_mi=self.supply_unbound, need=need)
 
     def _log_repair(self, srv, w, p, *, where: str, ok: bool, it,
                     npc=None, dura_before: int = 0, dura_after: int = 0,
@@ -1755,11 +1782,11 @@ class OfflinePilot(AutoPilot):
         if not getattr(srv_cfg, "afk_supply_enabled", 1):
             return False
         do_repair = getattr(srv_cfg, "afk_supply_repair", 1)
-        # 解捆保守（用户 2026-11-29）：还有散药可喝就不拆捆。拆一捆 1 格换
-        # 6 格，补给又不断买药，反复拆会迅速撑爆背包；先把现有药喝完再说。
+        # 解捆保守（用户 2026-11-29）：同类散药没喝完就不拆该类的捆——
+        # 拆一捆 1 格换 6 格，补给又不断买药，反复拆会迅速撑爆背包。
+        # #12 起按类型触发（unbind_need）：法师攥着散装红药也要能拆蓝捆。
         do_unbind = (getattr(srv_cfg, "afk_supply_unbind", 1)
-                     and SUPPLY_UNBIND_WHEN_LOW
-                     and not has_drinkable_potion(w, p))
+                     and SUPPLY_UNBIND_WHEN_LOW)
 
         cand = None
         mode = ""
