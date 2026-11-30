@@ -16,8 +16,11 @@ from pathlib import Path
 from typing import Any
 
 from .afk import NullSession
-from .autopilot import (AutoPilot, WALK_INTERVAL_MS, _walkable, normalize_preset)
-from .world import SIGHT_RANGE, Player, direction_delta, direction_toward, now_ms
+from .autopilot import (AutoPilot, WALK_INTERVAL_MS, _walkable,
+                        attack_interval_ms, normalize_preset)
+from .handlers_combat import skill_level, spell_cost
+from .world import (SIGHT_RANGE, Monster, Player, direction_delta,
+                    direction_toward, now_ms)
 
 DEFAULT_CHAT_EVERY = (180, 420)      # 台词间隔区间（秒）
 REVIVE_DELAY_MS = 10_000             # Bot 死亡后躺尸几秒再回城复活
@@ -28,6 +31,15 @@ DEFAULT_WANDER_REST_MS = (3_000, 9_000)
 # AutoPilot 刚驱动过移动的这段时间里，打怪 Bot 的漫游不再插手——
 # 两套逻辑共用同一格移动，叠加发出就是「Bot 一直走」的观感来源。
 AUTOPILOT_MOVE_MEMORY_MS = 2_000
+# 挨打反击（用户 2026-11-30：Bot 被怪/被玩家砍不还手）：受击后这段时间内
+# 持续反击；追人上限小于追怪上限——「不要追着玩家打，只追一小段」。
+DEFEND_SIGHT = 8               # 找攻击者的扫描半径（格）
+DEFEND_MEMORY_MS = 6_000       # 掉血后保持反击姿态的时长
+CHASE_MONSTER_TILES = 6        # 追怪离开受击点的最大格数
+CHASE_PLAYER_TILES = 3         # 追真人离开受击点的最大格数
+# pilot 在此窗口内出过刀/施过法/迈过步 = 正在驱动，防反逻辑对怪不插手，
+# 避免同一 Bot 两套逻辑双重出手（双倍攻速）。
+PILOT_DRIVING_MS = 1_200
 
 
 def _span(value: Any, default: tuple[int, int]) -> tuple[int, int]:
@@ -89,6 +101,13 @@ class Bot:
         self.lines = cfg.get("lines") or {}
         self.revive_at = 0
         self.pilot: BotPilot | None = None
+        # 防反状态（_tick_defense）：HP 差判受击 + 受击点追责上限
+        self.last_hp_seen = p.hp
+        self.defend_until = 0
+        self.defend_origin: tuple[int, int] | None = None
+        self.last_defend_attack_at = 0
+        self.last_defend_cast_at = 0
+        self.last_defend_move_at = 0
 
     # ---- 漫游 ----------------------------------------------------------
     def tick(self, now: int) -> None:
@@ -102,8 +121,126 @@ class Bot:
             return
         if self.mode == "fight":
             self._tick_fight(now)
+        if self._tick_defense(now):
+            self._tick_chat(now)     # 挨打也要保持人设：台词照常
+            return
         self._tick_wander(now)
         self._tick_chat(now)
+
+    # ---- 挨打反击 ------------------------------------------------------
+    def _pilot_driving(self, now: int) -> bool:
+        """fight 型 Bot 的 AutoPilot 最近是否真的在下令（出刀/施法/迈步）。"""
+        pilot = self.manager.service.autopilot.get(self.p)
+        if pilot is None or not pilot.active:
+            return False
+        last = max(getattr(pilot, "last_attack_at", 0),
+                   getattr(pilot, "last_cast_at", 0),
+                   getattr(pilot, "last_move_at", 0))
+        return 0 <= now - last < PILOT_DRIVING_MS
+
+    def _find_attacker(self) -> Player | Monster | None:
+        """找正在攻击自己的活物：服务端每条扣血链路都会把攻击者的
+        ``target_id`` 指向 Bot（怪 600ms 刷新一次，玩家在 handler 里置位）。"""
+        p = self.p
+        if p.map is None:
+            return None
+        w = self.manager.service.world
+        best, best_d = None, 10 ** 9
+        for a in w.nearby(p.map, p.x, p.y, DEFEND_SIGHT):
+            if a is p or getattr(a, "target_id", -1) != p.id:
+                continue
+            if isinstance(a, Monster):
+                if a.master_id >= 0:
+                    continue        # 宝宝贴主人是常态，不算袭击者
+            elif isinstance(a, Player):
+                if a is p or getattr(a, "is_bot", False) or a.session is None:
+                    continue        # 只认真人；别的 Bot/已离线的锁不追
+            else:
+                continue
+            d = max(abs(p.x - a.x), abs(p.y - a.y))
+            if d < best_d:
+                best, best_d = a, d
+        return best
+
+    def _defend_cast(self, now: int, a: Player | Monster) -> bool:
+        """法师 Bot 的远程反击：只会火球(1)，够用且不必复制 _mage_fire
+        的整套选招逻辑。返回 True = 本 tick 已被施法占用。"""
+        p = self.p
+        w = self.manager.service.world
+        if p.job != 1 or 1 not in p.skills or max(abs(p.x - a.x), abs(p.y - a.y)) > 8:
+            return False
+        t = w.magic_templates.get(1)
+        if t is None:
+            return False
+        if now - p.skill_cooldown.get(1, 0) < t.delay:
+            return False
+        if now - self.last_defend_cast_at < max(t.delay, 700):
+            return False
+        if p.mp < spell_cost(t, skill_level(p, 1)):
+            return False
+        self.last_defend_cast_at = now
+        self.manager.service._cast_magic(p.session, {
+            "type": "castMagic", "magicId": 1, "targetId": a.id,
+            "targetX": a.x, "targetY": a.y})
+        return True
+
+    def _tick_defense(self, now: int) -> bool:
+        """被攻击要还手（用户 2026-11-30）。返回 True = 本 tick 由反击接管
+        （漫游让路），False = 没在挨打，照常漫游/打怪。
+
+        受击检测与 AutoPilot 同款判据（`autopilot.py:1161`）：相邻 tick HP
+        差，覆盖普攻/魔法/毒多条扣血路径；涨血不算挨打。追责口径：
+        * 怪：追到 6 格为止——正常自卫，别被一只怪牵出半个地图；
+        * 玩家：只追 3 格（「不要追着玩家打/只追一小段」）；
+        * fight 型 Bot 的 pilot 正在驱动时，对**怪**不插手（防双重出手），
+          只在其空转（safe 档 DC 上限把攻击者滤掉、Bot 站桩挨打，
+          `autopilot.py:2147` 早于 2162 的 attacker 判定）时接管；
+          对**玩家** pilot 永远不会出手（选怪只认 Monster），直接反。
+        """
+        p = self.p
+        if p.map is None:
+            return False
+        if self.last_hp_seen and p.hp < self.last_hp_seen:
+            if now >= self.defend_until:
+                self.defend_origin = (p.x, p.y)   # 新一轮挨打：重记受击点
+            self.defend_until = now + DEFEND_MEMORY_MS
+        self.last_hp_seen = p.hp
+        if now >= self.defend_until:
+            self.defend_origin = None
+            return False
+        a = self._find_attacker()
+        if a is None:
+            return False
+        limit = CHASE_MONSTER_TILES if isinstance(a, Monster) else CHASE_PLAYER_TILES
+        ox, oy = self.defend_origin or (p.x, p.y)
+        if max(abs(a.x - ox), abs(a.y - oy)) > limit:
+            return False        # 攻击者已退出追击圈：不再追，站着也追不上
+        srv = self.manager.service
+        d = max(abs(p.x - a.x), abs(p.y - a.y))
+        if d <= 1:
+            if isinstance(a, Monster) and self._pilot_driving(now):
+                return False    # pilot 正在处理这只怪
+            gap = attack_interval_ms(p.level)
+            if now - self.last_defend_attack_at >= gap:
+                self.last_defend_attack_at = now
+                srv._attack(p.session, {"type": "attack", "targetId": a.id})
+            return True
+        if self._defend_cast(now, a):
+            return True
+        if self._pilot_driving(now):
+            return True         # 追击中：pilot 在动就不叠移动指令，原地锁定
+        gm = p.map
+        if now - self.last_defend_move_at < WALK_INTERVAL_MS:
+            return True
+        if now_ms() - getattr(p, "map_change_at", 0) < 350:
+            return True
+        d_dir = direction_toward(p.x, p.y, a.x, a.y, random.randrange(8))
+        dx, dy = direction_delta(d_dir)
+        if not _walkable(gm, p.x + dx, p.y + dy):
+            return True
+        self.last_defend_move_at = now
+        srv._move(p.session, {"type": "move", "dir": d_dir, "run": False})
+        return True
 
     def _tick_fight(self, now: int) -> None:
         mgr = self.manager.service.autopilot
@@ -199,10 +336,14 @@ class BotManager:
             return None
         job = int(cfg.get("job") or 0)
         level = max(1, int(cfg.get("level") or 10))
+        # hair=0 是光头（前端只在 hair*2>1 时画头发，ActorSprite.mjs:167-173），
+        # 不能用 `or 1`——0 会被 falsy 吃掉变成 1。
+        hair_raw = cfg.get("hair")
         p = Player(id=w.new_id(), name=name, x=pos[0], y=pos[1], dir=4,
                    hp=1, mp=1, level=level, exp=0, account_id=0,
                    character_id=0, sex=int(cfg.get("sex") or 0),
-                   hair=int(cfg.get("hair") or 1), job=job, gold=0,
+                   hair=int(hair_raw) if hair_raw is not None else 1,
+                   job=job, gold=0,
                    home_map=gm.name, home_x=pos[0], home_y=pos[1],
                    map=gm, session=NullSession(), world_ref=w,
                    is_bot=True)
@@ -268,6 +409,35 @@ class BotManager:
                     "type": "takeOnItem", "slot": slot,
                     "makeIndex": int(cand.get("makeIndex", 0))})
 
+    def _redress(self, p: Player, cfg: dict) -> None:
+        """复活补装：被打掉的装备槽位重新穿回（用户 2026-11-30 反馈 Bot
+        光着身子游逛）。掉落规则见 ``world_extra._death_drops``：被怪杀每槽
+        1/30 掉、背包 1/3 散，死几次身上就空了。
+
+        口径：先捡背包里已有但没穿的穿上；背包里也没有（掉光/散光）才按
+        bots.json 的 ``items`` 重新发一件。等级/性别门槛仍走
+        ``_take_on_item`` handler 统一校验，不绕过。
+        """
+        w = self.service.world
+        if all(it is not None for it in p.equipment):
+            return
+        names = cfg.get("items") or ["木剑", "布衣(男)" if p.sex == 0 else "布衣(女)"]
+        owned = {str(it.get("name", "")) for it in p.bag if isinstance(it, dict)}
+        worn = {str(it.get("name", "")) for it in p.equipment if isinstance(it, dict)}
+        for name in names:
+            name = str(name)
+            if name not in owned and name not in worn:
+                w.give_item(p, name, 1)
+        from .autopilot import _best_wearable
+        for slot in range(len(p.equipment)):
+            if p.equipment[slot] is not None:
+                continue
+            cand = _best_wearable(w, p, slot, lambda t: True)
+            if cand is not None:
+                self.service._take_on_item(p.session, {
+                    "type": "takeOnItem", "slot": slot,
+                    "makeIndex": int(cand.get("makeIndex", 0))})
+
     def remove(self, p: Player) -> None:
         pilot = self.service.autopilot.get(p)
         if pilot is not None:
@@ -278,7 +448,8 @@ class BotManager:
         w.remove_player(p)
 
     def revive(self, p: Player) -> None:
-        """Bot 死亡复活：回出生点满状态继续溜达（已拍板「自动复活」语义）。"""
+        """Bot 死亡复活：回出生点满状态、补回被打掉的装备再继续溜达
+        （已拍板「自动复活」语义；补装为用户 2026-11-30 反馈「光着身子游逛」）。"""
         w = self.service.world
         home = w.get_or_load_map(p.home_map) or w.default_map
         p.dead = False
@@ -286,10 +457,14 @@ class BotManager:
         p.poison_ticks = 0
         p.inc_health = p.inc_spell = 0
         p.target_id = -1
-        if w.space_move(p, home.name, p.home_x, p.home_y) is not None:
-            w.broadcast_entity_add(p)
+        moved = w.space_move(p, home.name, p.home_x, p.home_y)
+        bot = self._bots.get(p.id)
+        if bot is not None:
+            self._redress(p, bot.cfg)
         p.hp, p.mp = p.max_hp, p.max_mp
         p.recompute(w)
+        if moved is not None:
+            w.broadcast_entity_add(p)   # 补装后再广播：别人看到的是穿好衣服的你
         pilot = self.service.autopilot.get(p)
         if pilot is not None:
             pilot.last_exp = p.exp

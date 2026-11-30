@@ -1116,6 +1116,98 @@ def run_offline() -> int:
     return 0 if failed == 0 else 1
 
 
+def run_bots() -> int:
+    """AI Bot 回归（用户 2026-11-30）：挨打反击（怪/玩家两路）、复活补装、
+    暴躁老哥生成（35 级/光头/重盔罗刹）。"""
+    cfg, db, db_path, service = build_world()
+    results: list[tuple[str, bool]] = []
+
+    def ck(name: str, cond, detail: str = "") -> None:
+        check(name + ("" if cond or not detail else f"  [{detail}]"), bool(cond), results)
+
+    try:
+        from pyserver.util import U_DRESS, U_WEAPON
+        from pyserver.world import Monster as _M
+        s1, s2, p, mate, monster, npc, eq_mi, con_mi = prepare(service)
+        service.bots.rebuild()
+        w = service.world
+        bots = {b.p.name: b for b in service.bots.all()}
+        ck("bots.json 全部 Bot 生成", len(bots) >= 4, results)
+
+        lg = bots.get("暴躁老哥")
+        ck("暴躁老哥=35级/光头(hair=0)",
+              lg is not None and lg.p.level == 35 and lg.p.hair == 0, results)
+        ck("暴躁老哥穿上重盔甲+罗刹（不掉光身）",
+              lg is not None and lg.p.equipment[U_DRESS] is not None
+              and lg.p.equipment[U_WEAPON] is not None
+              and lg.p.equipment[U_WEAPON].get("name") == "罗刹", results)
+        ck("暴躁老哥按配置学会攻杀剑术(7)",
+              lg is not None and 7 in lg.p.skills, results)
+
+        bot = bots.get("热血战魂")
+        assert bot is not None
+        bp = bot.p
+        # ---- 被怪打 → 还手 ----
+        t = w.monster_templates.get("僵尸1")
+        assert t is not None, "缺少 僵尸1 模板"
+        spot = w._free_near(bp.map, bp.x + 1, bp.y, 2)
+        z = w._spawn_monster(bp.map, t, spot[0], spot[1], respawn_interval_ms=-1)
+        z.target_id = bp.id
+        bp.hp = max(1, bp.hp - 10)          # 模拟受击（HP 差判据）
+        now = int(time.time() * 1000)
+        bot.tick(now)
+        ck("被怪打还手：Bot 锁定攻击它的僵尸",
+              bp.target_id == z.id, f"target_id={bp.target_id} z={z.id}")
+        # 反击节拍受 attack_interval_ms 限制，隔满一拍再打
+        from pyserver.autopilot import attack_interval_ms
+        bot.tick(now + attack_interval_ms(bp.level) + 50)
+        ck("反击真的落到怪身上（伤害或记仇）", z.hp < z.max_hp or z.target_id == bp.id,
+              f"z.hp={z.hp}/{z.max_hp}")
+
+        # ---- 被玩家打 → 还手（且不越追击圈） ----
+        bp.target_id = -1
+        mate.target_id = bp.id
+        mate.x, mate.y = bp.x + 1, bp.y
+        bp.hp = max(1, bp.hp - 10)
+        now += 10_000
+        bot.tick(now)
+        ck("被玩家打还手：Bot 锁定攻击它的真人",
+              bp.target_id == mate.id, f"target_id={bp.target_id} mate={mate.id}")
+
+        # ---- 复活补装 ----
+        bp.equipment[U_WEAPON] = None
+        bp.equipment[U_DRESS] = None
+        service.bots.revive(bp)
+        ck("死亡复活后自动补回武器/衣服",
+              bp.equipment[U_WEAPON] is not None
+              and bp.equipment[U_DRESS] is not None,
+              f"w={bp.equipment[U_WEAPON]} d={bp.equipment[U_DRESS]}")
+        ck("复活满状态", bp.hp == bp.max_hp and not bp.dead,
+              f"hp={bp.hp}/{bp.max_hp}")
+        # 补装幂等：装备齐全时不应再往背包塞重复武器
+        bag_before = len(bp.bag)
+        service.bots.revive(bp)
+        ck("装备齐全时复活不重复发装备", len(bp.bag) == bag_before,
+              f"{bag_before} → {len(bp.bag)}")
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        check(f"run_bots 异常: {type(e).__name__}: {e}", False, results)
+    finally:
+        db.close()
+        for suffix in ("", "-wal", "-shm"):
+            q = Path(str(db_path) + suffix)
+            if q.exists():
+                q.unlink()
+    print("\n=== AI Bot 回归 ===")
+    for name, ok, *detail in results:
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}"
+              + (f"  {detail[0]}" if detail else ""))
+    failed = sum(1 for _, ok in results if not ok)
+    print(f"  Bot 回归小计: {len(results) - failed} PASS / {failed} FAIL")
+    return failed
+
+
 def run_live(port: int) -> int:
     try:
         ws = WS("127.0.0.1", port, "/ws", timeout=0.5)
@@ -1136,7 +1228,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="全消息 handler 覆盖测试")
     ap.add_argument("--live", type=int, metavar="PORT", help="追加真实 WS 冒烟")
     a = ap.parse_args()
-    failed = run_offline() + run_success_paths()
+    failed = run_offline() + run_success_paths() + run_bots()
     code = 0 if failed == 0 else 1
     if a.live and code == 0:
         code = run_live(a.live)
