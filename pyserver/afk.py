@@ -464,6 +464,9 @@ class OfflinePilot(AutoPilot):
     maint_stage: str = ""         # ""=空闲，"off"=已脱下待修，"on"=修好待穿回
     gear_no_npc_maps: set = field(default_factory=set)  # 没修理商的地图（别为修理反复跑）
     gear_retry_until: int = 0     # 「装备耐久低」触发补给的长冷却（防空转）
+    supply_gear_trip: bool = False  # 本轮是否因身上装备低于修理线而升格全图距离
+                                    # （§225 破魂死角：锚点图=补给城图时 40 格
+                                    #  就地预算永远够不到商人，_supply_begin 定一次）
     anchor_map: str = ""          # 挂机锚点（补给出发前记忆）
     anchor_x: int = 0
     anchor_y: int = 0
@@ -947,6 +950,31 @@ class OfflinePilot(AutoPilot):
                 return True
         return False
 
+    def _equipped_dura_low(self, w, p) -> bool:
+        """身上武器/衣服是否仍低于 50% 修理线（**不看** supply_repaired 集合）。
+
+        与 ``_equipment_needs_repair`` 的分工：那个回答「本轮还想不想修这件」
+        （已尝试过的件要跳过，防同轮反复脱穿）；这个只回答「耐久到底修上去
+        没有」，供 ``_supply_finish/_supply_fail`` 收尾记账。刚被
+        ``_maint_reclaim`` 标记过的件，耐久没涨就是没涨——下一轮集合清空后
+        仍会重选它，若此刻不给 ``gear_retry_until`` 长冷却，长途白跑就会每
+        3 分钟重演（§225 破魂复盘的次生风险）。
+        """
+        for slot in SUPPLY_EQUIP_SLOTS:
+            if slot >= len(p.equipment):
+                continue
+            it = p.equipment[slot]
+            if it is None:
+                continue
+            t = w.item_templates.get(int(it.get("index", 0)))
+            if t is None:
+                continue
+            dura = int(it.get("durability", 0) or 0)
+            dmax = int(it.get("durabilityMax", 0) or 0)
+            if dmax > 0 and dura * 100 < dmax * SUPPLY_REPAIR_DURA_PCT:
+                return True
+        return False
+
     def _gear_needs_supply(self, w, p) -> bool:
         """身上武器/衣服是否已磨到需要专门跑一趟补给的程度。
 
@@ -1015,6 +1043,12 @@ class OfflinePilot(AutoPilot):
 
     def _supply_begin(self, srv, w, p, now: int, why: str) -> None:
         self.supply_reason = why
+        # 本轮要不要「为修装备跑远路」开局定死（§225 破魂复盘）：身上武器/
+        # 衣服低于 50% 修理线、且不在 gear 长冷却里 → 即使人在锚点图，也按
+        # 专程进城的距离预算找商人。轮中途不再翻转，避免「修好了→预算缩回
+        # 40 格→回程/卖货找不到商人」的摇摆。
+        self.supply_gear_trip = (now >= self.gear_retry_until
+                                 and self._equipment_needs_repair(w, p))
         self.supply_state = SUPPLY_GOTO_TOWN
         self.supply_since = now
         self.supply_route = []
@@ -1259,9 +1293,12 @@ class OfflinePilot(AutoPilot):
         if self.maint_stage:
             self._supply_maintain_equipped(srv, w, p, now)
             return
-        # 专程进城 → 全清口径；锚点图就地 → 低价口径
-        in_town = (p.map is not None and self.anchor_map
-                   and p.map.name != self.anchor_map)
+        # 专程进城 → 全清口径；锚点图就地 → 低价口径。
+        # §225：装备低于修理线的长途轮（supply_gear_trip）等同专程进城——
+        # 都已经走几百格了，多卖几件只是换口袋，别再用 100 金币阈值卡死。
+        in_town = ((p.map is not None and self.anchor_map
+                    and p.map.name != self.anchor_map)
+                   or self.supply_gear_trip)
         # ---- 错药清理（优先于杂物）：选一件该卖的药 ----
         wrong = self._wrong_potion_to_sell(w, p)
         if wrong is not None:
@@ -1383,9 +1420,17 @@ class OfflinePilot(AutoPilot):
         判据是「当前图和挂机锚点是不是同一张」——不在锚点说明这趟是
         为了补给专门跑出来的，几百格也得走完；在锚点则只是顺手卖，
         绝不为了几十金币绕远（那会把补给占时拉爆）。
+
+        第三个判据（§225 破魂死角修复）：本轮 ``supply_gear_trip``（身上
+        装备低于 50% 修理线，``_supply_begin`` 开局定死）时即使在锚点图也
+        升格全图预算——「就在补给城图上打猎却离商人 300+ 格」曾是永久死角：
+        卖不掉、修不了、武器一路磨到爆（2026-11-29 测试1 破魂 9125→0）。
+        反复长途白跑的风险由 ``gear_retry_until`` 30 分钟长冷却兜底。
         """
         if p.map is None:
             return SUPPLY_SELL_MAX_DIST
+        if self.supply_gear_trip:
+            return SUPPLY_TOWN_MAX_DIST
         if self.anchor_map and p.map.name != self.anchor_map:
             return SUPPLY_TOWN_MAX_DIST
         return SUPPLY_SELL_MAX_DIST
@@ -1995,7 +2040,11 @@ class OfflinePilot(AutoPilot):
         self.supply_retry_until = now + SUPPLY_FINISH_COOLDOWN_MS
         # 「装备耐久低」单独触发补给时，如果这趟没修成（补给城无修理商等），
         # 也要给长冷却，否则会每轮补给都因同一条理由重跑，退化成空转。
-        if self._gear_needs_supply(w, p):
+        # §225 扩展：满包触发的 gear_trip 轮没修成同样要记——否则下一轮
+        # 满包补给又重演几百格外套一圈（耐久判据用 _equipped_dura_low，
+        # 不被本轮的跳过集合掩护）。
+        if (self._gear_needs_supply(w, p)
+                or (self.supply_gear_trip and self._equipped_dura_low(w, p))):
             self.gear_retry_until = now + SUPPLY_LONG_RETRY_MS
         self.set_status("补给完成 · 继续修炼", now, force=True)
 
@@ -2038,6 +2087,11 @@ class OfflinePilot(AutoPilot):
             self.set_status(f"补给失败（{why}），{backoff // 60_000} 分钟后重试",
                             now, force=True)
         self.supply_retry_until = now + backoff
+        # 长途装备轮没修成就败退（超时/走不到）→ 同样吃 30 分钟 gear 长冷却，
+        # 防止下个满包轮再套一次长途（§225 次生风险，与 _supply_finish 同源）。
+        if self.supply_gear_trip and self._equipped_dura_low(w, p):
+            self.gear_retry_until = max(self.gear_retry_until,
+                                        now + SUPPLY_LONG_RETRY_MS)
         on_anchor = (not self.anchor_map or p.map is None
                      or p.map.name == self.anchor_map)
         if not on_anchor and self.supply_return_tries < 4:

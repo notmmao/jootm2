@@ -535,6 +535,62 @@ def main() -> int:
         ret = pilotE._supply_buy_amulet(srv, w, pE, 7000)
         check("战士跳过护身符采购", ret is False
               and pilotE.supply_amulet_bought and amulet_sheets(w, pE) == 0)
+
+        # --------- 13. §225 破魂死角：锚点图=补给城图时的装备长途轮 ---------
+        print("\n=== 13. 装备低持久就地补给升格全图预算（§225 破魂复盘修复）===")
+        from pyserver.afk import SUPPLY_SELL_MAX_DIST, SUPPLY_TOWN_MAX_DIST
+        from pyserver.util import U_WEAPON
+        sG = FakeSession()
+        pG = login(srv, sG, "GearTrip", job=0)
+        pG.gold = 200000
+        clear_threats(srv, pG)
+        # 比奇省南端（测试1 实际死角同源场景）：离商人聚落远超 40 格
+        check("pG 放比奇省南端", place(srv, pG, 320, 480), f"pos=({pG.x},{pG.y})")
+        wtpl = next((t for t in w.item_templates.values()
+                     if t.stdMode in (5, 6)), None)
+        check("存在武器模板", wtpl is not None)
+        if wtpl is not None:
+            pG.equipment[U_WEAPON] = {"makeIndex": 950001, "index": wtpl.index,
+                                      "durability": 2000, "durabilityMax": 10000}
+            pilotG = make_offline(srv, pG, minutes=60)
+            pilotG.anchor_map = pG.map.name      # 锚点图 == 当前图（就地模式）
+            check("未升格时预算仍 40 格（旧死角）",
+                  pilotG._supply_npc_max_dist(pG) == SUPPLY_SELL_MAX_DIST)
+            pilotG._supply_begin(srv, w, pG, 9000, "背包已满")
+            check("武器低于 50% 修理线 → 本轮 supply_gear_trip 置位",
+                  pilotG.supply_gear_trip is True)
+            check("gear_trip 预算升格全图",
+                  pilotG._supply_npc_max_dist(pG) == SUPPLY_TOWN_MAX_DIST)
+            dura0 = int(pG.equipment[U_WEAPON].get("durability", 0) or 0)
+            drive(pilotG, 9000, 6000, step=200, player=pG,
+                  stop_when=lambda: not pilotG.active
+                  or pilotG.supply_state == "")
+            wpn_now = pG.equipment[U_WEAPON]
+            check("整轮补给走完（状态清空，未卡死）",
+                  pilotG.supply_state == "",
+                  f"state={pilotG.supply_state!r} pos=({pG.x},{pG.y})")
+            if wpn_now is None:
+                check("武器没被打爆清槽", False)
+            else:
+                check("长途走到商人把武器真修上了（dura 上升）",
+                      int(wpn_now.get("durability", 0) or 0) > dura0,
+                      f"dura {dura0}→{wpn_now.get('durability')}")
+            check("修成 → 不给 gear 长冷却（下轮照常就地）",
+                  pilotG.gear_retry_until == 0, str(pilotG.gear_retry_until))
+            # 满耐久武器 → 不升格（回归旧的低成本就地轮）
+            pG.equipment[U_WEAPON] = {"makeIndex": 950002, "index": wtpl.index,
+                                      "durability": 10000, "durabilityMax": 10000}
+            pilotG.supply_gear_trip = False
+            check("满耐久不升格，保持 40 格预算",
+                  pilotG._supply_npc_max_dist(pG) == SUPPLY_SELL_MAX_DIST)
+            # 长途轮失败 → gear 长冷却防每 3 分钟重演白跑
+            pG.equipment[U_WEAPON] = {"makeIndex": 950003, "index": wtpl.index,
+                                      "durability": 2000, "durabilityMax": 10000}
+            pilotG.supply_gear_trip = True
+            pilotG.supply_state = SUPPLY_SELL
+            pilotG._supply_fail(srv, w, pG, 99000, "测试·超时")
+            check("长途轮失败 → gear_retry_until 长冷却",
+                  pilotG.gear_retry_until > 99000, str(pilotG.gear_retry_until))
     finally:
         db.close()
         for suffix in ("", "-wal", "-shm"):
