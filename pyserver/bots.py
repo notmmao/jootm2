@@ -37,6 +37,11 @@ DEFEND_SIGHT = 8               # 找攻击者的扫描半径（格）
 DEFEND_MEMORY_MS = 6_000       # 掉血后保持反击姿态的时长
 CHASE_MONSTER_TILES = 6        # 追怪离开受击点的最大格数
 CHASE_PLAYER_TILES = 3         # 追真人离开受击点的最大格数
+# 站定面向真人（用户 2026-11-30 反馈：城里话痨 Bot「总是背对着玩家」——
+# 取证：面向矩阵里真人绕到 Bot 西侧时 dir 冻结在上一次漫游方向，偏差 4）：
+# chat 型 Bot 站着发呆且附近有真人时转身面对，像真人看路人；走路/反击中不抢方向权。
+FACE_RANGE = 2                 # 真人离 Bot 不超过这么多格才回头
+FACE_THINK_MS = 1_500          # 转身检查最小间隔，防玩家跑动时 Bot 来回抽风
 # pilot 在此窗口内出过刀/施过法/迈过步 = 正在驱动，防反逻辑对怪不插手，
 # 避免同一 Bot 两套逻辑双重出手（双倍攻速）。
 PILOT_DRIVING_MS = 1_200
@@ -108,6 +113,8 @@ class Bot:
         self.last_defend_attack_at = 0
         self.last_defend_cast_at = 0
         self.last_defend_move_at = 0
+        self.last_face_at = 0
+        self.last_step_at = 0
 
     # ---- 漫游 ----------------------------------------------------------
     def tick(self, now: int) -> None:
@@ -124,8 +131,45 @@ class Bot:
         if self._tick_defense(now):
             self._tick_chat(now)     # 挨打也要保持人设：台词照常
             return
+        self._tick_face(now)
         self._tick_wander(now)
         self._tick_chat(now)
+
+    # ---- 站定面向 ------------------------------------------------------
+    def _tick_face(self, now: int) -> None:
+        """站着发呆时转身面对附近真人（用户 2026-11-30：城里话痨 Bot 总是
+        背对玩家——修复前 dir 冻结在上一次迈步方向，绕到侧面/背面 Bot 无感知）。
+
+        边界：
+        * 只 chat 型——fight 型移动/朝向归 AutoPilot，反击朝向归 _tick_defense；
+        * 刚迈过步不转身（`_tick_wander` 走出去才算迈步，撞墙空拍不算），
+          避免「人往前走、脸朝后」的太空步；
+        * 玩家同格（direction_toward 回退原 dir）或朝向已对，都不发广播。
+        """
+        if self.mode != "chat":
+            return
+        p = self.p
+        if p.map is None or now - self.last_face_at < FACE_THINK_MS:
+            return
+        if now - self.last_step_at < WALK_INTERVAL_MS * 2:
+            return
+        self.last_face_at = now
+        w = self.manager.service.world
+        best, best_d = None, FACE_RANGE + 1
+        for a in w.nearby(p.map, p.x, p.y, FACE_RANGE):
+            if (a is p or not isinstance(a, Player) or getattr(a, "is_bot", False)
+                    or a.session is None or not a.alive
+                    or getattr(a, "dead", False)):
+                continue
+            d = max(abs(p.x - a.x), abs(p.y - a.y))
+            if d < best_d:
+                best, best_d = a, d
+        if best is None:
+            return
+        d = direction_toward(p.x, p.y, best.x, best.y, p.dir)
+        if d != p.dir:
+            p.dir = d
+            w.broadcast_move(p)
 
     # ---- 挨打反击 ------------------------------------------------------
     def _pilot_driving(self, now: int) -> bool:
@@ -279,8 +323,9 @@ class Bot:
         if not _walkable(gm, p.x + dx, p.y + dy):
             return
         self.manager.service._move(p.session, {"type": "move", "dir": d, "run": False})
-        # 只有真正走出去才算一步；撞墙空拍不消耗体力。
+        # 只有真正走出去才算一步；撞墙空拍不消耗体力，也不算「正在走路」。
         self.wander_steps_left -= 1
+        self.last_step_at = now
         if self.wander_steps_left <= 0:
             self.wander_rest_until = now + _rand(self.wander_rest_span)
             self.wander_steps_left = _rand(self.wander_steps_span)
