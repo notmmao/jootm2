@@ -1356,8 +1356,25 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         if path == "/api/version":
             return encode(load_version())
         if path == "/api/status":
+            # 人数拆分（用户 2026-11-30）：onlinePlayers 历史上把 AI Bot 也
+            # 算进去，看不出真实人气。real=在线真人，bots=气氛假人，
+            # afk=离线修炼挂机的角色，autopilot=在线开着托管的角色。
+            players = world.players()
+            bots_n = sum(1 for pl in players if getattr(pl, "is_bot", False))
+            afk_n = sum(1 for pl in players if getattr(pl, "afk_offline", False))
+            ap_n = 0
+            for pv in self.autopilot.snapshot():
+                if not pv.get("active"):
+                    continue
+                plyr = next((pl for pl in players if pl.name == pv.get("name")), None)
+                if plyr is not None and not getattr(plyr, "is_bot", False):
+                    ap_n += 1        # 只统计真人的在线托管，Bot 挂的 pilot 不算
             return encode({
                 "onlinePlayers": world.online_count(),
+                "realPlayers": len(players) - bots_n - afk_n,
+                "botPlayers": bots_n,
+                "afkPlayers": afk_n,
+                "autopilotPlayers": ap_n,
                 "monsters": world.monster_count(),
                 "uptimeMs": now_ms() - self.started_at,
                 "playerSpawnX": self.config.player_spawn_x,
