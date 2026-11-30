@@ -681,6 +681,112 @@ def run_success_paths() -> int:
         check("过门路径不带传送特效（原版 EnterAnotherMap 无特效）",
               "spaceMove" not in move_src, results)
 
+        # 第 24 轮（#10 召唤骷髅可无限召唤）：原版口径是
+        #   ① TBaseObject.Run 每轮把「已死/已消失/已易主」的宝宝从 m_SlaveList
+        #      剔除（ObjBase.pas:4011-4018）；
+        #   ② MakeSlave 只在 m_SlaveList.Count < nMaxMob 时放行
+        #      （ObjBase.pas:7159-7185），nMaxMob 骷髅取 g_Config.nSkeletonCount、
+        #      神兽取 g_Config.nDragonCount，官方默认都是 1（M2Share.pas:2062/2066）。
+        # 旧实现只看 summon_ids 列表头（Player.summon_id 属性），头一
+        # 只是死骷髅就永远放行 → 活宝宝无限堆积。
+        from pyserver.util import U_ARMRINGL as _U_AL, now_ms as _now
+        p.summon_ids.clear()
+
+        def alive_slaves(nm: str) -> list:
+            return [a for a in w.actors.values()
+                    if isinstance(a, Monster) and a.alive and a.name == nm
+                    and a.master_id == p.id]
+
+        def cast_skill(mid: int, times: int) -> None:
+            for _ in range(times):
+                p.skill_cooldown.pop(mid, None)
+                p.mp = 9999
+                h["castMagic"](s1, {"type": "castMagic", "magicId": mid,
+                                    "targetX": p.x, "targetY": p.y, "targetId": -1})
+
+        p.skills[17] = {"level": 3, "train": 0, "key": 0}
+        p.skills[30] = {"level": 3, "train": 0, "key": 0}
+        if p.equipment[_U_AL] is None:      # 前面的分支可能已把符耗尽，补夹具
+            at = next((t for t in w.item_templates.values()
+                       if t.stdMode == 25 and t.shape == 5), None)
+            p.equipment[_U_AL] = w.new_item_instance(at, 5000)
+        cast_skill(17, 3)   # 正前方格被占时造不出（MakeSlave 的 GetFrontPosition）
+        check("召唤骷髅首次造出 1 只", len(alive_slaves("变异骷髅")) == 1, results)
+        pet = alive_slaves("变异骷髅")[0] if alive_slaves("变异骷髅") else None
+        am_dura1 = int(p.equipment[_U_AL].get("durability", 0))
+        cast_skill(17, 6)      # 宝宝存活期间连点（修复前这里会多出一堆）
+        check(f"宝宝存活时不再造新（连点 6 次后场上存活={len(alive_slaves('变异骷髅'))}）",
+              len(alive_slaves("变异骷髅")) == 1, results)
+        check("召唤被拒仍照扣护身符耐久（先扣后判，Magic.pas:428-429/540-541）",
+              int(p.equipment[_U_AL].get("durability", 0)) < am_dura1, results)
+        if pet is not None:
+            # 怪物战斗死亡只置 alive=False 留尸体，remove_summon 不被调用
+            pet.alive = False
+            pet.hp = 0
+        cast_skill(17, 1)
+        check("宝宝战死后死 id 被剔出 summon_ids（同 ObjBase.pas:4011-4018 口径）",
+              pet is None or pet.id not in p.summon_ids, results)
+        check("战死后允许重新召唤，场上仍只有 1 只活宝宝",
+              len(alive_slaves("变异骷髅")) == 1, results)
+        cast_skill(17, 4)
+        check("反复施法不再堆积（修复前每次施法都放行）",
+              len(alive_slaves("变异骷髅")) == 1, results)
+        # 神兽与骷髅各自计上限（本服既有分工），第二次召唤神兽走召回
+        cast_skill(30, 3)
+        check("召唤神兽成功造出 1 只（骷髅在场不受影响）",
+              len(alive_slaves("神兽")) == 1, results)
+        dragon = alive_slaves("神兽")[0] if alive_slaves("神兽") else None
+        if dragon is not None:          # 先支开，才能看出召回有没有真的挪位置
+            dragon.x, dragon.y = p.x + 4, p.y + 4
+        dx, dy = (dragon.x, dragon.y) if dragon is not None else (-1, -1)
+        cast_skill(30, 1)
+        check(f"神兽存活时再召唤走召回而不是造新（存活={len(alive_slaves('神兽'))}）",
+              len(alive_slaves("神兽")) == 1, results)
+        if dragon is not None:
+            check(f"召回把神兽挪到主人面前（{dx},{dy} → {dragon.x},{dragon.y}）",
+                  (dragon.x, dragon.y) != (dx, dy), results)
+        for a in alive_slaves("变异骷髅") + alive_slaves("神兽"):
+            w.remove_summon(a)
+        p.summon_ids.clear()
+        # 诱惑之光容量 lv+2 不回归（_tamming 不在本次修改范围内，只验证判定式
+        # 仍在生效：满 5 只后再诱惑不得收服，第 5 个名额能收服）。
+        def tame_target():
+            cands = [a for a in w.actors.values()
+                     if isinstance(a, Monster) and a.alive and a.master_id < 0
+                     and a.level <= 50
+                     and (a.template.undead if a.template else 0) != 1]
+            return min(cands, key=lambda a: a.max_hp) if cands else None
+
+        tgt = tame_target()
+        # 先占满 5 个名额（拿现存怪当已诱惑的宝宝，只动 master_id）
+        pool = [a for a in w.actors.values()
+                if isinstance(a, Monster) and a.alive and a.master_id < 0
+                and a is not tgt][:5]
+        if tgt is None or len(pool) < 5:
+            check("诱惑容量回归（环境怪不足，跳过）", True, results)
+        else:
+            for a in pool:
+                a.master_id = p.id
+                p.summon_ids.append(a.id)
+            for _ in range(120):
+                p.skill_cooldown.clear()
+                service._tamming(p, tgt, 3, _now())
+            check(f"诱惑满员（lv+2={len(pool)}）后再诱惑不收新（目标 master_id={tgt.master_id}）",
+                  len(p.summon_ids) == 5 and tgt.master_id < 0, results)
+            for a in pool[4:]:
+                a.master_id = -1
+                p.summon_ids.remove(a.id)
+            for _ in range(200):
+                service._tamming(p, tgt, 3, _now())
+                if tgt.master_id == p.id:
+                    break
+            check("留出名额后仍可诱惑到第 5 只", tgt.master_id == p.id, results)
+            for a in [w.actor(i) for i in list(p.summon_ids)] + [tgt]:
+                if a is not None:
+                    a.master_id = -1
+            p.summon_ids.clear()
+
+
         # 返回人物选择：保留登录态与连接，不能像 logout 那样断开
         s1.messages.clear()
         h["backToSelect"](s1, {"type": "backToSelect"})

@@ -1497,18 +1497,37 @@ class CombatHandlers:
                 return False
             slot, item, _st = am
             self._use_amulet(p, slot, item, need)
-            old = w.actor(p.summon_id) if p.summon_id >= 0 else None
-            if isinstance(old, Monster) and old.alive:
-                # 原版宝宝存活期间不再造新：MakeSlave（ObjBase.pas:7163）
-                # 在 m_SlaveList.Count >= 上限时返回 nil → Result=False
-                # → **不加熟练度**。骷髅（MagMakeSlave Magic.pas:1387-1421）
-                # 什么都不做，旧宝宝原地保留；神兽（MagMakeSinSuSlave
-                # :1382-1384）走 RecallSlave（ObjBase.pas:21940）把旧宝宝
-                # SpaceMove 召回面前。
+            # 原版 TBaseObject.Run 每轮把「已死/已消失/已易主」的宝宝从
+            # m_SlaveList 里剔除（ObjBase.pas:4011-4018），MakeSlave 再按
+            # m_SlaveList.Count < nMaxMob 放行（:7159-7185）。本项目的
+            # summon_ids 不随宝宝战斗死亡收缩（remove_summon 只在玩家死亡/
+            # 离场时调，见 kill_player / remove_player），而 summon_id 只返回
+            # 列表头——旧实现只看列表头，头一只要是死骷髅就永远判「没有宝宝」，
+            # 活骷髅会无限堆积。这里同本文件 _tamming 开头的口径：先剔死条目、
+            # 再按存活数判定。
+            live: list = []
+            for sid in p.summon_ids:
+                a = w.actor(sid)
+                if isinstance(a, Monster) and a.alive and a.master_id == p.id:
+                    live.append(a)
+            p.summon_ids[:] = [a.id for a in live]
+            # nMaxMob：骷髅 = g_Config.nSkeletonCount、神兽 = g_Config.nDragonCount，
+            # 官方默认都是 1（M2Share.pas:2062/:2066）；骷髅与神兽各算各的、
+            # 也不占诱惑名额，是本服既有分工（诱惑容量 lv+2 见 _tamming）。
+            summon_name = "变异骷髅" if magic_id == 17 else "神兽"
+            if any(a.name == summon_name for a in live):
+                # 原版宝宝存活期间不再造新：MakeSlave 返回 nil → Result=False
+                # → **不加熟练度**。骷髅（MagMakeSlave Magic.pas:1411-1412）
+                # 失败后什么都不做，旧宝宝原地保留；神兽（MagMakeSinSuSlave
+                # :1378-1381）失败后走 RecallSlave（ObjBase.pas:21940-21964）
+                # 按名字（神兽/神兽1）从列表尾部找一只 SpaceMove 召到面前。
                 if magic_id == 30:
-                    w._slave_space_move(old, p, front=True)
+                    pet = next((a for a in reversed(live)
+                                if a.name in ("神兽", "神兽1")), None)
+                    if pet is not None:
+                        w._slave_space_move(pet, p, front=True)
                 return False
-            summon = w.spawn_summon(p, "变异骷髅" if magic_id == 17 else "神兽")
+            summon = w.spawn_summon(p, summon_name)
             if summon is None:
                 w.send_system(p, "召唤失败。")
                 return False
