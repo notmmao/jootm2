@@ -471,6 +471,16 @@ class WorldExtra:
         return idx.get(name)
     _item_by_name = None   # 惰性 name→template 索引（物品表加载后不变）
 
+    def magic_template_by_name(self, name: str | None):
+        """技能书名 → Magic 模板（与 _learn_skill_book 的名字匹配同口径）。"""
+        if name is None:
+            return None
+        idx = self._magic_by_name
+        if idx is None:
+            idx = self._magic_by_name = {t.name: t for t in self.magic_templates.values()}
+        return idx.get(name)
+    _magic_by_name = None  # 惰性 name→template 索引（魔法表加载后不变）
+
     def new_item_instance(self, t, dura: int | None = None) -> dict:
         d = dura if dura is not None else t.duraMax
         return {"makeIndex": self.next_item_make_index(), "index": t.index,

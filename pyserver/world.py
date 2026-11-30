@@ -1022,16 +1022,23 @@ class Player(Actor):
                      sc=t.scMin, scMax=t.scMax + up_sc,
                      ac=t.acMin, acMax=t.acMax,
                      mac=t.macMin, macMax=t.macMax, need=t.need,
-                     needLevel=t.needLevel)
+                     needLevel=self._book_need_level(world, t))
         return o
 
     @staticmethod
-    def storage_json(it: dict, name: str, looks: int) -> dict:
-        """``ItemInstance.toJson``：仓库下发的精简字段。"""
-        return {"makeIndex": it.get("makeIndex", 0), "index": it.get("index", 0),
-                "name": name, "looks": looks,
-                "durability": it.get("durability", 0),
-                "durabilityMax": it.get("durabilityMax", 0)}
+    def _book_need_level(world: "GameWorld", t: "ItemTemplate") -> int:
+        """技能书需求等级：StdItems 书的 NeedLevel 恒为 0（1.80 数据口径），
+        权威值在 Magic.DB 的学习等级——原版 ReadBook 门槛即
+        ``Magic.TrainLevel[0]``（ObjBase.pas:23457），与本服
+        ``_learn_skill_book``（handlers_items.py:205）同源。实例下发时按名字
+        匹配 magic 模板填上，前端「需要等级」tip（PlayScene _itemDesc std===4）
+        才有值（用户 2026-11-30 #6）。StdMode 41 里无同名 magic 模板的物品
+        （命运之书等任务书）保持模板原值。"""
+        if t.stdMode in (4, 41):
+            mt = world.magic_template_by_name(t.name)
+            if mt is not None and mt.needLevel:
+                return int(mt.needLevel[0])
+        return t.needLevel
 
     def items_json(self, world: "GameWorld") -> list[dict]:
         out = [self.instance_json(world, it) for it in self.bag]
