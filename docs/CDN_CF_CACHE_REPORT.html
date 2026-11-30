@@ -1,0 +1,253 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>CF 边缘缓存上线报告 — jootm2 静态资源分发</title>
+<style>
+  :root {
+    --ink: #1a2233; --muted: #6b7487; --line: #dde2ec; --bg: #f6f8fb; --card: #ffffff;
+    --hot: #d4553b;      /* 重负载：全部字节压过这条链路 */
+    --warn: #c98a12;     /* 穿透：回源但不缓存 */
+    --ok: #2e8b57;       /* 命中：边缘直接返回 */
+    --off: #9aa3b5;      /* 无流量 */
+    --local: #3a6ea5;    /* 浏览器本地缓存 */
+  }
+  * { box-sizing: border-box; }
+  body { font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif;
+         margin: 0; background: var(--bg); color: var(--ink); line-height: 1.65; }
+  main { max-width: 1020px; margin: 0 auto; padding: 28px 20px 80px; }
+  h1 { font-size: 26px; margin: 6px 0 2px; }
+  h2 { font-size: 20px; margin: 42px 0 14px; border-left: 4px solid var(--ink); padding-left: 10px; }
+  h3 { font-size: 16px; margin: 26px 0 8px; }
+  .meta { color: var(--muted); font-size: 13px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px;
+          padding: 18px 20px; margin: 14px 0; }
+  .tldr { border-left: 5px solid var(--ok); }
+  table { border-collapse: collapse; width: 100%; font-size: 14px; margin: 10px 0; }
+  th, td { border: 1px solid var(--line); padding: 7px 10px; text-align: left; vertical-align: top; }
+  th { background: #eef1f7; font-weight: 600; }
+  code { background: #eef1f7; border-radius: 4px; padding: 1px 6px; font-size: 13px;
+         font-family: Consolas, "Courier New", monospace; }
+  .badge { display: inline-block; border-radius: 999px; padding: 1px 10px; font-size: 12px;
+           color: #fff; vertical-align: 1px; }
+  .b-ok { background: var(--ok); } .b-warn { background: var(--warn); }
+  .b-hot { background: var(--hot); } .b-local { background: var(--local); }
+  svg text { font-family: "Microsoft YaHei", "PingFang SC", system-ui, sans-serif; }
+  .note { background: #fdf6e9; border: 1px solid #ead9b0; border-radius: 8px;
+          padding: 10px 14px; font-size: 14px; margin: 12px 0; }
+  .foot { margin-top: 48px; color: var(--muted); font-size: 12px; border-top: 1px solid var(--line); padding-top: 12px; }
+  @media print { body { background: #fff; } .card { border-color: #bbb; } }
+</style>
+</head>
+<body>
+<main>
+
+<h1>CF 边缘缓存上线报告</h1>
+<div class="meta">jootm2 · 静态资源分发优化（阶段 1） · 2026-11-30 · 规则集 id <code>71ca1fc3f5194e8e930ed202c86b8bf3</code></div>
+
+<div class="card tldr">
+  <b>结论（TL;DR）</b><br>
+  Cloudflare 已按 Cache Rule 对 <code>mir2.notmmao.com</code> 的 <code>/resources/</code> 路径启用边缘缓存，实测
+  <code>cf-cache-status</code> 从 <code>DYNAMIC</code> → <code>MISS</code> → <code>HIT</code>。
+  此后<b>每个资源文件全服只需回源一次</b>，其余玩家的载入流量由 CF 香港 PoP 承担，阿里云低带宽 ECS 不再是首载瓶颈。
+  <b>实测修正（12:30 追加）</b>：Cache Rule 生效下，CF 对 Range 分片请求会「首个 MISS 拉整对象入缓存、后续任意分段直接 HIT」——
+  WIL 的分段下载协议同样吃到边缘缓存红利；新的成本点是<b>碰到未预热文件的第一个分段会触发整对象回源</b>，
+  因此建议发布后做整文件预热（§6/§7）。
+</div>
+
+<h2>1. 拓扑背景（本次未改动的部分）</h2>
+<div class="card">
+  <ul>
+    <li>游戏服务端在<b>阿里云 ECS（139.224.24.88，出口带宽很低）</b>，HTTP 入口走 <b>Cloudflare Tunnel</b>，域名 <code>mir2.notmmao.com</code>。</li>
+    <li><b>WebSocket 直连 IP + Let's Encrypt 证书</b>——因 CF 中转延迟过高而定的方案，<u>本次优化完全不触碰</u>（玩家实测延迟不变）。</li>
+    <li>源站缓存头（<code>pyserver/net.py:258-270</code>）原本就是对的：HTML <code>no-cache</code>、代码/JSON 300s、素材 <code>immutable</code> 一年。之前的问题是 <b>zone 上没有任何 Cache Rule，CF 把所有响应判为 DYNAMIC（不缓存）</b>，源站头根本没被读到。</li>
+  </ul>
+</div>
+
+<h2>2. 图例</h2>
+<div class="card" id="legend"></div>
+
+<h2>3. 五个场景的传输关系</h2>
+<p class="meta">五张图的节点位置一一对应，可纵向对比同一条链路在不同场景下的状态。</p>
+<div id="scenarios"></div>
+
+<h2>4. 实测证据（2026-11-30）</h2>
+<table>
+  <tr><th>请求（均经 <code>https://mir2.notmmao.com</code>）</th><th>之前</th><th>之后</th><th>细节</th></tr>
+  <tr><td><code>GET /resources/Wav/001.wav</code></td><td><code>DYNAMIC</code>（连打两次不变）</td><td><code>MISS → HIT</code></td><td><code>age: 88 → 90</code> 递增，说明命中边缘副本而非重复回源</td></tr>
+  <tr><td><code>GET /resources/resources.json</code></td><td><code>DYNAMIC</code></td><td><code>MISS → HIT</code></td><td>边缘 TTL 尊重源站 <code>max-age=300</code>，5 分钟后自动重新校验，清单更新不受影响</td></tr>
+  <tr><td><code>GET /resources/Data/ChrSel.wil</code>（18.8 MB 整文件）</td><td><code>DYNAMIC</code></td><td><code>HIT</code></td><td>整文件 GET 可缓存；已顺手完成预热</td></tr>
+  <tr><td>源站直连 <code>139.224.24.88:8080</code>（对照组）</td><td colspan="2">响应头始终正确：<code>public, max-age=31536000, immutable</code></td><td>证明问题从未在 pyserver，只在 CF zone 缺缓存规则</td></tr>
+  <tr><td><code>Range: bytes=0-1023</code> 打 <code>Data/Deco.wil</code>（5MB，从未整拉过）</td><td>—</td><td><code>MISS</code></td><td>首个分段穿透；<b>随后该文件任意偏移的分段（64KB 起、3MB 起，均从未请求过）全部 <code>HIT</code></b>——证明 CF 在 MISS 时已把<b>整对象</b>拉回缓存</td></tr>
+  <tr><td><code>Range + X-Jootm2-Gzip</code> 打已缓存的 <code>ChrSel.wil</code></td><td>—</td><td><code>206 HIT</code></td><td>边缘按原始字节返回、无 <code>x-jootm2-gzip</code> 头；客户端 <code>opfsStore.mjs:563</code> 按头判断解压，行为正确（代价：命中时 2.6× 压缩红利消失，但边缘带宽充裕，不再是矛盾主面）</td></tr>
+</table>
+<p class="meta">命中节点：<code>cf-ray: …-HKG</code>（香港）。复现命令：<code>CF_TOKEN=… D:/Python310/python.exe -I scripts/cf_setup_cache.py all</code></p>
+
+<h2>5. 现在的缓存策略矩阵</h2>
+<table>
+  <tr><th>内容</th><th>示例</th><th>浏览器</th><th>CF 边缘</th><th>说明</th></tr>
+  <tr><td>游戏素材</td><td><code>/resources/Data/*.wil|.wix</code>、<code>Wav/*.wav</code>、<code>Map/*</code></td><td><code>immutable</code> 一年</td><td><b>缓存一年</b>（整文件 GET）</td><td>规则表达式：<code>http.host eq "mir2.notmmao.com" and http.request.uri.path contains "/resources/"</code>（Free 计划可用 <code>contains</code>；<code>matches</code> 需 Business）</td></tr>
+  <tr><td>资源清单</td><td><code>/resources/resources.json</code></td><td>300s</td><td>300s 后重校验</td><td>清单变更半小时内全网可见</td></tr>
+  <tr><td>入口 HTML</td><td><code>/index.html</code> 等</td><td><code>no-cache</code></td><td><b>不缓存</b>（不在规则路径内）</td><td>保持版本即时性</td></tr>
+  <tr><td>前端代码</td><td><code>frontend/*.mjs</code></td><td>300s + ETag</td><td><b>不缓存</b>（路径不含 <code>/resources/</code>）</td><td>小文件为主；如需可再扩一条规则</td></tr>
+  <tr><td>WebSocket</td><td><code>wss://139.224.24.88</code></td><td colspan="2"><b>不经 CF</b>，直连 IP + Let's Encrypt</td><td>既定红线，未动</td></tr>
+</table>
+
+<h2>6. 已知边界与注意点</h2>
+<div class="card">
+  <ul>
+    <li><b>WIL 分段协议与边缘缓存兼容（实测修正，原判「206 不落缓存」不成立）。</b>
+      Cache Rule 生效时 CF 对未缓存对象的 Range 请求会<b>拉整对象入缓存</b>：实测 <code>Deco.wil</code> 首个分段 <code>MISS</code> 后，
+      任意未请求过的偏移（64KB/3MB 起）全部 <code>HIT</code>（§4 表末两行）。因此<b>分段下载不需要改协议</b>。
+      遗留的两个真实成本：① <b>碰到未预热文件的第一个分段会触发整对象回源</b>（1KB 请求 ⇒ 源站出去整库字节，如 Deco.wil 5MB），
+      文件多且集中被碰到时会在首载时刻叠出源站带宽尖峰——<b>用发布预热脚本消掉</b>（§7-2）；
+      ② 命中边缘后分段响应按原始字节返回（<code>X-Jootm2-Gzip</code> 2.6× 压缩只在穿透那一刻存在），
+      公网字节变大但来源是 HK PoP 大带宽，不构成瓶颈；压缩红利保留给 IP 直连场景。</li>
+    <li><b>缓存按 origin 隔离。</b>本地复用（S2/S5 的「本地缓存」框）只在同一 origin 内成立：还在用 <code>139.224.24.88:8080</code> 入口的玩家，浏览器/OPFS 缓存与 mir2 域名互不相通，也吃不到边缘缓存之外的本地收益。统一入口（IP→mir2 的 302 跳转）已列入待办。</li>
+    <li><b>素材「文件名不变但内容更新」时</b>边缘会滞留旧副本（一年 TTL）。现行约定是素材不改内容（<code>net.py:259</code> 注释），若破例需 Dashboard → Caching → Purge（或 cache_purge API）。</li>
+    <li><b>国内玩家走的是 HK PoP</b>：比直连低带宽 ECS 快且稳定，但≠国内节点。彻底国内加速的正路仍是 ICP 备案后接阿里云 CDN/OSS（阶段 3）。</li>
+    <li>本次未做灰度回滚开关：删除该 Cache Rule（Dashboard 一条按钮）即回到 S1 行为，无残留。</li>
+  </ul>
+</div>
+
+<h2>7. 待决策项</h2>
+<table>
+  <tr><th>#</th><th>事项</th><th>收益</th><th>代价</th></tr>
+  <tr><td>1</td><td><code>net.py</code> 对 IP 入口加 302 → <code>https://mir2.notmmao.com</code></td><td>老玩家 OPFS 缓存集中到 mir2，边缘+本地双层复用</td><td>切换后玩家<b>重下一次全量</b>（一次性）；需本地起服回归</td></tr>
+  <tr><td>2</td><td>发布脚本附带「边缘预热」（对 <code>resources.json</code> 清单里的 WIL/WIX/MAP/WAV 逐个整文件 GET）</td><td>把「首个分段触发整对象回源」的源站带宽尖峰从玩家首载时刻挪到部署时刻；玩家永远只面对 HIT</td><td>部署后脚本跑几分钟、烧一次源站全量上传（~250MB 级）</td></tr>
+  <tr><td>3</td><td>资源迁 Cloudflare R2</td><td>彻底摘掉资源对 ECS/隧道的依赖</td><td>前端 3 处改动（<code>resourceBase</code>）+ 上传维护流</td></tr>
+  <tr><td>4</td><td><code>notmmao.com</code> ICP 备案 → 阿里云 CDN 国内节点</td><td>国内首载质变；顺带解 8080 域名拦截</td><td>备案流程 1–3 周</td></tr>
+  <tr><td>5</td><td>本脚本 + 本报告按规范提交（<code>[构建]</code>/<code>[文档]</code>），HANDOFF-PYSERVER 记一节</td><td>新 Agent/同事可复现</td><td>—</td></tr>
+</table>
+
+<div class="foot">
+  配置经由 <code>scripts/cf_setup_cache.py</code>（纯标准库，token 走环境变量不落盘）通过 Cloudflare API
+  <code>POST /zones/{zone}/rulesets</code>（phase <code>http_request_cache_settings</code>）完成。
+  端点与权限组依据为官方 OpenAPI 规范（cloudflare/api-schemas）；entitlement（matches→Business、Free 可用 contains）为本次实测结论。
+  临时 API token 验证完成后应 revoke。
+</div>
+
+<script>
+/* ---- 场景图渲染：同一坐标模板，五图节点严格对齐 ---- */
+const C = { hot:"#d4553b", warn:"#c98a12", ok:"#2e8b57", off:"#9aa3b5", local:"#3a6ea5" };
+const STYLE = {
+  hot:  { color:C.hot,   w:8, dash:null },
+  warn: { color:C.warn,  w:4, dash:"12 7" },
+  ok:   { color:C.ok,    w:5, dash:null },
+  off:  { color:C.off,   w:2, dash:"6 6" },
+};
+const NW = 190, NH = 78, Y = 118, X = { br:30, cf:390, ecs:750 };
+const VW = 960, VH = 350;
+
+function esc(s){ return s.replace(/&/g,"&amp;").replace(/</g,"&lt;"); }
+
+function node(x, y, title, lines){
+  let t = `<rect x="${x}" y="${y}" width="${NW}" height="${NH}" rx="10" fill="#fbfcfe" stroke="#c6cdda" stroke-width="1.5"/>`
+    + `<text x="${x+NW/2}" y="${y+24}" text-anchor="middle" font-size="14.5" font-weight="bold" fill="#1a2233">${esc(title)}</text>`;
+  lines.forEach((ln,i)=>{ t += `<text x="${x+NW/2}" y="${y+44+i*17}" text-anchor="middle" font-size="12" fill="#5b6478">${esc(ln)}</text>`; });
+  return t;
+}
+
+function edge(x1, x2, st, lines){
+  const s = STYLE[st];
+  const y = Y + NH/2;
+  let g = `<line x1="${x1+4}" y1="${y}" x2="${x2-10}" y2="${y}" stroke="${s.color}" stroke-width="${s.w}" ${s.dash?`stroke-dasharray="${s.dash}"`:""}/>`
+    + `<path d="M ${x2-11} ${y-8} L ${x2} ${y} L ${x2-11} ${y+8} Z" fill="${s.color}"/>`;
+  const cx = (x1+x2)/2;
+  lines.forEach((ln,i)=>{
+    g += `<text x="${cx}" y="${Y+NH/2-14-(lines.length-1-i)*15}" text-anchor="middle" font-size="12.5" fill="${s.color}" font-weight="bold">${esc(ln)}</text>`;
+  });
+  return g;
+}
+
+function localBox(lines){
+  const x = X.br, y = 246, h = 62;
+  let g = `<rect x="${x}" y="${y}" width="${NW}" height="${h}" rx="10" fill="#eef4fb" stroke="${C.local}" stroke-width="1.5" stroke-dasharray="5 4"/>`
+    + `<text x="${x+NW/2}" y="${y+20}" text-anchor="middle" font-size="13.5" font-weight="bold" fill="${C.local}">本地缓存</text>`;
+  lines.forEach((ln,i)=>{ g += `<text x="${x+NW/2}" y="${y+39+i*16}" text-anchor="middle" font-size="11.5" fill="#42506a">${esc(ln)}</text>`; });
+  // 双向箭头：本地 ↔ 浏览器
+  const cx = x + NW/2, yTop = Y + NH, yBot = y;
+  g += `<line x1="${cx}" y1="${yBot-2}" x2="${cx}" y2="${yTop+9}" stroke="${C.local}" stroke-width="4"/>`
+    + `<path d="M ${cx-7} ${yTop+8} L ${cx} ${yTop} L ${cx+7} ${yTop+8} Z" fill="${C.local}"/>`
+    + `<path d="M ${cx-7} ${yBot-8} L ${cx} ${yBot} L ${cx+7} ${yBot-8} Z" fill="${C.local}"/>`;
+  return g;
+}
+
+function tunnelHint(x1, x2){
+  const cx = (x1+x2)/2;
+  return `<text x="${cx}" y="${Y+NH/2+26}" text-anchor="middle" font-size="11" fill="#8a92a6">（经 Cloudflare Tunnel 私有链路）</text>`;
+}
+
+const SCENARIOS = [
+  { id:"S1", title:"优化前 · 玩家第一次打开", badge:["b-hot","每个玩家都全量压源站"],
+    nodes:{ br:["空缓存，全新下载",""], cf:["DYNAMIC：只转发","不缓存"], ecs:["低带宽出口 = 首载瓶颈",""] },
+    e1:["hot",["全部资源（数百 MB 量级）","游戏素材为主，按需拉取"]],
+    e2:["hot",["每文件 × 每玩家 全穿透"]], local:null,
+    meta:"N 个新玩家 = N 倍全量源站流量。人越多越慢，互相抢那条窄带宽。" },
+  { id:"S2", title:"优化前 · 玩家第二次打开（复用旧资源 + 可能遇到新资源）", badge:null,
+    nodes:{ br:["<span>本地</span>","HTTP 缓存 + OPFS 命中旧资源",""], cf:["依旧 DYNAMIC","帮不上忙"], ecs:["新资源仍由窄带宽独扛",""] },
+    e1:["warn",["仅新资源 + HTML/清单校验"]],
+    e2:["warn",["新资源穿透回源"]],
+    local:["旧资源直接本地读取","零网络"],
+    meta:"老玩家复用的是自己浏览器里的缓存——玩家之间不共享；任何新资源对每位玩家都是源站直出。⚠ 缓存按 origin 隔离（见 §6）。" },
+  { id:"S3", title:"优化后 · 某资源第一次被拉（首个玩家 / 更新后的新文件）", badge:null,
+    nodes:{ br:["首次，无本地副本",""], cf:["响应写入缓存","（全生命周期仅此一次穿透）"], ecs:["该文件唯一一次被拉取",""] },
+    e1:["warn",["MISS：边缘没有，现场回源"]],
+    e2:["warn",["回源一次，填充边缘缓存"]], local:null,
+    meta:"对首个玩家体验等同于 S1，但他顺手替所有后来人付了「缓存预热」的成本。" },
+  { id:"S4", title:"优化后 · 后续玩家第一次打开", badge:["b-ok","主要收益场景"],
+    nodes:{ br:["首次，无本地副本",""], cf:["HIT · 素材缓存一年","（immutable 被尊重）"], ecs:["完全不在场",""] },
+    e1:["ok",["全部/绝大多数资源","边缘直接返回，HK PoP 大带宽"]],
+    e2:["off",["零流量"]], local:null,
+    meta:"带宽账：S1 时代每位玩家 1× 全量源站流量；现在 0×。玩家数的增长不再消耗 ECS 带宽。" },
+  { id:"S5", title:"优化后 · 第二次打开（复用旧资源 + 新资源）", badge:null,
+    nodes:{ br:["<span>本地</span>","旧资源零网络",""], cf:["新资源 MISS→写入","别人拉过的直接 HIT"], ecs:["每文件一次性出场",""] },
+    e1:["ok",["仅新资源 + 清单校验"]],
+    e2:["warn",["仅新文件全网首次被拉时","回源一次"]],
+    local:["旧资源直接本地读取","HTTP 缓存 / OPFS"],
+    meta:"「新资源」即使撞上 S3 路径，也只伤及第一个拉它的人；玩家之间首次下载从「各自回源」变成「共享边缘」。" },
+];
+
+function render(){
+  // 图例
+  const lg = document.getElementById("legend");
+  const items = [
+    ["hot","重负载","全部字节压过这条链路（瓶颈所在）"],
+    ["warn","穿透","回源取数，边缘不落缓存（下次仍回源）"],
+    ["ok","HIT","边缘节点直接返回，源站零流量"],
+    ["off","无流量","该链路此场景不走数据"],
+  ];
+  let h = items.map(([k,t,d])=>{
+    const s = STYLE[k];
+    return `<div style="display:flex;align-items:center;gap:10px;margin:5px 0;font-size:13.5px">
+      <svg width="70" height="18" style="flex:0 0 70px"><line x1="2" y1="9" x2="58" y2="9" stroke="${s.color}" stroke-width="${Math.min(s.w,6)}" ${s.dash?`stroke-dasharray="${s.dash}"`:""}/><path d="M 58 3 L 68 9 L 58 15 Z" fill="${s.color}"/></svg>
+      <b style="color:${s.color};flex:0 0 52px">${t}</b><span style="color:#5b6478">${d}</span></div>`;
+  }).join("");
+  h += `<div style="display:flex;align-items:center;gap:10px;margin:5px 0;font-size:13.5px">
+    <svg width="70" height="26" style="flex:0 0 70px"><rect x="1" y="1" width="68" height="24" rx="6" fill="#eef4fb" stroke="${C.local}" stroke-width="1.5" stroke-dasharray="5 4"/></svg>
+    <b style="color:${C.local};flex:0 0 52px">本地</b><span style="color:#5b6478">浏览器 HTTP 缓存 + OPFS（<code>frontend/gfx/opfsStore.mjs</code>），按 origin 隔离，玩家之间不共享</span></div>`;
+  lg.innerHTML = h;
+
+  // 场景卡片
+  const wrap = document.getElementById("scenarios");
+  wrap.innerHTML = SCENARIOS.map(sc=>{
+    const bx1 = X.br+NW, bx2 = X.cf, cx1 = X.cf+NW, cx2 = X.ecs;
+    let svg = `<svg viewBox="0 0 ${VW} ${VH}" width="100%" role="img" aria-label="${sc.id}">`;
+    svg += node(X.br, Y, "玩家浏览器", sc.nodes.br.filter(s=>!s.startsWith("<span>")));
+    svg += node(X.cf, Y, "CF 边缘节点 HKG", sc.nodes.cf);
+    svg += node(X.ecs, Y, "阿里云 ECS", sc.nodes.ecs);
+    svg += edge(bx1, bx2, sc.e1[0], sc.e1[1]);
+    svg += edge(cx1, cx2, sc.e2[0], sc.e2[1]);
+    if (sc.id === "S1" || sc.id === "S2" || sc.id === "S3") svg += tunnelHint(cx1, cx2);
+    if (sc.local) svg += localBox(sc.local);
+    svg += "</svg>";
+    const badge = sc.badge ? ` <span class="badge ${sc.badge[0]}">${sc.badge[1]}</span>` : "";
+    return `<h3>${sc.id}｜${sc.title}${badge}</h3><div class="card">${svg}<p class="meta">${sc.meta}</p></div>`;
+  }).join("");
+}
+render();
+</script>
+</main>
+</body>
+</html>

@@ -63,6 +63,13 @@ GZIP_MAX_BYTES = 8 << 20        # 超过 8MB 不压（CPU / 内存）
 GZIP_CACHE_MAX = 64 << 20       # 进程内压缩结果上限 64MB
 GZIP_LEVEL = 1                  # 低压缩级别：首次请求延迟优先，压缩率次优
 
+# 统一入口跳转（2026-11-30）：页面导航经 IP 字面量进来时 302 到 CF 入口，
+# 让所有玩家吃边缘缓存（docs/CDN_CF_CACHE_REPORT.html）。
+# 不跳 /api/*（部署验证 /api/version 靠 IP 直连）、/ws（更外层分派）、
+# /site（已有 wiki 跳转）；页面切到 mir2 后 WS 仍由 wsUrl.mjs 直连源站 IP。
+PUBLIC_ENTRY_IP = "139.224.24.88"
+CF_ENTRY_URL = "https://mir2.notmmao.com"
+
 CORS_HEADERS = {
     "Access-Control-Allow-Origin": "*",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
@@ -572,6 +579,19 @@ class Server:
             return Response(200, {"Content-Type": "application/json; charset=utf-8",
                                   "Content-Length": str(len(body))}, body=body,
                             head_only=req.method == "HEAD")
+        # IP 入口的页面导航 → 302 统一到 CF 入口（常量处有边界说明）。302 不 301：
+        # 观察期随时可撤，浏览器不会锁死跳转。
+        if req.method in ("GET", "HEAD"):
+            host = req.headers.get("host", "").strip().lower().rsplit(":", 1)[0]
+            if (host == PUBLIC_ENTRY_IP
+                    and (req.path == "/" or req.path.lower().endswith(".html"))
+                    and not _is_under(req.path, self.config.website_prefix)):
+                target = CF_ENTRY_URL + quote(req.path, safe="/")
+                if req.query:
+                    target += "?" + urlencode(req.query)
+                return Response(302, {"Location": target, "Content-Length": "0",
+                                      "Cache-Control": "no-cache"},
+                                head_only=req.method == "HEAD")
         if _is_under(req.path, self.config.resources_prefix):
             return self._serve_file(req, req.path, self.config.resources_root,
                                     self.config.resources_prefix, "resources.json")
