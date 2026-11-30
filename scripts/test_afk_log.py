@@ -25,6 +25,7 @@ from pyserver.afk_log import AfkSessionLog, _safe_name  # noqa: E402
 from pyserver.config import load  # noqa: E402
 from pyserver.db import Database  # noqa: E402
 from pyserver.service import GameService  # noqa: E402
+from pyserver.util import U_WEAPON  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -220,6 +221,15 @@ def case_lifecycle() -> None:
     path = pilot.log.path if pilot.log else None
     check("采样已写入", path is not None and path.exists())
 
+    # 武器磨到 0 → world 清槽钩子必须把 item_broken 落进日志
+    # （用户 2026-11-30 破魂复盘：这是「爆掉了还是持久没了」的直接证据）
+    wtpl = next((t for t in w.item_templates.values() if t.stdMode in (5, 6)), None)
+    check("存在武器模板", wtpl is not None)
+    if wtpl is not None:
+        p.equipment[U_WEAPON] = {"makeIndex": 990001, "index": wtpl.index,
+                                 "durability": 1, "durabilityMax": 100}
+        w.do_damage_weapon(p, 5)
+
     # 结算
     srv.afk.disable(p, "测试结算")
     check("结算后日志关闭", pilot.log is None)
@@ -242,8 +252,18 @@ def case_lifecycle() -> None:
     samp = next(r for r in recs if r["kind"] == "sample")
     need = {"level", "exp", "dExp", "kills", "dKills", "gold", "dGold",
             "hp", "maxHp", "hpPct", "map", "x", "y", "bag", "bagFree",
-            "supply", "supplyFails", "remaining", "deaths", "status"}
+            "supply", "supplyFails", "remaining", "deaths", "status",
+            "weaponName", "weaponDura", "weaponDuraMax",
+            "dressName", "dressDura", "dressDuraMax"}
     check("采样字段齐备", need <= set(samp), str(sorted(need - set(samp))))
+
+    # 武器爆掉 → item_broken（用户 2026-11-30 破魂复盘补的链路断言）
+    brks = [r for r in recs if r["kind"] == "item_broken"]
+    check("武器损毁落日志 item_broken", bool(brks), f"{len(brks)}")
+    if brks and wtpl is not None:
+        b = brks[-1]
+        check("item_broken 带槽位与物品名", b.get("slotName") == "武器"
+              and b.get("item") == wtpl.name, str(b))
 
     # 报告里的原因不再写成「玩家上线，离线修炼结束」这类误导文案
     print("\n=== 4. takeover 文案 ===")

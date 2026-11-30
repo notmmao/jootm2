@@ -29,6 +29,9 @@ from typing import Any
 # 立即落盘的事件（崩溃/宕机时最不能丢的几类）
 _FLUSH_NOW_KINDS = frozenset({
     "session_start", "session_end", "death", "error", "stop", "reject",
+    # 装备爆掉/修理结果（用户 2026-11-30：破魂爆掉复盘——这两类事件频次低、
+    # 事后最稀缺，宕机时绝不能留在缓冲里丢掉）
+    "item_broken", "repair",
 })
 _FLUSH_MAX_LINES = 64          # 攒够这么多行就刷
 _FLUSH_MAX_INTERVAL = 5.0      # 或距上次刷盘超过这么多秒

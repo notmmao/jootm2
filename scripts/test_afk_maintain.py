@@ -33,7 +33,10 @@ class TestPilot(OfflinePilot):
 
 
 def make_pilot():
-    pilot = TestPilot(manager=None, player_id=1)
+    # 默认给空转 manager：_log_repair 等新事件调用走 manager._log_event，
+    # 真链路里 OfflinePilot 必带 manager，桩测试只关心行为不关心落盘。
+    pilot = TestPilot(manager=SimpleNamespace(
+        _log_event=lambda *a, **k: None), player_id=1)
     pilot._step_to = lambda *a, **k: True
     pilot.set_status = lambda *a, **k: None
     pilot.supply_last_act_at = 0
@@ -97,9 +100,9 @@ def make_env(bag, repairable=True, repair_calls=None, use_calls=None,
     srv._take_on_item = _take_on
 
     tmpls = {
-        100: SimpleNamespace(stdMode=5, durabilityMax=100),   # 装备（武器）
-        200: SimpleNamespace(stdMode=31, shape=9),            # 卷包
-        300: SimpleNamespace(stdMode=0),                      # 药水
+        100: SimpleNamespace(stdMode=5, durabilityMax=100, name="破魂"),   # 武器
+        200: SimpleNamespace(stdMode=31, shape=9, name="卷包"),            # 卷包
+        300: SimpleNamespace(stdMode=0, name="金创药"),                    # 药水
     }
     npc = SimpleNamespace(id=55, merchant=True, map=None, x=10, y=10, name="铁匠",
                           script=None)
@@ -337,6 +340,46 @@ bag = [item(700 + i, 300, durability=0, dmax=0, std_mode=30) for i in range(46)]
 srv, w, p = make_env(bag, equipment=[None] * EQUIP_SLOTS, bag_size=46)
 check("满包且无商人收购 → 不可就地补给",
       pilot._can_supply_locally(srv, w, p) is False)
+
+def pilot_logging(events):
+    """带事件捕获桩 manager 的 pilot（真实 OfflineAgentManager._log_event 会写
+    JSONL，这里只看「调没调、参数对不对」）。"""
+    pilot = make_pilot()
+    pilot.manager = SimpleNamespace(_log_event=lambda pl, pp, kind, **f:
+                                    events.append(dict(kind=kind, **f)))
+    return pilot
+
+print("\n[18] 修理结果落日志（用户 2026-11-30 破魂复盘：「自动修理有没有生效」要能从 JSONL 回答）")
+ev = []
+pilot = pilot_logging(ev)
+srv, w, p = make_env([item(1, 100, durability=30, dmax=100)], repair_calls=[])
+pilot._supply_maintain(srv, w, p, now=10000)
+rep = [e for e in ev if e["kind"] == "repair"]
+check("背包修理成功 → repair 事件 ok=True/where=bag",
+      len(rep) == 1 and rep[0]["ok"] is True and rep[0]["where"] == "bag", str(rep))
+check("成功事件带耐久前后值", rep and rep[0].get("duraBefore") == 30
+      and rep[0].get("duraAfter") == 100, str(rep[:1]))
+
+ev = []
+pilot = pilot_logging(ev)
+srv, w, p = make_env([item(2, 100, durability=30, dmax=100)], repair_calls=[],
+                     repairable=False)
+pilot._supply_maintain(srv, w, p, now=10000)
+rep = [e for e in ev if e["kind"] == "repair"]
+check("本图无人能修背包件 → ok=False 带 why",
+      len(rep) == 1 and rep[0]["ok"] is False and "商人" in rep[0].get("why", ""),
+      str(rep))
+
+ev = []
+pilot = pilot_logging(ev)
+eq = [None] * EQUIP_SLOTS
+eq[U_WEAPON] = item(5, 100, durability=30, dmax=100)
+srv, w, p = make_env([], equipment=eq, repair_calls=[], repairable=False)
+pilot._supply_maintain_equipped(srv, w, p, now=10000)
+rep = [e for e in ev if e["kind"] == "repair"]
+check("身上件无商人 → equipped ok=False",
+      len(rep) == 1 and rep[0]["ok"] is False and rep[0]["where"] == "equipped",
+      str(rep))
 
 print(f"\n结果: {P} PASS / {F} FAIL")
 sys.exit(1 if F else 0)

@@ -114,6 +114,21 @@ def report_session(idx: int, recs: list[dict], timeline: bool) -> None:
         free = [int(r.get("bagFree", 0)) for r in samples]
         if free:
             print(f"  背包空位 最少 {min(free)}  平均 {sum(free) / len(free):.1f}")
+        # 主力装备耐久曲线（用户 2026-11-30 起有字段；旧日志没有则跳过）
+        wd = [(str(r.get("weaponName", "")), int(r.get("weaponDura", 0)))
+              for r in samples if "weaponDura" in r]
+        if wd:
+            names: list[str] = []
+            for nm, _ in wd:
+                if not names or names[-1] != nm:
+                    names.append(nm)
+            mn = min(d for _, d in wd)
+            print(f"  武器持久 {wd[0][0]}:{wd[0][1]} → {wd[-1][0]}:{wd[-1][1]}"
+                  f"（最低 {mn}）"
+                  + ("  换刀 " + " → ".join(n for n in names if n) if len(names) > 1 else ""))
+        dd = [int(r.get("dressDura", 0)) for r in samples if "dressDura" in r]
+        if dd:
+            print(f"  衣服持久 {dd[0]} → {dd[-1]}（最低 {min(dd)}）")
         # 每分钟收益曲线（稀疏打印：最多 12 个点）
         d_exp = [int(r.get("dExp", 0)) for r in samples]
         step = max(1, len(d_exp) // 12)
@@ -152,6 +167,16 @@ def report_session(idx: int, recs: list[dict], timeline: bool) -> None:
             per_min = len(broken) / max(1, (end_ms - int(start.get("ms", end_ms))) / 60_000)
             if per_min:
                 print(f"  爆掉速率 ≈ {per_min:.2f} 件/分钟")
+    repairs = [r for r in recs if r.get("kind") == "repair"]
+    if repairs:
+        # 修理结果（用户 2026-11-30：破魂复盘——「自动修理有没有生效」要能
+        # 从日志直接回答，成功/失败/为什么失败各来一行）
+        ok_n = sum(1 for r in repairs if r.get("ok"))
+        print(f"  修理 成功 {ok_n} 次 / 失败 {len(repairs) - ok_n} 次")
+        fails = Counter(f"{r.get('item', '?')}[{r.get('where', '?')}]·{r.get('why', '') or '?'}"
+                        for r in repairs if not r.get("ok"))
+        for k, v in fails.most_common(4):
+            print(f"    修理失败 {k} ×{v}")
 
     if timeline:
         print("  时间线：")
