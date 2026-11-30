@@ -4044,9 +4044,11 @@ class GameWorld(WorldExtra):
             return cur
         if (isinstance(cur, Monster) and cur.master_id >= 0 and cur.alive
                 and cur.map is m.map and cur.distance_to(m) <= AGGRO_RANGE
-                and not is_guard):
+                and (not is_guard or self._guard_hostile_summon(m, cur))):
             # 召唤物也在仇恨名单里（原版 TAnimalObject.SearchTarget 的
             # IsProperTarget 含宠物/骷髅——道士宝宝顶怪时怪会转火宝宝）。
+            # 弓箭守卫（GUARD_RACES 的 112/20 系）额外过敌我判定，对应原版
+            # TArcherGuard.Run 每拍重扫时逐个 IsProperTarget（ObjMon2.pas:941-954）。
             return cur
         # 候选集 = 同图玩家 + 有主召唤物（与旧「扫全图 actors」逐分支等价：
         # 旧循环里野怪 master_id<0 一律 continue，非玩家非召唤物也 continue）。
@@ -4067,15 +4069,16 @@ class GameWorld(WorldExtra):
             d = a.distance_to(m)
             if d <= AGGRO_RANGE and d < best_d:
                 best, best_d = a, d
-        if not is_guard:
-            for a in gm.summons.values():
-                # 召唤物也在仇恨名单里（原版 SearchTarget 的 IsProperTarget
-                # 含宠物/骷髅——道士宝宝顶怪时怪会转火宝宝）
-                if not a.alive:
-                    continue
-                d = a.distance_to(m)
-                if d <= AGGRO_RANGE and d < best_d:
-                    best, best_d = a, d
+        for a in gm.summons.values():
+            # 召唤物也在仇恨名单里（原版 SearchTarget 的 IsProperTarget
+            # 含宠物/骷髅——道士宝宝顶怪时怪会转火宝宝）
+            if not a.alive:
+                continue
+            if is_guard and not self._guard_hostile_summon(m, a):
+                continue
+            d = a.distance_to(m)
+            if d <= AGGRO_RANGE and d < best_d:
+                best, best_d = a, d
         return best
 
     @staticmethod
@@ -4084,6 +4087,32 @@ class GameWorld(WorldExtra):
         # ②其当前目标指向 112 守卫（简化为还击）③PKLevel>=2 —— PKLevel =
         # PkPoint div 100（ObjBase.pas:2236），>=2 即深红名 pk_point>=200。
         return p.id == m.last_hiter_id or p.pk_point >= RED_NAME_PK_POINT
+
+    def _guard_hostile_summon(self, m: Monster, a: Monster) -> bool:
+        """弓箭守卫对**有主召唤物**的敌我判定。
+
+        原版 TArcherGuard.Run 扫全部 VisibleActors（ObjMon2.pas:941-954），
+        对召唤怪同样走 TGuardUnit.IsProperTarget 非城堡分支（:875-881），
+        没有 m_Master 排除项。逐条对照：
+        ① :875 ``m_LastHiter = BaseObject`` → 召唤物打过守卫，守卫还击；
+        ② :876-877 ``BaseObject.m_TargetCret.m_btRaceServer = 112`` →
+           召唤物当前锁定弓箭守卫（RC_ARCHERGUARD=112，Common/Grobal2.pas:1106）；
+        ③ :878 ``BaseObject.PKLevel >= 2`` → 对召唤物永不成立：原版杀人记 PK
+           时把 m_LastHiter 改指向主人（ObjBase.pas:20894-20899），召唤物自身
+           PkPoint 恒 0，本服 Monster 亦无 pk_point 字段；
+        ④ :879-881 ``m_boStoneMode`` → 石化/潜地（hidden，如卡住地形的食人花
+           潜地态）不是目标。
+        结论：守卫**不会主动攻击静止的召唤物**（与原版一致，用户问题里的
+        "当前不会"本身符合原版），但被打、或被锁定、或主动锁守卫的召唤物
+        会被还击——此前本服扫描分支把召唤物整体排除（``not is_guard``），
+        骷髅只要没恰好命中守卫一次，守卫就永远不还手。
+        """
+        if a.hidden or a.stone:
+            return False
+        if a.id == m.last_hiter_id:
+            return True
+        t = self.actor(a.target_id) if a.target_id >= 0 else None
+        return isinstance(t, Monster) and t.race == 112
 
     def _ranged_damage(self, m: Monster, target) -> int:
         """怪物攻击的原始伤害（DC 掷点 − AC），可能 <= 0。

@@ -1368,6 +1368,101 @@ def run_bots() -> int:
     return failed
 
 
+def run_guard_summon() -> int:
+    """弓箭守卫 vs 召唤物（任务 #13，2026-11-30 对照 Delphi 原版源码）。
+
+    TGuardUnit.IsProperTarget 非城堡分支（ObjMon2.pas:875-881）逐条：
+    ① m_LastHiter=对象（召唤物打过守卫）→ 打；
+    ② 对象当前目标 race=112（RC_ARCHERGUARD，Common/Grobal2.pas:1106）→ 打；
+    ③ PKLevel>=2 → 召唤物永不成立（杀人的 PK 点记到主人头上，
+       ObjBase.pas:20894-20899）；④ 原版**没有** m_Master 排除项，但静止
+        Passive 骷髅三条都不满足 → 守卫不会主动攻击召唤物（本服原状即正确），
+       被打/被锁定后必须还击（本服此前扫描分支整体排除召唤物，是缺口）。
+    """
+    cfg, db, db_path, service = build_world()
+    results: list[tuple[str, bool]] = []
+
+    def ck(name: str, cond, detail: str = "") -> None:
+        check(name + ("" if cond or not detail else f"  [{detail}]"), bool(cond), results)
+
+    try:
+        s1, s2, p, mate, monster, npc, eq_mi, con_mi = prepare(service)
+        w = service.world
+        gm = p.map
+        t_guard = w.monster_templates.get("弓箭手")
+        ck("模板 弓箭手 存在且 race=112",
+           t_guard is not None and t_guard.race == 112,
+           f"race={getattr(t_guard, 'race', None)}")
+        t_sk = w.monster_templates.get("骷髅") or w.monster_templates.get("变异骷髅")
+        ck("存在骷髅类召唤物模板", t_sk is not None)
+        spot = w._free_near(gm, p.x + 2, p.y, 3)
+        guard = w._spawn_monster(gm, t_guard, spot[0], spot[1], allow_elite=False)
+        guard.hp = guard.max_hp = 100000      # 探针期间守卫不被骷髅打死
+        skel = w.spawn_summon(p, t_sk.name)
+        ck("召唤出骷髅", skel is not None)
+        if skel is None:
+            raise RuntimeError("无骷髅，跳过后续断言")
+        sspot = w._free_near(gm, guard.x + 1, guard.y, 2)
+        gm.reposition(skel, sspot[0], sspot[1])
+        now = int(time.time() * 1000)
+
+        def scan() -> object:
+            guard.next_scan_at = 0
+            guard.target_id = -1
+            return w._resolve_target(guard, now)
+
+        guard.last_hiter_id = -1
+        skel.target_id = -1
+        r_a = scan()
+        ck("静止骷髅不被守卫主动攻击（原版一致，ObjMon2.pas:875-878）",
+           r_a is not skel, f"resolved={getattr(r_a, 'id', None)}")
+        skel.target_id = guard.id
+        r_b = scan()
+        ck("骷髅锁定守卫 → 守卫选它为目标（ObjMon2.pas:876 race=112）",
+           r_b is skel, f"resolved={getattr(r_b, 'id', None)}")
+        skel.target_id = -1
+        guard.last_hiter_id = skel.id
+        r_c = scan()
+        ck("骷髅打过守卫 → 守卫选它为目标（ObjMon2.pas:875 m_LastHiter）",
+           r_c is skel, f"resolved={getattr(r_c, 'id', None)}")
+
+        # ---- 真实 tick：骷髅主动咬守卫，守卫必须射还（含伤害数字）----
+        guard.last_hiter_id = -1
+        guard.target_id = -1
+        skel.target_id = -1
+        skel.hp = skel.max_hp
+        s1.messages.clear()
+        s2.messages.clear()
+        hp0 = skel.hp
+        for _ in range(120):
+            now += 100
+            w.tick(now)
+        fly = [m for m in s1.messages + s2.messages
+               if m.get("type") == "flyAxe" and m.get("attackerId") == guard.id
+               and m.get("targetId") == skel.id]
+        ck("tick 链路：守卫对咬它的骷髅射出飞矢", len(fly) >= 1, f"flyAxe={len(fly)}")
+        ck("tick 链路：骷髅被守卫打掉血（伤害生效）",
+           skel.hp < hp0 or not skel.alive,
+           f"hp {hp0}->{skel.hp} alive={skel.alive}")
+    except Exception as e:
+        import traceback
+        traceback.print_exc()
+        check(f"run_guard_summon 异常: {type(e).__name__}: {e}", False, results)
+    finally:
+        db.close()
+        for suffix in ("", "-wal", "-shm"):
+            q = Path(str(db_path) + suffix)
+            if q.exists():
+                q.unlink()
+    print("\n=== 弓箭守卫 vs 召唤物（任务 #13）===")
+    for name, ok, *detail in results:
+        print(f"  {'PASS' if ok else 'FAIL'}  {name}"
+              + (f"  {detail[0]}" if detail else ""))
+    failed = sum(1 for _, ok in results if not ok)
+    print(f"  守卫-召唤物小计: {len(results) - failed} PASS / {failed} FAIL")
+    return failed
+
+
 def run_live(port: int) -> int:
     try:
         ws = WS("127.0.0.1", port, "/ws", timeout=0.5)
@@ -1388,7 +1483,8 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="全消息 handler 覆盖测试")
     ap.add_argument("--live", type=int, metavar="PORT", help="追加真实 WS 冒烟")
     a = ap.parse_args()
-    failed = run_offline() + run_success_paths() + run_bots()
+    failed = (run_offline() + run_success_paths() + run_bots()
+              + run_guard_summon())
     code = 0 if failed == 0 else 1
     if a.live and code == 0:
         code = run_live(a.live)
