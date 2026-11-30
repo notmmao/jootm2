@@ -5067,8 +5067,21 @@ export class PlayScene extends Scene {
                 if (it.mac || it.macMax) line2 += '魔御 ' + (it.mac || 0) + '-' + (it.macMax || 0) + ' ';
             }
             if (it.needLevel) line3 += '需要等级 ' + it.needLevel;
+        } else if (std === 40) {
+            // 肉（StdMode 40）：原版 FState.pas:3837-3839 显示「品质 X/Y」。
+            // 耐久即肉品质（ApplyMeatQuality:20517 写入），满值最值钱。
+            if (it.weight) line1 += '重量' + it.weight;
+            if (it.durabilityMax > 0) {
+                line1 += (line1 ? '  ' : '') + '品质' + Math.round(it.durability / 1000)
+                    + '/' + Math.round(it.durabilityMax / 1000);
+            }
+        } else if (std === 43) {
+            // 矿石（StdMode 43）：原版 FState.pas:3845-3847 显示「纯度 X」，
+            // 只取当前耐久 Round(Dura/1000)，不显示最大值；耐久即纯度。
+            if (it.weight) line1 += '重量' + it.weight;
+            line1 += (line1 ? '  ' : '') + '纯度' + Math.round(it.durability / 1000);
         } else {
-            // 其他（食物 std=40 等）：只显示重量
+            // 其他：只显示重量
             if (it.weight) line1 += '重量' + it.weight;
         }
         return { name: it.name, line1, line2, line3 };

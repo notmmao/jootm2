@@ -692,3 +692,11 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **接入方式**（最小改动，不算动态生成）：`scripts/website_assets.py` NAV 加 `('weapon-upgrade.html','祈炼')` 入口（全部生成页导航自动带上）；`scripts/gen_website.py` main() 末尾把 `scripts/website_static/*.html` 原样复制进站点（全量重建不丢）。
 - **验证**：`gen_website.py --skip-existing-maps` 两次重生成（766 页，复制件与源 cmp 一致）；`data/upgrade_page_probe.py`（Playwright，gitignore 不提交）起服 8098 实测：17 张图片零裂图、首页导航含「祈炼」且点击跳转正常、console 无错误、整页截图观感与 wiki 一致（data/upgrade_page_top/bottom.png）。临时 DB/服务已清。
 - **状态**：改 `scripts/{website_assets.py,gen_website.py}`、新增 `scripts/website_static/weapon-upgrade.html`、本交接节。发布走 `scripts/rebuild_wiki.py --publish`（gen+compress+list2 mir2-wiki）。
+
+## §223 肉类品质/矿石纯度显示对齐原版（2026-11-30，未提交/未部署）
+- **用户诉求**：检查原版是否显示「肉类品质、矿石纯度」，确认后对齐原版。
+- **原版依据**：`Client/FState.pas` `GetMouseItemInfo` 的 `case StdMode`——`:3837-3839` StdMode 40（肉）显示 `重量N 品质X/Y`，X/Y=`GetDuraStr(Dura,DuraMax)`=`Round(Dura/1000)/Round(DuraMax/1000)`（满值最值钱）；`:3845-3847` StdMode 43（矿）显示 `重量N 纯度X`，X=`Round(Dura/1000)`，**只当前值、无 max**。耐久即品质/纯度载体（`ApplyMeatQuality:20517` 写肉、`MakeMine:24351` 写矿）。
+- **本项目根因**：前端 `_itemDesc` 里 StdMode 40/43 都落进 `else` 分支（旧注释「食物 std=40 等只显示重量」），只有重量、无品质/纯度；服务端 `instance_json` 已下发 `durability/durabilityMax`（`:998-999`），数据齐备，纯显示层缺失。
+- **修正**：`frontend/scene/PlayScene.mjs` `_itemDesc` 在装备分支后、`else` 前加 `std===40`（品质 X/Y）与 `std===43`（纯度 X，无 max）两个分支，其余 StdMode 行为不变。
+- **验证**：临时 E2E（Playwright 3.9 本地起服）6/6——肉 `重量1  品质8/10`、不误显示持久/防御；黑铁矿 `重量15  纯度25` 且无 `/30`；药材(42)仍只重量；无 JS 异常。`node --check` 通过。临时脚本/DB 已删。
+- **状态**：仅改 `frontend/scene/PlayScene.mjs`；未提交、未部署。
