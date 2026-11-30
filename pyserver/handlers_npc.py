@@ -8,7 +8,6 @@ from __future__ import annotations
 from .npc_script import NpcScriptEngine
 from .util import BAG_SIZE, _int, _str, delphi_round
 from .weapon_upgrade import get_back_upgrade, submit_upgrade
-from .world import Player
 
 NPC_TYPES = frozenset({
     "npcTalk", "npcSelect", "buyItem", "sellItem", "querySellPrice",
@@ -149,11 +148,10 @@ class NpcHandlers:
         if r.storage_mode == "deposit":
             session.send_json({"type": "storageOpen", "npcId": npc.id})
         elif r.storage_mode == "getback":
-            items = []
-            for it in p.storage:
-                t = w.item_templates.get(int(it.get("index", 0)))
-                items.append(Player.storage_json(
-                    it, t.name if t else "?", t.looks if t else 0))
+            # instance_json 全量字段口径（用户 2026-11-30 #4）：仓库取物面板要按
+            # 行显示 _itemDesc 属性说明（stdMode/weight/needLevel 等），旧的
+            # storage_json 精简字段不够。
+            items = [p.instance_json(w, it) for it in p.storage]
             session.send_json({"type": "storageList", "npcId": npc.id,
                                "items": items})
 

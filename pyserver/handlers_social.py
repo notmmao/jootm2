@@ -250,11 +250,7 @@ class SocialHandlers:
         if p is None:
             return
         w = self.world
-        items = []
-        for it in p.storage:
-            t = w.item_templates.get(int(it.get("index", 0)))
-            items.append(Player.storage_json(it, t.name if t else "?",
-                                             t.looks if t else 0))
+        items = [p.instance_json(w, it) for it in p.storage]
         session.send_json({"type": "storage", "items": items})
 
     def _storage_npc_ok(self, p, msg) -> bool:
@@ -270,11 +266,7 @@ class SocialHandlers:
 
     def _storage_list_msg(self, p) -> dict:
         w = self.world
-        items = []
-        for it in p.storage:
-            t = w.item_templates.get(int(it.get("index", 0)))
-            items.append(Player.storage_json(it, t.name if t else "?",
-                                             t.looks if t else 0))
+        items = [p.instance_json(w, it) for it in p.storage]
         return {"type": "storageList", "items": items}
 
     def _storage_store(self, session, msg: dict) -> None:

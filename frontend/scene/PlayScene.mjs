@@ -5647,6 +5647,7 @@ export class PlayScene extends Scene {
         this.storagePending = null;
         this.storageSpotEl = null;
         this.storageListEl = null;
+        this.storageDescEl = null;   // 说明框随 panel 移除（与 shopDescEl 同口径）
         this.storageTakeItems = null;
         this.storageTakeSel = -1;
         this.storageMode = null;
@@ -5710,6 +5711,16 @@ export class PlayScene extends Scene {
         });
         this.storageSpotEl = spot;
         panel.appendChild(spot);
+        // 属性说明框（用户 2026-11-30 #4）：投放圈里的暂存物品同步显示 _itemDesc
+        // （背包物品字段全量，无需服务端改动；画在窗底空地上，与商店说明框同款）。
+        const desc = document.createElement('div');
+        desc.style.cssText = 'position:absolute;left:2px;top:185px;width:296px;'
+            + 'min-height:54px;box-sizing:border-box;padding:4px 7px;font-size:12px;line-height:16px;'
+            + 'background:rgba(0,0,0,.9);border:1px solid #6b5636;color:#fff;'
+            + 'white-space:pre-wrap;pointer-events:none;';
+        desc.textContent = '点背包物品选中，再放入圈内查看属性';
+        panel.appendChild(desc);
+        this.storageDescEl = desc;
         // OK / 关闭 热区按钮（与卖出窗口同款；原版 393 是 OK 按下态图）
         const mkBtn = (idx, x, y, w, h, cb) => {
             const b = document.createElement('div');
@@ -5747,6 +5758,11 @@ export class PlayScene extends Scene {
         if (!this.storageSpotEl) return;
         this.storageSpotEl.innerHTML = '';
         const it = this.storagePending;
+        // 圈里暂存物品的属性说明（#4）
+        if (this.storageDescEl) {
+            if (it) this._showStorageDesc(it);
+            else this.storageDescEl.textContent = '点背包物品选中，再放入圈内查看属性';
+        }
         if (!it) return;
         this._libUrl('items', it.looks || 0).then((url) => {
             if (url && this.storagePending === it) {
@@ -5806,6 +5822,15 @@ export class PlayScene extends Scene {
         this.storageListEl.style.cssText = 'position:absolute;left:27px;top:30px;width:262px;height:138px;'
             + 'font-size:12px;line-height:13px;text-shadow:1px 1px 0 #000;';
         panel.appendChild(this.storageListEl);
+        // 属性说明框（用户 2026-11-30 #4，与商店 item 9 同款）：选中行即显示
+        // _itemDesc（GetMouseItemInfo 口径），平板点按=选中=看属性，无价格行。
+        const desc = document.createElement('div');
+        desc.style.cssText = 'position:absolute;left:8px;top:208px;width:296px;'
+            + 'min-height:54px;box-sizing:border-box;padding:4px 7px;font-size:12px;line-height:16px;'
+            + 'background:rgba(0,0,0,.9);border:1px solid #6b5636;color:#fff;'
+            + 'white-space:pre-wrap;pointer-events:none;';
+        panel.appendChild(desc);
+        this.storageDescEl = desc;
         this.storageTakeItems = msg.items || [];
         this.storageTakeSel = -1;
         this.storageTakePage = 0;
@@ -5866,6 +5891,30 @@ export class PlayScene extends Scene {
             row.dataset.sfx = String(SFX.buttonGlass);
             row.addEventListener('click', () => { this.storageTakeSel = idx; this._renderStorageTakeList(); });
             this.storageListEl.appendChild(row);
+        }
+        // 说明框同步：翻页/重绘后显示当前选中行（与 _renderBuyList 同口径）
+        if (this.storageDescEl) {
+            const cur = this.storageTakeSel >= 0 && this.storageTakeSel < items.length
+                ? items[this.storageTakeSel] : null;
+            if (!cur) this.storageDescEl.textContent = '点击物品查看属性';
+            else this._showStorageDesc(cur);
+        }
+    }
+
+    /** 仓库取物属性说明（#4）：内容走 _itemDesc，与 _showShopDesc 同款但不含价格。 */
+    _showStorageDesc(it) {
+        const el = this.storageDescEl;
+        if (!el) return;
+        const d = this._itemDesc(it);
+        el.innerHTML = '';
+        const nm = document.createElement('span');
+        nm.style.color = '#ffff00';
+        nm.textContent = d.name;
+        el.appendChild(nm);
+        for (const line of [d.line1, d.line2, d.line3]) {
+            if (!line) continue;
+            el.appendChild(document.createElement('br'));
+            el.appendChild(document.createTextNode(line));
         }
     }
 
