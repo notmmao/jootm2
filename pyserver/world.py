@@ -561,6 +561,14 @@ class Player(Actor):
     last_butch_at: int = 0   # 原版 m_dwTurnTick：挖肉/转身间隔（600ms）
     # 战斗 / 技能状态（对齐 Java Player 字段）
     luck: int = 0
+    # 武器升级（祈炼）：BodyLuck 是原版 TCreature.BodyLuck（ObjBase.pas:4019），
+    # 只影响升级成功率与 CHECKLUCKYPOINT，和上面的装备 lucky 是两套口径。
+    # upgrade_* 对应原版 UpgradingList 中该角色的一条在炼记录。
+    body_luck: float = 0.0
+    body_luck_level: int = 0
+    upgrade_item: dict | None = None
+    upgrade_ready_at: int = 0
+    upgrade_materials: dict = field(default_factory=dict)
     suck_health_rate: int = 0
     mana_to_health: int = 0
     paralysis_weapon: bool = False
@@ -789,11 +797,17 @@ class Player(Actor):
         pset, hset, yset = [False] * 3, [False] * 3, [False] * 3
         hp_add = mp_add = 0
 
-        for it in self.equipment:
+        for slot, it in enumerate(self.equipment):
             t = self._template(world, it)
             if t is None:
                 continue
             mode = t.stdMode
+            # 原版 itmunit.GetUpgradeStdItem（:543-549）：Desc[0..2] 加到
+            # DC/MC/SC 的**上限**（HiByte）；武器升级成功后首次命中才写入。
+            if slot == U_WEAPON:
+                c["dcMax"] += int(it.get("upDc", 0) or 0)
+                c["mcMax"] += int(it.get("upMc", 0) or 0)
+                c["scMax"] += int(it.get("upSc", 0) or 0)
             if mode in (5, 6):                       # 武器：AC=准确/幸运，MAC=攻速/诅咒
                 c["hit"] += t.acMax
                 c["luck"] += t.acMin
@@ -971,9 +985,17 @@ class Player(Actor):
             # 本项目油值存实例 lucky（可负=诅咒，合并显示）。
             base_luck = t.acMin if t.stdMode in (5, 6) else 0
             o["lucky"] = base_luck + int(it.get("lucky", 0))
+            # 客户端属性框拿的是 GetUpgradeStdItem 处理后的 std（ObjBase.pas:
+            # 10481），升级加点必须体现在 dcMax/mcMax/scMax 上，否则武器
+            # 已升级但面板还是模板白板数值。
+            up_dc = int(it.get("upDc", 0) or 0)
+            up_mc = int(it.get("upMc", 0) or 0)
+            up_sc = int(it.get("upSc", 0) or 0)
             o.update(stdMode=t.stdMode, shape=t.shape, weight=t.weight,
-                     dc=t.dcMin, dcMax=t.dcMax, mc=t.mcMin, mcMax=t.mcMax,
-                     sc=t.scMin, scMax=t.scMax, ac=t.acMin, acMax=t.acMax,
+                     dc=t.dcMin, dcMax=t.dcMax + up_dc,
+                     mc=t.mcMin, mcMax=t.mcMax + up_mc,
+                     sc=t.scMin, scMax=t.scMax + up_sc,
+                     ac=t.acMin, acMax=t.acMax,
                      mac=t.macMin, macMax=t.macMax, need=t.need,
                      needLevel=t.needLevel)
         return o

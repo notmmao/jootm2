@@ -2001,3 +2001,26 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **要点**：本服与原版差异如实标注（HP/MP 线性近似、魔法盾 15×(lv+1)% 而非火炬 (lv+2)×8%、圣言上限 55 而非 50、PK 15 秒/点而非 2 分钟、周末/节日经验取 max 不叠乘）。武器祈炼公式（首饰双属性 top+top//5+sec//3、黑铁纯度前 5 均摊、成功率 min(85,10+min(11,adc)×7+升级次数−失败次数+幸运)）完整列出但标注「服务端未实现」——本服仅有 NPC 对话文本。
 - **验证**：`rebuild_wiki.py --skip-existing-maps` EXIT=0（765 页 → 压缩 48.8MB，孤儿 0）；Playwright 实测首页 8 个折叠块、70 枚状态徽章、技能表 33 行，无横向溢出；文案去掉 Markdown 星号后单独重写首页并同步压缩版 `index.html`。
 - **状态**：改 `scripts/gen_website.py`、`scripts/website_assets.py`、`docs/WIKI-PLAN.md` 与本交接节；已提交 `[文档] wiki 首页游戏公式总览`，list2 同步发布。
+
+## §218 武器升级（祈炼）服务端实现（2026-11-30，未提交/未部署）
+- **用户诉求**：整理 wiki 时发现「武器升级仅 NPC 脚本有入口，服务端未实现」，要求对比原版补全并自测，原则是尽可能还原原版。
+- **权威链路（火炬 Delphi）**：`ObjNpc.pas:2140-2312` 申请/材料/手续费/排队，`:2314-2437` 1 小时后取回与掷点，`M2Share.pas:654-663` 首饰 StdMode 白名单，`itmunit.pas:518-562` 升级加点进 DC/MC/SC 上限，`ObjBase.pas:5544-5601` 首次命中鉴定，`ObjBase.pas:4019-4032` BodyLuck。
+- **实现**：新增 `pyserver/weapon_upgrade.py`（纯逻辑：材料折算、扣费摘武器、持久三段变化、成功率与 +1/+2/+3 档、首次命中鉴定、MakeWeaponUnlock、加 BodyLuck）。`handlers_npc._npc_select` 拦截 `@upgradenow` / `@getbackupgnow`，按 `~@*_ok/ing/fail` 段回话；`npc_script._append_say` 补 `<$UPGRADEWEAPONFEE>` / `<$USERWEAPON>`。`handlers_combat` 的 PvE/PvP 命中处调用首次命中鉴定；`world.recompute` / `instance_json` 把 upDc/upMc/upSc 并入 DC/MC/SC 上限与客户端属性框。Exp/升级/杀人/死亡接入 BodyLuck（BODYLUCKUNIT=5000，等级钳 −10~+5）。
+- **状态持久化**：新表 `character_upgrade`（body_luck + 在炼武器 + ready_at + 材料折算结果），`_enter_game` 载入、`persist` 与升级消息后立即写库；不往 `characters` 加列。等待用落库 epoch ms，重启不丢队列。
+- **原版细节保留**：材料全量消耗（黑铁矿 + StdMode 19/20/21/22/23/24/26/52/53/54 首饰），只取纯度前 5 / 属性前 2 参与计算；手续费 10000；取回只写 pending，首次命中才生效；加 20 点上限或失败码直接碎武器；三项材料相同时三个分支按源码顺序覆盖（最终 SC 优先）。wiki 里「升级次数−失败次数」按源码纠正为武器祝福/诅咒计数。
+- **验证**：新增 `scripts/test_weapon_upgrade.py` 40/40（含真实 GameService + 临时库 + NPC 脚本标签 + 重登恢复）；`test_pyserver` 132、`test_repair` 46、`test_durability` 19、`test_bag_capacity` 8、`test_npc_mafa_guide` 20、`test_pk_punishment` 22 全绿。`test_all_messages` 96/3、`test_tick_systems` 186/1 的失败在 HEAD 基线 worktree 复跑完全一致，属既有失败。
+- **wiki 同步**：`scripts/gen_website.py` 三条祈炼公式状态 `todo`→`same` 并新增「首次命中鉴定」条；`docs/WIKI-PLAN.md` 70→71 条。未重生成站点、未发布 list2。
+- **状态**：改 `pyserver/{weapon_upgrade(新),db,world,service,npc_script,handlers_npc,handlers_combat,world_extra}.py`、`scripts/{test_weapon_upgrade(新),gen_website}.py`、`docs/WIKI-PLAN.md`、坑位 §62 与本交接节；未提交、未部署。
+
+## §219 武器升级流水日志 + 他人查看装备核验（2026-11-30，未提交/未部署）
+- **用户诉求**：① 补升级流水日志以便维护分析；② 确认其他玩家能否查看我已升级的装备（"站街"展示人性乐趣），看不了必须让看；③ 未来要加强显示，但**本次只还原原版、不加强**，先记录诉求。
+- **他人查看装备（已可用，无需改逻辑）**：链路本就通——`Ctrl+右键` → `queryUserState` → `handlers_social._query_user_state` 近距校验后回 `userState`，装备项走 `target.items_json(w)` → `instance_json`。升级加点 upDc/upMc/upSc 已在 §218 合并进 `dcMax/mcMax/scMax`，所以他人 tooltip 看到的就是升级后的攻击/魔法/道术上限，与本人一致。新增回归把这点钉死（FakeWorld items_json 带 slot → dcMax=2+3）。注意点：只有**已鉴定**（首次命中后）的加点可见；取回后 pending 未鉴定期间仍显示模板白板值，与原版一致。
+- **流水日志**：新增 `pyserver/upgrade_log.py`（仿 afk_log/ops_log，纯标准库、JSONL、按天切 `<upgrade.logDir>/<YYYY-MM-DD>.jsonl`、事件立即 flush、IO 异常静默禁用绝不影响升级）。三个节点各记一条：
+  - `submit`：角色/地图/武器名与 makeIndex/持久上限/手续费/黑铁纯度列表/首饰名列表/updc,upmc,upsc,durapoint/ready_at；
+  - `getback`：持久上限前后/durapoint/pending/每分支 value,per,roll,success,code/bless,curse,body_luck_level/ties（三种材料相等时掷的随机分支）；
+  - `identify`：pending/result(upgraded|broken)/reason(code1|cap20|ok)/gained/加点后 up_dc,up_mc,up_sc/total_before。
+- **埋点方式**：`weapon_upgrade._log()` duck typing 取 `world.upgrade_log`，无日志器（测试 FakeWorld）或写失败都静默；`scan_materials(world,p,detail)` / `roll_upgrade(...,detail)` 加可选 `detail` 参数收集明细，不改原版计算顺序与返回语义。`service.__init__` 挂 `world.upgrade_log = UpgradeLog(config.upgrade_log_dir)`。
+- **配置**：`config.py` 加 `upgrade.logEnabled=1` / `upgrade.logDir=data/upgrade-logs`（DEFAULTS + dataclass 字段 + load 解析）。测试用 `dataclasses.replace` 把三个日志目录都指向 tmp，避免污染真实 data。
+- **验证**：`scripts/test_weapon_upgrade.py` 40→52 项全绿（新增 12 项：日志三节点落盘/字段完整/IO 降级/GameService 挂载/submit 字段；他人查看装备带加点）。核心回归 `test_pyserver` 132、`test_repair` 46、`test_durability` 19、`test_multiplayer_features` 43、`test_npc_mafa_guide` 全绿；`test_all_messages` 96/3、`test_tick_systems` 186/1 与 HEAD 基线一致（首轮 big sword 3 项失败系随机波动，复跑两次回到 96/3）。`git diff --check` 干净。
+- **未来增强（本次不做，仅记录）**：用户希望强化"站街"装备展示——在他人查看装备窗里更醒目地显示升级次数/加点/幸运等（可能含特效、排序、徽章）。当前已能查看原版口径的属性上限，加强版另立任务评估。
+- **状态**：改 `pyserver/{upgrade_log(新),weapon_upgrade,service,config}.py`、`scripts/test_weapon_upgrade.py` 与本交接节；未提交、未部署。

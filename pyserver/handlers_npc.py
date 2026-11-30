@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from .npc_script import NpcScriptEngine
 from .util import BAG_SIZE, _int, _str, delphi_round
+from .weapon_upgrade import get_back_upgrade, submit_upgrade
 from .world import Player
 
 NPC_TYPES = frozenset({
@@ -52,6 +53,12 @@ class NpcHandlers:
         if low in ("exit", "quit"):
             self._send_npc_close(session, npc.id)
             return
+        # 原版 TMerchant.UserSelect（ObjNpc.pas:2615-2624）拦截这两个标签：
+        # 不走脚本 #ACT，而是直接调 UserSelectUpgradeWeapon /
+        # UserSelectGetBackUpgrade，再 NpcSayTitle('~@..._ok/ing/fail')。
+        if low in ("upgradenow", "getbackupgnow") and self._can_upgrade(npc):
+            self._npc_upgrade_select(session, p, npc, low)
+            return
         is_buy, is_sell = low == "buy", low == "sell"
         is_repair, is_s_repair = low == "repair", low == "s_repair"
         is_storage, is_getback = low == "storage", low == "getback"
@@ -80,6 +87,37 @@ class NpcHandlers:
             r.storage_mode = None
             r = self._engine().execute(p, npc, "main")
         self._handle_npc_result(session, p, npc, r)
+
+    @staticmethod
+    def _can_upgrade(npc) -> bool:
+        """原版 CanUpgrade 来自脚本正文里的 ``@upgradenow``（ObjNpc.pas:302）。
+
+        本服两份炼武器脚本都只有 ``[~@upgradenow_*]`` 回话段，故按这些段判断；
+        普通武器店老板没有这些段，点了普通按钮不会误开升级流程。
+        """
+        script = getattr(npc, "script", None)
+        if script is None:
+            return False
+        return any(k.lower().startswith("~@upgrade") for k in script.sections)
+
+    def _npc_upgrade_select(self, session, p, npc, label: str) -> None:
+        if label == "upgradenow":
+            status = submit_upgrade(self.world, p)
+        else:
+            status = get_back_upgrade(self.world, p)
+            if status == "full":
+                # 原版 UserSelectGetBackUpgrade :2433-2436
+                self.world.send_system(p, "对不起，您无法再携带了。")
+                self._send_npc_close(session, npc.id)
+                return
+        r = self._engine().execute(p, npc, f"~@{label}_{status}")
+        if not r.say_text and not r.options:
+            # 脚本缺回话段时至少给出系统提示，不能让玩家对着空白框发呆。
+            self.world.send_system(p, "武器升级暂不可用。")
+        self._handle_npc_result(session, p, npc, r)
+        # 原版 UpgradingList 每次增删都 SaveUpgradeItemList；这里同步落库，
+        # 不能只等定时 persist（掉线/崩溃会丢武器）。
+        self.persist(p)
 
     def _handle_npc_result(self, session, p, npc, r) -> None:
         w = self.world

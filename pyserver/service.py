@@ -20,6 +20,7 @@ from .db import Database
 from .afk import OfflineAgentManager
 from .bots import BotManager
 from .ops_log import OpsLog
+from .upgrade_log import UpgradeLog
 from .autopilot import (DEFAULT_PRESET, MANUAL_TYPES, PRESETS, AutoPilotManager,
                         normalize_preset)
 from .handlers_combat import COMBAT_TYPES, CombatHandlers
@@ -29,6 +30,7 @@ from .handlers_social import SocialHandlers, SOCIAL_TYPES
 from .templates import dumps
 from .util import RED_NAME_PK_POINT, U_DRESS, U_WEAPON
 from .version import load_version
+from .weapon_upgrade import BODYLUCKUNIT
 from . import weekend, holiday, auth_token
 from .world import (BAG_SIZE, GameWorld, Monster, Player, SIGHT_RANGE, direction_toward,
                     encode, normalize_exp, now_ms)
@@ -107,6 +109,11 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                              enabled=bool(ops_on and getattr(config, "ops_gm_log_enabled", 1)))
         self.world.drop_log = OpsLog(config.ops_log_dir, "drop",
                                      enabled=bool(ops_on and getattr(config, "ops_drop_log_enabled", 1)))
+        # 武器升级流水（用户 2026-11-30）：申请/取回/鉴定三个节点各记一条，
+        # 挂 world 侧供 weapon_upgrade 的纯逻辑取用；日志失败由其内部吞掉。
+        self.world.upgrade_log = UpgradeLog(
+            config.upgrade_log_dir,
+            enabled=bool(getattr(config, "upgrade_log_enabled", 1)))
         self.started_at = now_ms()
         self.pending_hits: Counter[str] = Counter()
         self._reported_pending: set[str] = set()
@@ -481,6 +488,13 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         p.quest_params = self.db.load_quest_params(rec["id"])
         # PK 恶意值跨登录持久（原版存库，重登不归零）。
         p.pk_point = self.db.load_pk_point(rec["id"])
+        # 武器升级队列 + BodyLuck（原版 UpgradingList / TCreature.BodyLuck）
+        up = self.db.load_upgrade(rec["id"])
+        p.body_luck = up["bodyLuck"]
+        p.body_luck_level = max(-10, min(5, int(p.body_luck / BODYLUCKUNIT)))
+        p.upgrade_item = up["item"]
+        p.upgrade_ready_at = up["readyAt"]
+        p.upgrade_materials = up["materials"]
         p.distribute_items(world)
         p.recompute(world)
         if 12 in p.skills:
@@ -1246,6 +1260,8 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         if p.character_id:
             self.db.save_quest_params(p.character_id, p.quest_params)
             self.db.save_pk_point(p.character_id, p.pk_point)
+            self.db.save_upgrade(p.character_id, p.body_luck, p.upgrade_item,
+                                 p.upgrade_ready_at, p.upgrade_materials)
 
     def save_all_players(self) -> None:
         for p in self.world.players():

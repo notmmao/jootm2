@@ -104,6 +104,15 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS character_pk ("
     "character_id INTEGER PRIMARY KEY, pk_point INTEGER NOT NULL DEFAULT 0, "
     "FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE)",
+    # 武器升级（祈炼）：原版 UpgradingList 落盘（SaveUpgradeItemList），
+    # 一条记录 = 一个角色的在炼武器 + 取回时刻 + 材料折算结果；BodyLuck
+    # （原版 TCreature.BodyLuck，影响升级成功率）也随角色存这里。
+    # characters 表结构与 Java 共用，绝不往里加列。
+    "CREATE TABLE IF NOT EXISTS character_upgrade ("
+    "character_id INTEGER PRIMARY KEY, body_luck REAL NOT NULL DEFAULT 0, "
+    "item TEXT NOT NULL DEFAULT '', ready_at INTEGER NOT NULL DEFAULT 0, "
+    "materials TEXT NOT NULL DEFAULT '{}', "
+    "FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE)",
     # 离线修炼余额与领取记账（docs/OFFLINE-AFK-PLAN.md §3.6）。独立于 characters
     # 表（同上，Java 共用结构不加列）；余额/每日限领都走这张表，NPC 脚本的
     # [n] 标记重登归零（db.py 已知坑），不能用于限领。
@@ -497,6 +506,41 @@ class Database:
                 "INSERT INTO character_pk(character_id, pk_point) VALUES(?, ?) "
                 "ON CONFLICT(character_id) DO UPDATE SET pk_point=excluded.pk_point",
                 (character_id, int(pk_point)),
+            )
+
+    def load_upgrade(self, character_id: int) -> dict:
+        """读取在炼武器与 BodyLuck；无记录时返回全零缺省。"""
+        row = self.conn.execute(
+            "SELECT body_luck, item, ready_at, materials FROM character_upgrade "
+            "WHERE character_id = ?", (character_id,),
+        ).fetchone()
+        if row is None:
+            return {"bodyLuck": 0.0, "item": None, "readyAt": 0, "materials": {}}
+        try:
+            item = json.loads(row["item"] or "null")
+        except (ValueError, TypeError):
+            item = None
+        try:
+            mats = json.loads(row["materials"] or "{}")
+        except (ValueError, TypeError):
+            mats = {}
+        return {"bodyLuck": float(row["body_luck"] or 0),
+                "item": item if isinstance(item, dict) else None,
+                "readyAt": int(row["ready_at"] or 0),
+                "materials": mats if isinstance(mats, dict) else {}}
+
+    def save_upgrade(self, character_id: int, body_luck: float,
+                     item: dict | None, ready_at: int, materials: dict) -> None:
+        """整行覆盖：取回后 item 为 None，队列随之清空。"""
+        with self.conn:
+            self.conn.execute(
+                "INSERT INTO character_upgrade(character_id, body_luck, item, "
+                "ready_at, materials) VALUES(?, ?, ?, ?, ?) "
+                "ON CONFLICT(character_id) DO UPDATE SET body_luck=excluded.body_luck, "
+                "item=excluded.item, ready_at=excluded.ready_at, "
+                "materials=excluded.materials",
+                (character_id, float(body_luck), dumps(item) if item else "",
+                 int(ready_at), dumps(materials)),
             )
 
     # ------------------------------------------------------------ 离线修炼

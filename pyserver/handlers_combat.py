@@ -14,6 +14,7 @@ from .util import (
     calc_get_exp, delphi_round, direction_delta, direction_toward, java_div,
     java_round, now_ms, random_mine_dura,
 )
+from .weapon_upgrade import identify_on_hit
 from .world import Monster, Player, mag_struck_damage, melee_hit, positive_hit
 
 COMBAT_TYPES = frozenset({"attack", "dirAttack", "castMagic"})
@@ -368,6 +369,9 @@ class CombatHandlers:
                              "x": m.x, "y": m.y},
                               m.x, m.y, SIGHT_RANGE)
             return
+        # 原版 HitHit（ObjBase.pas:5637-5641）：有目标且命中时先鉴定待定
+        # 升级结果（成功写加点 / 失败碎武器），本刀再用鉴定后的属性结算。
+        identify_on_hit(w, p)
         dam = roll_dc_with_luck(p)
         sword_hit, bonus = self._sword_flag(p, dam, False)
         if sword_hit in (26, 7):
@@ -475,6 +479,8 @@ class CombatHandlers:
                              "x": target.x, "y": target.y},
                               target.x, target.y, SIGHT_RANGE)
             return
+        # 同 _attack_monster：PvP 命中时也走 HitHit 的升级鉴定。
+        identify_on_hit(w, p)
         raw = roll_dc_with_luck(p)
         sword_hit, bonus = self._sword_flag(p, raw, True)
         # 原版 Inc(nPower, m_nHitPlus) 发生在扣 AC 之前（ObjBase.pas:22122-22133）

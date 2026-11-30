@@ -20,6 +20,7 @@ from .util import (
     PK_POINT_PER_KILL, RED_NAME_PK_POINT, SIGHT_RANGE, U_WEAPON,
     encode, java_div, now_ms,
 )
+from .weapon_upgrade import add_body_luck, curse_weapon
 
 
 # ---------------------------------------------------------------- 常量
@@ -920,10 +921,14 @@ class WorldExtra:
         p.exp += exp
         if exp > 0:
             self.send_system(p, f"获得经验 {exp} 点。", "#ffffff", "#b00000")
+            # 原版 ObjBase.pas:3745 AddBodyLuck(exp * 0.002)（BodyLuckUnit=5000，
+            # 约 250 万经验才升 1 级幸运等级，数值极小但口径要对）。
+            add_body_luck(p, exp * 0.002)
         if p.max_exp > 0 and p.exp >= p.max_exp:
             p.exp -= p.max_exp
             if p.level < 101:
                 p.level += 1
+            add_body_luck(p, 100)          # ObjBase.pas:3756 升级 +100 BodyLuck
             p.recompute(self)
             # 原版升级**不回满**：RecalcLevelAbilitys 只把超过新上限的 HP/MP
             # 钳回来（ObjBase.pas:1938-1939），没有 := MaxHP 的赋值。
@@ -972,6 +977,11 @@ class WorldExtra:
             good_killing = p.illegal_attack_until > now
             if not good_killing:
                 killer.pk_point += PK_POINT_PER_KILL
+                # 原版 ObjBase.pas:2715/2717：杀人者 BodyLuck -500，且
+                # 1/5 概率把身上武器诅咒一级（MakeWeaponUnlock）。
+                add_body_luck(killer, -500)
+                if random.randrange(5) == 0:
+                    curse_weapon(self, killer)
                 self.send_system(killer, f"你杀了人。（恶意值 {killer.pk_point}）")
             # 灰名标记随这次击杀结算：死者成尸体不再需要灰名，攻击者这一轮
             # 攻击也已结算（下次再动手会重新置位）。
@@ -983,6 +993,8 @@ class WorldExtra:
                 self.remove_summon(summon)
         p.summon_ids.clear()
         p.hp, p.mp, p.dir = 0, 0, 4
+        # 原版 ObjBase.pas:2758 死亡扣 Level*5 BodyLuck（式子化简后就是这个）。
+        add_body_luck(p, -(p.level * 5))
         p.dead = True
         # 原版 m_boDeath 是**独立于「还在不在图上」**的死亡标志，但所有目标搜索都
         # 拿它过滤：`TAnimalObject.SearchTarget` 遍历视野时 `if not BaseObject.m_boDeath`

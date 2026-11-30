@@ -14,7 +14,8 @@ from pathlib import Path
 from typing import Any
 
 from .gamedata import read_lines
-from .util import BAG_SIZE, delphi_round
+from .util import BAG_SIZE, U_WEAPON, delphi_round
+from .weapon_upgrade import UPGRADE_FEE
 
 MAX_DEPTH = 64
 
@@ -369,10 +370,17 @@ class NpcScriptEngine:
                     return ctrl
         return None
 
-    @staticmethod
-    def _append_say(r: Result, raw: str, p) -> None:
+    def _append_say(self, r: Result, raw: str, p) -> None:
+        # 原版 ChangeNpcSayTag（ObjNpc.pas:2058-2064）：学习武器升级的
+        # NPC 用 <$UPGRADEWEAPONFEE> / <$USERWEAPON> 显示费用与当前武器名。
+        weapon = p.equipment[U_WEAPON] if (p.equipment and U_WEAPON < len(p.equipment)) else None
+        if weapon is None:
+            weapon = getattr(p, "upgrade_item", None)
+        wt = self.world.item_templates.get(int(weapon.get("index", 0))) if weapon else None
         text = raw.replace("\\", "\n").replace("<$USERNAME>", p.name) \
-                  .replace("<$USERGOLD>", str(p.gold))
+                  .replace("<$USERGOLD>", str(p.gold)) \
+                  .replace("<$UPGRADEWEAPONFEE>", str(UPGRADE_FEE)) \
+                  .replace("<$USERWEAPON>", wt.name if wt else "")
         clean: list[str] = []
         i = 0
         while i < len(text):

@@ -68,6 +68,11 @@ DEFAULTS: dict[str, str] = {
     "ops.logDir": "data/ops-logs",
     "ops.gmLogEnabled": "1",
     "ops.dropLogEnabled": "1",
+    # ---- 武器升级流水日志（JSONL，用户 2026-11-30 要求）----
+    # 申请/取回掷点/首次命中鉴定三个节点各记一条，路径 <logDir>/<日期>.jsonl；
+    # 关掉只需 logEnabled=0。事件立即落盘，IO 异常吞掉不影响升级流程。
+    "upgrade.logEnabled": "1",
+    "upgrade.logDir": "data/upgrade-logs",
     # ---- 托管动态 DC 容忍线（2026-11-29）----
     # JSON 覆盖三档系数；缺省用 autopilot.DC_TUNING。示例：
     #   autopilot.dcTuning={"balanced":{"base":18,"hpFactor":0.04,"hi":32}}
@@ -172,6 +177,9 @@ class ServerConfig:
     ops_log_dir: Path = PROJECT_ROOT / "data" / "ops-logs"
     ops_gm_log_enabled: int = 1
     ops_drop_log_enabled: int = 1
+
+    upgrade_log_enabled: int = 1
+    upgrade_log_dir: Path = PROJECT_ROOT / "data" / "upgrade-logs"
     # PK 点衰减间隔（毫秒）。原版 ObjBase.pas:7719 是 2 分钟/点（黄名 200 分钟、
     # 红名 400 分钟清白），用户 2026-11-22 认为偏长，主动偏离改默认 15 秒/点。
     # 设回 120000 即恢复原版行为。
@@ -398,6 +406,9 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         ops_log_dir=_resolve(root, val("ops.logDir", None, None, "data/ops-logs")),
         ops_gm_log_enabled=max(0, as_int("ops.gmLogEnabled", None, None, 1)),
         ops_drop_log_enabled=max(0, as_int("ops.dropLogEnabled", None, None, 1)),
+        upgrade_log_enabled=max(0, as_int("upgrade.logEnabled", None, None, 1)),
+        upgrade_log_dir=_resolve(root, val("upgrade.logDir", None, None,
+                                           "data/upgrade-logs")),
         pk_decay_interval_ms=max(1, as_int("pk.decayIntervalSec", None, None, 15)) * 1000,
         autopilot_bag_full_stop=as_int("autopilot.bagFullStop", None, None, 0),
         autopilot_dc_tuning=_dc_tuning(),
