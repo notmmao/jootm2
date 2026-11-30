@@ -103,7 +103,7 @@ node --check frontend/<file>.mjs
 - 本地 Docker：Windows Docker Desktop（可能没开，先 `docker version` 探测），负责构建 + 推 ACR + 本机回归。
 - **ACR**：`crpi-n05futsy39yjkqf2.cn-shanghai.personal.cr.aliyuncs.com/notmmao/mir2-python`（公开仓库 pull 免登录；push 需 `docker login --username=notmmao@gmail.com`）。标签 = git 短 hash + `latest` 双标签。服务器更新 = pull → `docker tag` 成 `jootm2:python` → `compose up -d`。
 - 标准流程：提交 → `python scripts/gen_version.py` → build/push ACR → 服务器 pull/tag/up → **只验证 `/api/version` version 字段 + `/api/status`**。详细坑见 HANDOFF-PYSERVER §21。
-- **涉及资源/配置文本等风格的改动必须额外给 scp 指令（用户约定 2026-11-23）**：只要本会话改动了不随镜像走的文件——`gamedata/`（MapInfo、MerChant、Npcs、Market_Def 脚本等，服务器上是卷挂载会覆盖镜像内同名文件）、`config/server.properties`（若服务器有独立挂载）、`data/` 数据文件、`resources/` 美术音频——交付部署时除了 `bash scripts/deploy_image.sh` 之外，**必须同时逐文件给出 `scp <本地路径> root@aliyun.notmmao.com:/root/jootm2/<对应路径>` 指令**，并提醒重启容器使 gamedata 生效，否则线上不更新。
+- **不随镜像走的文件改动必须额外给 scp 指令（用户约定 2026-11-23，范围 2026-11-29 更正）**：`gamedata/` 与 `config/` **随镜像走**（用户 2026-11-29 拍板删除 gamedata bind-mount，见 docker-compose.yml 注释与提交 5626a0f——挂载曾让宿主旧表覆盖镜像新表两周），改它们走 `deploy_image.sh` 重建即可，**不需要 scp**；唯一例外 `Map/*.map` 在 .dockerignore 里，由 `resources/Map` 挂载提供。**不随镜像走**的只有 `resources/`（美术音频/地图，卷挂载）与 `data/`（角色库/afk-logs/行会，卷挂载）——改动涉及时除了 `bash scripts/deploy_image.sh` 之外，**必须同时逐文件给出 `scp <本地路径> root@aliyun.notmmao.com:/root/jootm2/<对应路径>` 指令**，否则线上不更新。
 
 ## 微云备份同步（游戏运行必备素材，用户约定 2026-11-26）
 
@@ -179,4 +179,4 @@ node --check frontend/<file>.mjs
   满包腾格、丢垃圾）绝不卖绝不丢，请玩家手动存仓库；保管/卖出投放框图标
   不判 `looks > 0`（技能书 Looks=0，画 Items.wil 第 0 帧）。
 
-详见 `HANDOFF-PYSERVER.md` §13.3/§16.4/§18.3：PvP 无独立命中判定（永不 miss）、逐技能施法音是近似映射、受击/死亡固定男声、尸体只对可挖肉动物保留、大地图/系统菜单是 DOM 覆盖层简化实现、0 伤害保留 `max(1,…)`、`_regen` 回血计时是 world 级共享。
+详见 `HANDOFF-PYSERVER.md` §13.3/§16.4/§18.3 与 §229：PvP 无独立命中判定（永不 miss）、攻击魔法对玩家 0 伤害（全有 Monster 闸门，魔法 PvP 未实现，开启需用户拍板）、施法音按原版三段公式（起手/发射/爆炸，资源缺编号静默）、受击/死亡固定男声、尸体只对可挖肉动物保留、大地图/系统菜单是 DOM 覆盖层简化实现、0 伤害保留 `max(1,…)`、`_regen` 回血计时是 world 级共享。
