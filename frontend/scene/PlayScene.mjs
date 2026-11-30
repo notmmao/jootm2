@@ -874,21 +874,6 @@ export class PlayScene extends Scene {
         catch { /* 隐私模式 */ }
     }
 
-    /** item 11（2026-11-28 微信平板「一托管就没生效」）：微信会回收/杀后台
-     * 网页 → WS 断线 → 服务端 on_disconnect 丢弃托管 → 玩家重进游戏发现
-     * 「托管没了」。托管意图存 localStorage：重进游戏时若上次是开着托管
-     * 掉线的（active=false 且 paused=false，即服务端已无 pilot），自动续开。
-     * 手动「停止托管」会清意图；移动接管（paused）不清（只是暂停，非取消）。 */
-    _loadAutoWant() {
-        try { return localStorage.getItem('jootm2.autopilotWant') === '1'; }
-        catch { return false; }
-    }
-
-    _saveAutoWant(on) {
-        try { localStorage.setItem('jootm2.autopilotWant', on ? '1' : '0'); }
-        catch { /* 隐私模式 */ }
-    }
-
     /** 展开/收起托管设置面板（档位/不挖肉/离线）。 */
     _toggleAutoMenu() {
         if (!this._autoMenuEl) return;
@@ -920,13 +905,10 @@ export class PlayScene extends Scene {
             this._auto.active = true;
             this._auto.status = '启动中…';
             this._auto.reason = '';
-            this._saveAutoWant(true);     // item 11：记录托管意图，断线重进续开
         } else {
             this._auto.active = false;
             this._auto.status = '已停止';
-            this._saveAutoWant(false);
         }
-        this._autoResumeTried = true;     // 玩家亲手操作，本场景不再自动续开
         let sent;
         if (turningOn) {
             sent = this.conn.send('autopilot', { action: 'on', preset: this._auto.preset,
@@ -939,7 +921,6 @@ export class PlayScene extends Scene {
             this._auto.active = false;
             this._auto.status = '';
             this._auto.reason = '连接已断开';
-            this._saveAutoWant(false);
             this._renderAuto();
             this._log('[托管] 连接已断开，无法操作托管，请重新进入', '#c04040');
         }
@@ -1004,17 +985,6 @@ export class PlayScene extends Scene {
             for (const pr of msg.presets) a.presetNames[pr.id] = pr.name;
         }
         if (msg.ok === false && msg.reason) this._log(`[托管] ${msg.reason}`, '#c04040');
-        // item 11：掉线重进续开——上次是「开着托管」时被踢线的（localStorage
-        // 记了意图），而服务端回包说现在没有托管在跑（重进后必如此），自动
-        // 重新开启一次。玩家在本场景亲手点过按钮就不再抢意图。
-        if (!a.active && !this._autoResumeTried && this._loadAutoWant()) {
-            this._autoResumeTried = true;
-            this._saveAutoWant(false);   // 意图消费一次，失败不再循环重试
-            if (this.conn.send('autopilot', { action: 'on', preset: a.preset,
-                                              noButch: a.noButch })) {
-                this._log('[托管] 检测到掉线前托管开启，已自动续开', '#9fb08a');
-            }
-        }
         this._saveAutoPreset(a.preset);
         this._saveAutoNoButch(a.noButch);
         this._renderAuto();
