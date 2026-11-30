@@ -1993,3 +1993,11 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
 - **改法**：① `frontend/ui/FogTunePanel.mjs` 面板加 `max-height:calc(100vh - 28px);overflow-y:auto;touch-action:pan-y`，矮屏（<560px）宽 322→300px；标题改 **sticky 顶栏**并加常驻「×」关闭按钮（`makeBtn`），底部原「关闭 (Ctrl+F7)」保留；修复编辑中误删的 `el.id = PANEL_ID`（面板无 id 会重复创建、打不开）。② `frontend/scene/PlayScene.mjs` 系统菜单矮屏行高 40→32px、顶 80→36，标题改 sticky 并在触屏下加「×」关闭，限高滚动 + `touch-action:pan-y`。
 - **验证**：新增 `scripts/test_landscape_menu.py`（Playwright 3.9，手机 844×390 + 平板 1180×820）11/11 —— 菜单在视口内、亮度面板可打开、有常驻关闭入口、可关闭、无 JS 异常；截图 4 张落 `data/_tmp_landscape_shots/`（临时目录不入镜像）。既有 `test_touch_controls` 36/36、`test_touch_spell_menu` 20/20、`test_dropgold_ui` 14/14、`test_bag_ui` 12/12、`test_afk_ui` 13/13 全绿。
 - **状态**：改 `frontend/{scene/PlayScene,ui/FogTunePanel}.mjs` + 新回归 + 本交接节；未部署（用户明确要求）。
+
+## §217 wiki 首页游戏公式总览（2026-11-30，未提交/未发布）
+- **用户诉求**：挖掘游戏内所有公式放 wiki 首页（攻击计算、技能计算、武器升级等），不要提交不要发布，先看效果。
+- **依据**：火炬 Delphi 蓝本（`ObjBase.pas` 2416/22240/22441/2250/4159、`Magic.pas` 230/234/238/247、`ObjNpc.pas` 2140/2314/1838、`M2Share.pas`）与 `pyserver` 现行实现（`handlers_combat.py`/`world.py`/`handlers_items.py`/`handlers_npc.py`/`world_extra.py`/`drop_rates.py`）。
+- **改法**：`scripts/gen_website.py` 新增 `FORMULA_GROUPS`（7 组共 70 条）、`SKILL_FORMULA`（33 条技能效果式）、`_skill_formula_table()` 从 Magic.csv 生成系数表、`game_formulas()` 渲染到 `page_index()`；`scripts/website_assets.py` 加 `.fgrp/.fst-*` 折叠与状态徽章样式。脚本化可重复生成，无手改 HTML。
+- **要点**：本服与原版差异如实标注（HP/MP 线性近似、魔法盾 15×(lv+1)% 而非火炬 (lv+2)×8%、圣言上限 55 而非 50、PK 15 秒/点而非 2 分钟、周末/节日经验取 max 不叠乘）。武器祈炼公式（首饰双属性 top+top//5+sec//3、黑铁纯度前 5 均摊、成功率 min(85,10+min(11,adc)×7+升级次数−失败次数+幸运)）完整列出但标注「服务端未实现」——本服仅有 NPC 对话文本。
+- **验证**：`rebuild_wiki.py --skip-existing-maps` EXIT=0（765 页 → 压缩 48.8MB，孤儿 0）；Playwright 实测首页 8 个折叠块、70 枚状态徽章、技能表 33 行，无横向溢出；文案去掉 Markdown 星号后单独重写首页并同步压缩版 `index.html`。
+- **状态**：改 `scripts/gen_website.py`、`scripts/website_assets.py`、`docs/WIKI-PLAN.md` 与本交接节；已提交 `[文档] wiki 首页游戏公式总览`，list2 同步发布。
