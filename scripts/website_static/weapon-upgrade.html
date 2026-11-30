@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>祈炼 · 传奇数据库</title>
+<link rel="stylesheet" href="assets/style.css"></head>
+<body>
+<header><div class="wrap"><nav><b>传奇数据库</b><a href="index.html">首页</a><a href="items.html">物品</a><a href="skills.html">技能</a><a href="monsters.html">怪物</a><a href="maps.html">地图</a><a href="npcs.html">NPC</a><a href="dist.html">分布</a><a href="drops.html">掉落</a><a href="weapon-upgrade.html" class="on">祈炼</a></nav></div></header>
+<main><div class="wrap">
+
+<h1>武器升级（祈炼）系统说明</h1>
+<p class="sub">创建：2026-11-30 · 最后修改：2026-11-30 · 手工维护页面（不随 gen_website.py 重生成，改版请直接编辑本文件）<br>
+依据：火炬 Delphi <code>ObjNpc.pas:2140-2437</code>、<code>M2Share.pas:654-663</code>、<code>ObjBase.pas:4019-4032 / 5544-5601</code>，本服实现 <code>pyserver/weapon_upgrade.py</code>（提交 1f846a3）。数值均为服务端实测口径。</p>
+
+<h2>一句话流程</h2>
+<p>在祈炼 NPC 处<b>交付身上装备的武器 + 10000 金币手续费</b>，NPC 会<b>吃掉你背包里所有黑铁矿石和可作材料的首饰</b>；<b>1 小时后</b>回来取回，取回时掷出「成/败」但你不许知道——<b>装备后第一次攻击命中</b>（打怪或打人）才鉴定：成功则攻击/魔法/道术上限 <b>+1~+3</b>，失败则<b>武器碎裂消失</b>。</p>
+
+<div class="tblscroll"><table>
+<tr><th>① 委托</th><th>② 等待</th><th>③ 取回</th><th>④ 首次命中鉴定</th></tr>
+<tr><td>扣 10000 金币、摘走身上武器、全量消耗背包材料（黑铁矿<b>至少 1 块</b>，否则拒绝）</td>
+<td>1 小时（<code>UPGRADE_WAIT_MS</code>）；同一时间只能炼一把；等待期间角色下线/服务器重启都不丢队列</td>
+<td>掷成功率写「待鉴定结果」（pending），按材料档位改武器持久上限；<b>成败此时不可见</b></td>
+<td>穿身上后第一次攻击命中揭晓：加点落账（合计上限 20）或武器碎裂；只鉴定一次</td></tr>
+</table></div>
+
+<h2>祈炼 NPC</h2>
+<p class="sub">两位 NPC 共用同一套服务端逻辑（消息拦截 <code>@upgradenow</code> / <code>@getbackupgnow</code>），对话与材料要求完全一致。</p>
+<div class="tblscroll"><table>
+<tr><th></th><th>NPC</th><th>所在地图</th><th>坐标</th><th>到达方式</th></tr>
+<tr><td><img class="icon" loading="lazy" src="assets/icons/npc/0.png" alt="炼武器老板"></td>
+<td><b>炼武器老板</b></td><td>武器店（0151）</td><td class="attr">12,10</td>
+<td>比奇城（地图 3）<span class="attr">(626,320)</span> / <span class="attr">(634,312)</span> 两处店铺入口</td></tr>
+<tr><td><img class="icon" loading="lazy" src="assets/icons/npc/31.png" alt="恶魔冶练师"></td>
+<td><b>恶魔冶练师</b></td><td>恶魔铁匠铺（B342，安全区）</td><td class="attr">8,13</td>
+<td>恶魔系列地图内侧</td></tr>
+</table></div>
+<p>对话要点（脚本 <code>9Aup-炼武器老板-0151.txt</code>）：报价 <code>&lt;$UPGRADEWEAPONFEE&gt;</code>=10000 金币；NPC 明说「修炼期间如果没有足够数量的黑铁矿石，那怕你的矿石纯度再高，修练的结果也可能不好」；委托前提醒<b>把贵重首饰和要留的东西先存仓库</b>——这是真的，见下节。</p>
+
+<h2>前置条件（拒绝情形）</h2>
+<div class="tblscroll"><table>
+<tr><th>条件</th><th>不满足时</th></tr>
+<tr><td>身上已装备武器</td><td>材料不够（fail）</td></tr>
+<tr><td>金币 ≥ 10000</td><td>材料不够（fail）</td></tr>
+<tr><td>背包里有黑铁矿石 ≥ 1 块</td><td>材料不够（fail）——只带钱不带矿是炼不了的</td></tr>
+<tr><td>没有正在排队中的武器</td><td>「一个人只能进行一个项目」（ing）</td></tr>
+<tr><td>取回时背包有空位</td><td>「请清理背包」（full），排队保留</td></tr>
+</table></div>
+
+<h2>材料一：黑铁矿石（必需，决定持久变化档）</h2>
+<div class="two">
+<div>
+<p><img class="icon lg" loading="lazy" src="assets/icons/items/284.png" alt="黑铁矿石"> <b>黑铁矿石</b>只能靠<b>挖矿</b>获得（矿区产出概率约 9.2%，见文末）。每块矿的「纯度」即其耐久，范围 <span class="attr">3000~23000</span>。</p>
+<p>折算规则（<code>ObjNpc.pas:2148-2249</code>）：每块记分 <code>Round(纯度/1000)</code>（6000 纯度=6 分），<b>只取纯度最高的前 5 块</b>参与计算：</p>
+<p class="mono">durapoint = Round(n + (Σ前5得分 / 全部块数) ÷ 5 × n)，n = min(5, 块数)</p>
+<p>直觉：多喂矿、喂纯度高的矿 → durapoint 高 → 取回时武器持久上限（DuraMax）更可能<b>增加</b>；矿少矿差则持久下降。durapoint 不影响成功率。</p>
+</div>
+<div>
+<div class="tblscroll"><table>
+<tr><th>durapoint 档</th><th>取回时持久上限变化</th></tr>
+<tr><td class="attr">0 ~ 8</td><td>DuraMax −3000（不足 3000 则减半）——几乎必掉</td></tr>
+<tr><td class="attr">9 ~ 15</td><td>概率掉 1000（掷 <code>Random(durapoint)&lt;6</code>，档位越高越难掉）</td></tr>
+<tr><td class="attr">16 ~ 17</td><td>不变</td></tr>
+<tr><td class="attr">≥ 18</td><td>掷 <code>Random(durapoint−18)</code>：1~4 → +1000；5~7 → +2000；≥8 → +4000（档位越高越可能大涨）</td></tr>
+</table></div>
+<p class="sub">示例：交 5 块纯度 ≥6000 的矿 → durapoint = Round(5 + 6/5×5) = 11 → 大概率持久不掉；5 块纯度 ≥9000 → durapoint 14，进 9~15 档且掉持久概率降至 6/14。</p>
+</div>
+</div>
+
+<h2>材料二：首饰（可选，决定加点方向与成功率）</h2>
+<p>背包里所有 StdMode 属于 <code>19/20/21/22/23/24/26/52/53/54</code> 的饰品（各款项链、戒指、手镯、手套、脚镯等）会被<b>无差别全部吃掉，成败都不退还</b>。折算（<code>M2Share.pas:654-663</code>）：每件按模板的 <b>DC、SC、MC 三列各自求和</b>（StdMode 24/26 的每列再 +1），三列分别取<b>最高两件的两大值</b>：</p>
+<p class="mono">该列加值 = 最高 + 最高÷5 + 次高÷3 → updc / upsc / upmc</p>
+<p><b>updc / upmc / upsc 中最大的那一项</b>决定这把武器往哪个属性升（攻击/魔法/道术）；三项恰好全等时按源码顺序重掷分支（最终表现偏道术）。全空背包只交矿 = 三列 0，成功率仅 10%。</p>
+<div class="tblscroll"><table>
+<tr><th>常见投料</th><th></th><th>类型</th><th>带来的加值列</th><th>参考获取</th></tr>
+<tr><td>古铜戒指</td><td><img class="icon sm" loading="lazy" src="assets/icons/items/145.png"></td><td>戒指</td><td class="attr">DC 0-1 → 偏物理</td><td>商店 / 怪物掉落</td></tr>
+<tr><td>铁手镯</td><td><img class="icon sm" loading="lazy" src="assets/icons/items/180.png"></td><td>手镯 <i>StdMode 24</i></td><td class="attr">无属性，但按规则 DC/SC/MC 各 +1</td><td>商店</td></tr>
+<tr><td>魅力戒指</td><td><img class="icon sm" loading="lazy" src="assets/icons/items/159.png"></td><td>戒指</td><td class="attr">MC 1-2 → 偏魔法</td><td>商店 / 掉落</td></tr>
+<tr><td>道德戒指</td><td><img class="icon sm" loading="lazy" src="assets/icons/items/153.png"></td><td>戒指</td><td class="attr">SC 1-2 → 偏道术</td><td>商店 / 掉落</td></tr>
+<tr><td>白金项链</td><td><img class="icon sm" loading="lazy" src="assets/icons/items/231.png"></td><td>项链</td><td class="attr">MC 0-2 → 偏魔法</td><td>商店</td></tr>
+</table></div>
+<p class="sub">原则：想升什么就喂什么列高的首饰；喂得多、喂得贵（属性高）成功率越高。但注意上表首饰<b>进入祈炼即被消耗</b>，穿戴中的首饰不受影响（只扫背包）。</p>
+
+<h2>成功率与 +1/+2/+3 档</h2>
+<p class="mono">每列独立掷：per = min(85, 10 + min(11, 该列加值)×7 + 武器祝福计数 − 诅咒计数 + BodyLuck等级)</p>
+<div class="two">
+<div class="tblscroll"><table>
+<tr><th>材料加值</th><th>基础成功率</th><th>材料加值</th><th>基础成功率</th></tr>
+<tr><td class="attr">0</td><td class="attr">10%</td><td class="attr">6</td><td class="attr">52%</td></tr>
+<tr><td class="attr">1</td><td class="attr">17%</td><td class="attr">7</td><td class="attr">59%</td></tr>
+<tr><td class="attr">2</td><td class="attr">24%</td><td class="attr">8</td><td class="attr">66%</td></tr>
+<tr><td class="attr">3</td><td class="attr">31%</td><td class="attr">9</td><td class="attr">73%</td></tr>
+<tr><td class="attr">4</td><td class="attr">38%</td><td class="attr">10</td><td class="attr">80%</td></tr>
+<tr><td class="attr">5</td><td class="attr">45%</td><td class="attr">≥11</td><td class="attr">85%（封顶）</td></tr>
+</table></div>
+<div>
+<ul>
+<li><b>祝福 / 诅咒计数</b>在武器上：喝<b>祝福油</b>成功 +1 祝福、失败 −1 祝福或 +1 诅咒（诅咒最多 10，先消祝福再加诅咒）。计数直接加减成功率。</li>
+<li><b>BodyLuck（人物幸运）</b>：来自获得经验、升级、PK、死亡的积累（每 5000 一点等级，钳 −10~+5），死亡会掉。等级同样直接加减成功率。</li>
+<li><b>档位</b>：命中掷点后，若 <code>per&gt;63</code> 再有 1/30 → 升 2 点；若还 <code>per&gt;79</code> 再 1/200 → 升 3 点。即高成功率下小概率爆出 +2/+3。</li>
+<li>同一把武器三项加值相同时按源码顺序各掷一次，最后分支覆盖（表现为偏 SC）。</li>
+</ul>
+</div>
+</div>
+
+<h2>首次命中鉴定与「升级前后」</h2>
+<p>取回的武器带<b>待鉴定结果</b>（属性面板此时仍显示升级前数值，与原版一致）。穿上后第一次攻击<b>命中</b>（对怪或对玩家，逐技能/普攻都算）时揭晓：</p>
+<div class="two">
+<div>
+<h3>成功：升级</h3>
+<p>系统提示「您的武器已经升级了。」对应属性<b>上限 +1~+3</b>。加点计入 DC/MC/SC 上限，<b>别人 Ctrl+右键查看你的装备时看到的就是升级后的数值</b>（站街可见）。</p>
+<p><b>三项加点合计封顶 20 点</b>；合计已满 20 再取回失败结果 → 直接碎。</p>
+<h3>失败：碎裂</h3>
+<p>提示「您的武器已经碎裂。」武器从身上消失，不可找回。没有中间结果——这就是祈炼的全部风险。</p>
+</div>
+<div class="tblscroll"><table>
+<tr><th>示例武器</th><th></th><th>升级前</th><th>祈炼成功一次后</th></tr>
+<tr><td>井中月</td><td><img class="icon sm" loading="lazy" src="assets/icons/items/48.png"></td>
+<td class="attr">攻击 7-22</td><td class="attr">攻击 7-<b>25</b>（+3 示例）</td></tr>
+<tr><td>裁决之杖</td><td><img class="icon sm" loading="lazy" src="assets/icons/items/55.png"></td>
+<td class="attr">攻击 0-30</td><td class="attr">攻击 0-<b>32</b>（+2 示例）</td></tr>
+<tr><td>命运之刃</td><td><img class="icon sm" loading="lazy" src="assets/icons/items/65.png"></td>
+<td class="attr">攻击 12-16</td><td class="attr">视投料方向，可升攻击/魔法/道术</td></tr>
+</table></div>
+</div>
+
+<h2>挖矿：黑铁矿石的唯一来源</h2>
+<div class="two">
+<div>
+<h3>操作</h3>
+<ul>
+<li>装备<b>鹤嘴锄</b><img class="icon sm" loading="lazy" src="assets/icons/items/50.png">（商店：比奇铁匠、卫家店、恶魔铁匠等有售）。</li>
+<li>面对<b>石壁/矿堆</b>（不可通行格）按<b>重击</b>发动挖矿动作——不占用普通攻击，也不会打死任何东西。</li>
+<li>矿区地图（MapInfo 标 <code>MINE</code> 的 <b>15 张图</b>：比奇矿区 D401、东部矿区 D402、废矿区一层 D403、矿区B二层 D404 等）每格都是矿点，初始存量 <code>Random(200)</code> 次可挖。</li>
+<li>每锄扣 1 存量；<b>1/4 命中</b>→ 武器（鹤嘴锄）磨损 <span class="attr">5~19</span> 持久；命中后 <b>1/12</b> 出一块矿。存量挖空 10 分钟后自动补 <code>Random(80)</code>。</li>
+<li>背包满时挖了也拿不到（提示背包已满）。武器持久 0 则无法继续挖。</li>
+</ul>
+<p class="sub">已知边界：碎石堆视觉事件（ET_PILESTONES）未渲染、挖矿复用重击动画——与原版观感的差异记录在交接文档 §0.6。</p>
+</div>
+<div>
+<h3>产出分布（掷 Random(120)）</h3>
+<div class="tblscroll"><table>
+<tr><th></th><th>矿石</th><th>概率</th><th>纯度范围</th></tr>
+<tr><td><img class="icon sm" loading="lazy" src="assets/icons/items/286.png"></td><td>铜矿</td><td class="attr">52.5%</td><td rowspan="5" class="attr">全部矿石纯度 = Random(13000)+3000；另有 1/20 概率再 +Random(10000)，即最高 23000</td></tr>
+<tr><td><img class="icon sm" loading="lazy" src="assets/icons/items/281.png"></td><td>铁矿</td><td class="attr">20.8%</td></tr>
+<tr><td><img class="icon sm" loading="lazy" src="assets/icons/items/285.png"></td><td>银矿</td><td class="attr">15%</td></tr>
+<tr><td><img class="icon sm" loading="lazy" src="assets/icons/items/284.png"></td><td><b>黑铁矿石</b></td><td class="attr"><b>9.2%</b></td></tr>
+<tr><td><img class="icon sm" loading="lazy" src="assets/icons/items/280.png"></td><td>金矿</td><td class="attr">2.5%</td></tr>
+</table></div>
+<h3>矿石的用途</h3>
+<ul>
+<li><b>黑铁矿石</b>：祈炼必需投料（纯度进 durapoint，见上文）。</li>
+<li><b>金矿</b>：边界村卫家店「<b>命运之刃</b>」任务线——包里带 1 块 NPC 才接话，带 3 块且纯度 ≥15000（checkdura）才走赊账剧情，最终可得命运之刃。</li>
+<li><b>其余（铜/铁/银）</b>：目前只有卖店。卖价按纯度折价（StdMode 43 分支：纯度越高价越高，再按商店收购规则取半）。</li>
+<li>红宝石/绿宝石矿石属于宝石矿区（MINE2），本服尚未配置该类地图，实际挖不到。</li>
+</ul>
+</div>
+</div>
+
+<h2>风险提示与实用建议</h2>
+<ul>
+<li><b>委托前清背包</b>：黑铁矿与全部白名单首饰都会被吃掉，且不分好坏、不给确认明细——想留的传家宝首饰、值钱技能书之外的饰品先存仓库。</li>
+<li><b>失败就碎</b>：低材料投喂（成功率 10%~30%）基本是赌运气；追求性价比请凑齐 ≥11 档加值（85%）再炼，并有祝福油/高 BodyLuck 兜底。</li>
+<li><b>合计 20 点封顶</b>：升到 20 点后这把武器不能再吃升级结果（再取回失败结果直接碎）。</li>
+<li><b>取回后别急着切武器</b>：鉴定要一次真实命中；挂机托管会自动攻击，一般自然完成。</li>
+<li><b>持久也是收益</b>：durapoint ≥18 档有机会 +4000 持久上限，省修理费。</li>
+</ul>
+
+<h2>数据出处</h2>
+<p class="sub">服务端：<code>pyserver/weapon_upgrade.py</code>（提交/取回/鉴定/诅咒全链路）、<code>handlers_npc.py</code>（NPC 标签拦截与矿价折价）、<code>handlers_combat.py:677-790</code>（PileStones/MakeMine 挖矿）、<code>util.py:219</code>（纯度随机）。脚本：<code>gamedata/Mir200/Envir/Market_Def/9Aup-炼武器老板-0151.txt</code>、<code>9Dup-恶魔冶练师-b342.txt</code>。原版：<code>M2Server/ObjNpc.pas</code>、<code>ObjBase.pas</code>、<code>M2Share.pas</code>（火炬 1.80 源码）。回归：<code>scripts/test_weapon_upgrade.py</code> 52 项。图标帧号取自 <code>gamedata/mud2/DB/StdItems.csv</code> Looks 列。</p>
+
+<footer>手工维护页面 · 创建 2026-11-30 · 随 wiki 站点一同发布，数据以 pyserver 当前实现为准</footer>
+</div></main>
+<script src="assets/app.js"></script>
+</body></html>

@@ -1575,6 +1575,11 @@ def main() -> None:
     page_dist(d, out)
     page_drops(d, out)
 
+    # 手工维护页：scripts/website_static/*.html 原样复制进站点（内容不做动态生成）
+    static = Path(__file__).resolve().parent / 'website_static'
+    for f in sorted(static.glob('*.html')):
+        (out / f.name).write_bytes(f.read_bytes())
+
     log(f'页面 {sum(1 for _ in out.rglob("*.html"))} 个 · 输出 {out}')
     print('\n'.join(logs))
     if a.open:

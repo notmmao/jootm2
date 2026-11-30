@@ -683,3 +683,12 @@ test_pyserver 132/0；test_multiplayer_sync 35/0；test_autopilot 45/0；test_au
   3. 连带发现确凿显示 bug：`antiMagic/antiPoison/poisonRecover/healthRecover/spellRecover` 五项 recompute 算、前端 F10 读，但 `to_player_json`/`send_stats` 两处下发都没有 → 恒显 +0%（原版 `SM_SUBABILITY:12362` 下发、`FState.pas:2582-2595` ×10% 显示）。两处补下发，前端 `PlayScene.mjs` stats handler 补接收五项。
 - **验证**：定量 8/8（吸血套三件齐命中 5→7、拆项链回到 5；战士套 hit=0/hitSpeed=1；虎齿项链 antiMagic=3 快照与 stats 同值）。`test_tick_systems` 189/1（新增吸血套+2、战士套攻速两条 PASS；唯一 FAIL 为 MonItems 尾随空格，HEAD 基线既有，与命中无关）——同步把测试里基于旧错误口径的「战士套装命中+1」断言改成「攻击速度+1 且不加命中」。本地起服 E2E（Playwright 3.9）5/5：登录背包五项已下发、F10 面板「魔法防御 +10%」（旧恒 +0%）、命中/敏捷仍 5/15、无 JS 异常。`node --check`/`py_compile` 通过。临时脚本/DB 已删。
 - **状态**：改 `pyserver/world.py`、`frontend/scene/PlayScene.mjs`、`scripts/test_tick_systems.py`，更新 `docs/ACCURACY_HITPOINT_ANALYSIS.md`、本交接节；随 §220 一并提交（未部署）。`scripts/website_assets.py`、`docs/handoff/archive-2026-11-i.md`、`HANDOFF-PYSERVER.md` 归档瘦身均为会话前既有工作区状态，本次未触碰。
+
+---
+
+## §222 wiki 武器升级（祈炼）说明页（手工静态页）（2026-11-30）
+- **用户诉求**：整理一个武器升级系统说明 HTML（NPC、材料、升级前后效果图片、挖矿矿石），与 wiki 同风格、随 wiki 一起发布；内容不做动态生成，带创建/修改日期。图片采用「游戏内图片资源」路线（wiki 已抽好的 Items/Npc WIL 帧 PNG），未做游戏内实拍。
+- **产物**：`scripts/website_static/weapon-upgrade.html`（源文件进 git；`data/website/` 是 gitignore 产物目录，页面只放那里会随重装丢失）。内容含：四步流程、两位祈炼 NPC（炼武器老板 0151/恶魔冶练师 B342）、前置拒绝条件、黑铁矿 durapoint 公式与持久三段表、首饰 StdMode 白名单与两大值折算（样例首饰表按 StdItems.csv 实际属性核对过——金项链无攻击值故未列为加值样例）、成功率表（10%~85% 封顶 + bless−curse+BodyLuckLevel、+2/+3 档）、首次命中鉴定与升级前后示意（井中月 7-22→7-25 等）、挖矿机制与 5 种矿石概率/纯度/用途（黑铁→祈炼、金矿→命运之刃任务线、其余卖店）、风险提示与数据出处。页头标注创建/修改日期与「手工维护」。
+- **接入方式**（最小改动，不算动态生成）：`scripts/website_assets.py` NAV 加 `('weapon-upgrade.html','祈炼')` 入口（全部生成页导航自动带上）；`scripts/gen_website.py` main() 末尾把 `scripts/website_static/*.html` 原样复制进站点（全量重建不丢）。
+- **验证**：`gen_website.py --skip-existing-maps` 两次重生成（766 页，复制件与源 cmp 一致）；`data/upgrade_page_probe.py`（Playwright，gitignore 不提交）起服 8098 实测：17 张图片零裂图、首页导航含「祈炼」且点击跳转正常、console 无错误、整页截图观感与 wiki 一致（data/upgrade_page_top/bottom.png）。临时 DB/服务已清。
+- **状态**：改 `scripts/{website_assets.py,gen_website.py}`、新增 `scripts/website_static/weapon-upgrade.html`、本交接节。发布走 `scripts/rebuild_wiki.py --publish`（gen+compress+list2 mir2-wiki）。
