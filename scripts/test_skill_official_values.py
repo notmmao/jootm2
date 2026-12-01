@@ -74,24 +74,27 @@ def test_shield() -> None:
 
 
 def test_delayed_magic() -> None:
-    """RM_DELAYMAGIC：先探伤门槛，再对怪物把原始 pwr ×1.2（不是 ÷1.2）。"""
-    print("\n[3] 对怪倍率方向/顺序（ObjBase.pas:7393-7410）")
+    """RM_DELAYMAGIC：先探伤门槛，再对 race>=RC_ANIMAL 的目标 ÷1.2 减伤
+    （ObjBase.pas:4577-4578 `Round(nPower / 1.2)`——用户 2026-12-01 拍板按
+    原版方向还原，旧断言写的 ×1.2/120 是 Java 基线的实现偏差）。"""
+    print("\n[3] 对怪倍率方向/顺序（ObjBase.pas:4565-4581）")
     orig = hc.mag_struck_damage
     calls: list[int] = []
     h = CombatHandlers()
     h._broadcast_magic_hit = lambda *a: None       # type: ignore[method-assign]
     h._kill_if_dead = lambda *a: None              # type: ignore[method-assign]
-    hc.mag_struck_damage = lambda target, dmg, now=None: calls.append(dmg) or 100
+    hc.mag_struck_damage = lambda target, dmg, now=None: calls.append(dmg) or dmg
     try:
         target = SimpleNamespace(alive=True, race=50, hp=1000, max_hp=1000, id=2)
         dmg = h._delayed_magic(SimpleNamespace(), target, 100, 1, 0)
-        check("怪物走两次 GetMagStruckDamage：100 / 120", calls == [100, 120],
-              f"calls={calls}")
-        check("最终伤害 100（不是 83）", dmg == 100, f"got={dmg}")
+        check("怪物走两次 GetMagStruckDamage：门槛 100 / 折算后 83",
+              calls == [100, delphi_round(100 / 1.2)], f"calls={calls}")
+        check("最终伤害按 ÷1.2 口径 83（不是 ×1.2 的 120）",
+              dmg == delphi_round(100 / 1.2), f"got={dmg}")
         calls.clear()
         target.race = 0
         h._delayed_magic(SimpleNamespace(), target, 100, 1, 0)
-        check("玩家目标不乘 1.2", calls == [100, 100], f"calls={calls}")
+        check("玩家目标不除 1.2", calls == [100, 100], f"calls={calls}")
     finally:
         hc.mag_struck_damage = orig
 

@@ -1309,7 +1309,9 @@ class CombatHandlers:
 
         原版是**两步**：先用原始 magpwr 调一次 ``GetMagStruckDamage`` 当门槛
         （``n > 0`` 才继续），然后对 ``RaceServer >= RC_ANIMAL`` 把**原始**
-        magpwr ×1.2，最后 RM_MAGSTRUCK 用放大后的值再扣一次 MAC / 过魔法盾。
+        magpwr **÷1.2**（``Round(nPower / 1.2)``，:4577-4578——怪比玩家**少吃**
+        魔法，Java 基线译成 ×1.2 是错的，用户 2026-12-01 拍板还原），最后
+        RM_MAGSTRUCK 用折算后的值再扣一次 MAC / 过魔法盾。
         两处调用都掷 MAC 随机，这是原版行为，照抄。
 
         目标可以是怪也可以是玩家（``IsProperTarget`` 无 race 闸门，
@@ -1326,10 +1328,11 @@ class CombatHandlers:
         # （怪在 castMagic 里已置位，这里补上玩家目标——Bot 的 _find_attacker
         # 与托管的反击选怪都读这个字段。）
         p.target_id = target.id
-        # 原版 :4578 只对 RaceServer >= RC_ANIMAL 折算 ×1.2（怪比玩家多吃魔法），
-        # 玩家 race=RC_PLAYOBJECT=0 不受影响。
+        # 原版 :4577-4578 `if TargeTBaseObject.m_btRaceServer >= RC_ANIMAL then
+        # nPower := Round(nPower / 1.2)`：race>=50（动物/怪）受魔法伤害**减伤**，
+        # 玩家 race=RC_PLAYOBJECT=0 不受影响。Delphi ROUND 是四舍六入五取偶。
         if getattr(target, "race", 0) >= RC_ANIMAL:
-            pwr = delphi_round(pwr * 1.2)
+            pwr = delphi_round(pwr / 1.2)
         dmg = mag_struck_damage(target, pwr, now)
         if dmg <= 0:
             return 0

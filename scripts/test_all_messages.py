@@ -1501,7 +1501,8 @@ def run_magic_pvp() -> int:
     Random(10) >= m_nAntiMagic（Magic.pas:281-283/408-409/437-440），
     **没有 race 闸门**；结算 RM_DELAYMAGIC / RM_MAGSTRUCK（ObjBase.pas:4500-4526、
     4565-4581）走 GetMagStruckDamage → StruckDamage → DamageHealth，玩家与怪
-    同一条路，区别只有：玩家不吃 ×1.2（:4578 RaceServer >= RC_ANIMAL）、
+    同一条路，区别只有：玩家不吃 ÷1.2 减伤（:4577-4578 只对 RaceServer >=
+    RC_ANIMAL 折算）、
     没有近战那条 max(1,…) 保底（:22446 _MAX(0, dmg - MAC)）、打人不算熟练度
     （:293/:415/:444 boTrain 同样要求 RaceServer >= RC_ANIMAL）。
     """

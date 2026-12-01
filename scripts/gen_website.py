@@ -734,7 +734,7 @@ FORMULA_GROUPS = [
         ('魔法减伤', 'max(0, dmg − (MAC_lo + Random(MAC_hi − MAC_lo + 1)))', 'GetMagStruckDamage；ObjBase.pas:22441', 'same'),
         ('魔法盾减伤', '剩余伤害 × 15 × (盾等级+1) %：Lv1/2/3/4 = 15/30/45/60%', '火炬源码为 (lv+2)×8% = 16/24/32/40%；本服按官服手感取 15×；world.mag_struck_damage', 'diff'),
         ('魔法盾持续（31）', 'GetPower(Random(MC) + 15) 秒', 'Magic.pas:568；盾未到期不能重复施放', 'same'),
-        ('对怪魔法加成', '延迟魔法 race≥50 先 Round(pwr×1.2) 再减 MAC；雷电术对不死系 ×1.5', 'RC_ANIMAL=50；ObjBase.pas:7400/7403', 'same'),
+        ('对怪魔法折减', '延迟魔法 race≥50 先 Round(pwr÷1.2) 再减 MAC（怪比玩家少吃魔法）；雷电术对不死系 ×1.5', 'RC_ANIMAL=50；ObjBase.pas:4577-4578（用户 12-01 按原版把旧 ×1.2 还原为 ÷1.2）', 'same'),
         ('治愈术（2）/ 群疗（29）', 'GetAttackPower(GetPower(MPow) + SC_lo×2, (SC_hi−SC_lo)×2 + 1)，入池上限 300', '取 SC 下限×2；玩家走 inc_healing 池分拍回复；Magic.pas:308/533', 'same'),
         ('施毒术（6）', 'n = GetPower13(40/30) + Random(SC区间)×2；每跳伤害 = Round(lv/3 × n/10)+1；2.5 秒一跳，跳数 = Round(n×1000/2500)', '灰粉=绿毒掉血，黄粉=红毒增伤 n 秒；抗毒判定 Random(antiPoison+7)>6 则抵抗', 'same'),
         ('灵魂火符（13）', 'GetPower13(60) + SC_lo×10，随机段 = (SC_hi−SC_lo)+1', '走道术 SC，无不死系加成；Magic.pas:286', 'same'),

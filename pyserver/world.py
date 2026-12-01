@@ -3212,9 +3212,11 @@ class GameWorld(WorldExtra):
     def _boss_magic_hit(self, m: Monster, target, pwr: int, now: int,
                         delay_ms: int = 0, magic_id: int = 0,
                         range_: int = 1) -> None:
-        """原版 ``RM_DELAYMAGIC``（ObjBase.pas:7393-7410）：**入队延迟 200/600ms，
-        全部两步结算在消息处理时执行**——门槛 GetMagStruckDamage>0 → 对怪
-        ×1.2 → 校验目标仍在施法坐标 ±range → RM_MAGSTRUCK 再扣 MAC 出伤。
+        """原版 ``RM_DELAYMAGIC``（ObjBase.pas:4565-4581，TBaseObject.Operate，
+        Boss 发送点 ObjMon2.pas:504/623）：**入队延迟 200/600ms，全部两步结算
+        在消息处理时执行**——门槛 GetMagStruckDamage>0 → 对 ``race >= RC_ANIMAL``
+        的目标 ``Round(pwr / 1.2)`` **减伤**（:4577-4578）→ 校验目标仍在施法
+        坐标 ±range → RM_MAGSTRUCK 再扣 MAC 出伤。
         施放时掷 MAC 是错的（掷两次、且掷早了）。"""
         if delay_ms > 0:
             self.combat_state.setdefault("pending_boss_magic", []).append(
@@ -3228,11 +3230,13 @@ class GameWorld(WorldExtra):
                             magic_id: int) -> None:
         if target is None or not getattr(target, "alive", False):
             return
-        # 原版 :7400 第一步门槛（独立掷 MAC，可能直接归零不继续）
+        # 原版 :4573 第一步门槛（独立掷 MAC，可能直接归零不继续）
         if mag_struck_damage(target, pwr, now) <= 0:
             return
-        if getattr(target, "race", 0) >= 50:      # RC_ANIMAL：怪吃魔法 ×1.2
-            pwr = delphi_round(pwr * 1.2)
+        # 原版 :4577-4578：目标 race>=RC_ANIMAL 时 Round(pwr/1.2) **减伤**
+        # （玩家 race=0 不折；与 handlers_combat._delayed_magic 同一口径）
+        if getattr(target, "race", 0) >= 50:
+            pwr = delphi_round(pwr / 1.2)
         dmg = mag_struck_damage(target, pwr, now)
         if dmg <= 0:
             return
