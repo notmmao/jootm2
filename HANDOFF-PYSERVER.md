@@ -509,3 +509,4 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **实测（8097 活服，844×390 hasTouch 横屏 + 竖屏 + 桌面三视口）**：①左带 alpha 0.320→0.111 回滑复 0.320、LS 落盘一致、HUD 截图在案；②右带 v 0.800→0.983/bgm 0.450→0.633（delta 相等）回滑复原、落盘一致；③舞台内 tap #tc-menu 系统菜单照常（不劫持）；④竖屏零变化无报错；⑤桌面进图无 pageerror。暗层=0 提示路径实测。
 - **探针坑（记档）**：手势模块在 onEnter 的 gate.promise **之后**创建——探针必须等 `window.__edgeGesture` 就绪再采证，仅等 map ready 会首发打空（沿用探针三原则的时序坑新例）。
 - **遗留**：APK WebView 真机待用户实测（Chromium 模拟触摸 vs 真机多指差异）；竖屏上下黑带映射未做；手感三常量（MIN_BAR_PX=24/SWIPE_FACTOR=1.4/FADE_MS=800）在 EdgeGesture.mjs 顶部可调。
+- **部署状态（12-01 24:1x）**：342b749 已上线——`/api/version`=342b749、`/api/status` 200（黑边手势随本包上线，待用户 APK 真机手感反馈）。
