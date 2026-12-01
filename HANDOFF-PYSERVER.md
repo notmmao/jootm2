@@ -501,3 +501,4 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **验证（移动视口 390×844 + dpr2 + is_mobile）**：抢跑时序（趁预热未完进图 + NoticeScene 回 `noticeOk`）观测到门禁层 `parent='stage'`、layerW=400.0 == stageW=400.0（=800×0.5，修复前会是 800）；B 原探针 A-new 复跑 PASS（6.28s done 放行，行为不回归）。探针 data/_t_gate_parent_probe.py。
 - **取证插曲**：门禁 localhost 不弹的两类假象——①后台预热把进图资源全暖完（进图 fetch 增量 <3 按设计不弹）；②新号进图先落 NoticeScene，需回 noticeOk 才进 PlayScene（B 探针 :89-90 有处理，复用时别漏）。
 - **状态**：[渲染] 提交；随下次部署上线（当前线上 af3ce8a 未含此修复）。
+- **部署状态更正（12-01 22:0x）**：da8e8a9 已上线——`/api/version`=da8e8a9、`/api/status` 200（§236 修复随本包上线，上文「随下次部署」作废）。
