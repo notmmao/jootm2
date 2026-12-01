@@ -22,6 +22,7 @@ import { toggleFogTunePanel } from '../ui/FogTunePanel.mjs';
 import { TradePartyUI } from '../ui/TradePartyUI.mjs';
 import { findPath } from '../map/pathfind.mjs';
 import { TouchControls, isTouchDevice } from '../input/TouchControls.mjs';
+import { EdgeGesture } from '../input/EdgeGesture.mjs';
 
 // 8 方向映射（与服务器 Direction 一致）
 const DIRMAP = {
@@ -409,6 +410,9 @@ export class PlayScene extends Scene {
             onLongPress: (p) => this._onLongPress(p),
         });
         window.__touchControls = this.touch;   // 回归/调试：enabled + 控件状态
+
+        // 黑边手势（移动端横屏）：左右黑带上下滑调光照/音量，只在黑带内接管触摸
+        this.edgeGesture = new EdgeGesture();
 
         // 升级光效 14 帧一次性预取。WIL 的 getTexture 是异步的，边播边取会
         // 留下整帧空白（用户反馈「闪得厉害」）；原版 GetCachedImage 是同步
@@ -6930,6 +6934,7 @@ export class PlayScene extends Scene {
     onExit() {
         this._closeActorMenu();
         if (this.touch) { this.touch.destroy(); this.touch = null; window.__touchControls = null; }
+        if (this.edgeGesture) { this.edgeGesture.destroy(); this.edgeGesture = null; }
         if (this.tradePartyUI) { this.tradePartyUI.destroy(); this.tradePartyUI = null; }
         if (sound.terrainAt) sound.terrainAt = null;   // 场景切走：别让音效模块继续读这张地图
         document.removeEventListener('keydown', this._keyDown);

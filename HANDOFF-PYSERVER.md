@@ -502,3 +502,10 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **取证插曲**：门禁 localhost 不弹的两类假象——①后台预热把进图资源全暖完（进图 fetch 增量 <3 按设计不弹）；②新号进图先落 NoticeScene，需回 noticeOk 才进 PlayScene（B 探针 :89-90 有处理，复用时别漏）。
 - **状态**：[渲染] 提交；随下次部署上线（当前线上 af3ce8a 未含此修复）。
 - **部署状态更正（12-01 22:0x）**：da8e8a9 已上线——`/api/version`=da8e8a9、`/api/status` 200（§236 修复随本包上线，上文「随下次部署」作废）。
+
+## §237 移动端黑边手势：左滑带调光照 / 右滑带调音量（2026-12-01，用户提出，游戏内控制非系统亮度/音量）
+- **驱动点（全部既有）**：光照=fogConfig.setFogLevel(lv,'alpha')（:77，缓存+落盘 jootm2.fog，当前档=MapActor.darkLevel :181，darkLevel=0 白天→HUD 提示「当前无黑暗层」无操作）；音量=SoundManager.setVolume(:565)+setBgmVolume(:571) 同 delta 同调、各自 LS 落盘。
+- **实现**：新增 `frontend/input/EdgeGesture.mjs`（~230 行）：stage getBoundingClientRect 判黑带（宽 ≥24px 且 start 落点在带内且 y 在舞台上下沿内才接管，document 级 capture——黑带落点本就到不了 TouchControls 管线，零劫持）；单指 identifier 跟踪；增量映射满量程=1.4×舞台高；上滑=变亮(alpha 0.95→0)/变大(0→1)；竖向胶囊 HUD（金系刻度轨，松手 800ms 淡出）；window.__edgeGesture.state() 调试句柄。PlayScene.onEnter 挂载/onExit destroy（仅 +5 行）。
+- **实测（8097 活服，844×390 hasTouch 横屏 + 竖屏 + 桌面三视口）**：①左带 alpha 0.320→0.111 回滑复 0.320、LS 落盘一致、HUD 截图在案；②右带 v 0.800→0.983/bgm 0.450→0.633（delta 相等）回滑复原、落盘一致；③舞台内 tap #tc-menu 系统菜单照常（不劫持）；④竖屏零变化无报错；⑤桌面进图无 pageerror。暗层=0 提示路径实测。
+- **探针坑（记档）**：手势模块在 onEnter 的 gate.promise **之后**创建——探针必须等 `window.__edgeGesture` 就绪再采证，仅等 map ready 会首发打空（沿用探针三原则的时序坑新例）。
+- **遗留**：APK WebView 真机待用户实测（Chromium 模拟触摸 vs 真机多指差异）；竖屏上下黑带映射未做；手感三常量（MIN_BAR_PX=24/SWIPE_FACTOR=1.4/FADE_MS=800）在 EdgeGesture.mjs 顶部可调。
