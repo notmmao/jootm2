@@ -28,7 +28,10 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
    贴关键断言/截图为证，**不得只靠单元测试或读代码就宣布修好**。
 2. **多需求尽量起多个 Agent 并行**。当一次请求含彼此不冲突、分属不同模块的
    独立任务时，用 Agent 工具并行派发（各自限定文件范围，避免同时改同一函数）；
-   存在共享文件/相互依赖的改动则串行做，防止并发改动互相覆盖。
+   存在共享文件/相互依赖的改动则串行做，防止并发改动互相覆盖。派单优先用项目
+   自定义 Agent（`.claude/agents/`：`jootm2-fix` 修复-验证执行体、`jootm2-probe`
+   只读取证），任务明显不属于二者形态时才用 general-purpose
+   （用户 2026-12-01 拍板，配 Jootm2 定制以固化取证/活服实测/收敛回归纪律）。
 3. 本条与上两条同时生效：**除非用户明确授权部署，否则任何改动都不自动上线服务器**
    （不跑 `scripts/deploy_image.sh`）。用户晚上实测、白天做定量验证的分工不变。
 
@@ -163,6 +166,10 @@ node --check frontend/<file>.mjs
 6. `PENDING_TYPES` 必须保持为空集；46（现 48）个消息类型全部要有 handler。
 7. 后端改动后按「常用命令」一节跑全量回归并记录数字；用户反馈类修复要给出量化验证（Playwright 像素对比 / 断言计数），观感问题标注「仍需用户自测确认」。
 8. 对外部资源/版权保持边界：不代下载整包、不绕登录；WZL/WZX 加密格式解不了。
+9. C 类实体（`.claude/agents/`、`.claude/skills/`）唯一实体在 `.claude/` 下，新增
+   实体后必须在 `.workbuddy/` 内建同名 junction（cmd `mklink /J`，如
+   `.workbuddy\agents → .claude\agents`），workbuddy 与 Claude Code 共用同一份；
+   `.workbuddy/` 被 gitignore，换机器需重建（用户 2026-12-01 要求）。
 
 ## 已知边界（不要当 bug 重复排查）
 
