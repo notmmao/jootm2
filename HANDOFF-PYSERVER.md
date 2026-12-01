@@ -475,3 +475,14 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **arena 补线（balance/mirbal/arena.py:146/:215）**：模拟从不调 service.tick，弹道魔法伤害会静默丢失——两处 tick 循环各补 `srv._tick_pending_player_magic(now)`（A 留案②，宿主补）；定量数值待下次 balance 分析轮复跑。
 - **回归（合并态，宿主复跑）**：test_pyserver 132/0、test_all_messages 115/3(预存 trio)+10/0+8/0+魔法PvP 40/0、test_skill_official_values 39/0（新增 7 条队列断言）、test_spell_fx 13/0、kite 5/0、flee 8/0、hosted_fixes 14/0、node --check 三文件 OK。
 - **遗留**：①大火球击退仍施法瞬间执行（原版独立 RM_DELAYPUSHED 600ms，Magic.pas:1128；lv3 推≤1 格落在 ±2 内不矛盾），另案；②灭天火(45)/群体雷电(37)/结冰掌(44) 原版也走 RM_DELAYMAGIC，本服仍直结，接入=加 `_MAGIC_FLIGHT_MS` 条目+挪调用点；③非 fly 系（雷电/爆裂/冰咆哮）magicFire 直达分支与 `_attackHit` 仍有同位双 spawn（相差约 200ms 观感叠成一个），用户未反馈，未扩面；④服务端固定 600/1200ms vs 前端 fly 55ms/格，远距离施法飘字与爆炸可差 ~0.5s（原版即如此近似，未对齐）；⑤换图 changeMap 不弹门禁（派单只要求进 PlayScene）；⑥态 B 严格 100% 零弹条取决于缓存完整度（随机刷怪会产生少量新分片），代码侧无进一步动作。
+
+## §234 竞技场（FIGHT 图）三道豁免闸门还原（2026-12-01，用户问「竞技场PK也加恶意值？」并拍板「都还原」）
+- **用户疑问与结论**：本服竞技场杀人确实 +100 恶意值=保真缺口；「设定位置不对」的猜测**不成立**——MapInfo.txt:30-31 `[0137 竞技场] FIGHT`/`[0139 竞技场大厅] FIGHT` 与原版解析完全一致（LocalDB.pas:584/:589 token→Flag.boFIGHTZone/boFIGHT3Zone，布尔字段非位标志，原版无 ARENA/DUEL 名），错在 pyserver 此前无任何消费点（gamedata.py:145-157 早已收进 flags，同 NODRUG 补消费范式）。
+- **原版三闸门（ObjBase.pas 本仓库修订版，宿主逐行核验；旧文档引用的 :2707-2718/:2894-2910 系另一修订版假行号，符号实为 IncPkPoint :2362，已勘正）**：
+  * `:20884-20885` Die：FIGHT/FIGHT3 图 `boPK` 恒 False → `:20903` 包住全部加值路径（:20943-20945 IncPkPoint(100)、杀人者 BodyLuck-500、诅咒武器、提示）——**竞技场杀人零 PK 点**；
+  * `:20983-20985` 同闸门包住整段 DropUseItems/ScatterBagItems/ScatterGolds **且含 :21014 死亡扣命运**（AddBodyLuck(-(50-(50-Level*5))) 实测在该 if 块 RC_PLAYOBJECT 分支内）——竞技场死亡零掉落、不扣 BodyLuck（含被怪杀）；
+  * `:21224-21225` SetPKFlag 同闸门（接收者=被打者）——竞技场互砍不挂灰名，避免出图后污染 IsGoodKilling（:21251-21255）。IsProperTarget（:21495-21519）通篇无 FIGHT 检查：竞技场不解锁敌对判定，靠的是结算豁免。
+- **改动**：world.py:1872 `FIGHT_ZONE_FLAGS` + :1903-1912 `in_fight_zone()`（map None 容错）+ :2284-2287 mark_illegal_attack 受击者图闸门；world_extra.py:1000 fight 判定（死者图）、:1003 加值短路、:1021-1025 死亡扣命运短路、:1039-1042 _death_drops 短路、:994-998/:1058-1062 注释勘正。消费点全查（铁律 5）：illegal_attack_until 唯一写入点汇入 mark_illegal_attack（近战/魔法/毒全覆盖），pk_point 唯一 += 点即 kill_player。
+- **实测**：进程内基线（seed 20261201）改前 0137 击杀 pk=100/body_luck 6000→5940/地面+17/挂灰名 → 改后全 0、bag 60/60、出普通图对照恢复 +100/34 掉落；活服 8091 双 WS 15/15（近战/火球/0139 大厅三链路零提示零掉落，DB character_pk 时序旁证竞技场阶段仅 2 分钟衰减不加值）。
+- **回归（宿主复跑）**：test_pyserver 132/0、test_all_messages 115/3(预存)+10/0+8/0+魔法PvP 40/0（普通图 pk 断言不受影响）、test_death_drop 20/9=预存持平、tick 189/1 预存、kite 5/0、flee 8/0、hosted 14/0。
+- **遗留**：①FIGHT3 的 m_nFightZoneDieCount 计数/行会争夺（CmdStartContest ObjBase.pas:11226+、Guild.pas:771-797）本服未实装（0137 用 FIGHT 不涉及）；②SETMAPMODE 动态改标志（ObjNpc.pas:9598）未做；③SetPKFlag 一次性旗+RefNameColor 即时重发、灰名豁免不即时广播 nameColor（既有简化）；④原版发行包无 Envir/MapInfo 样例，0137 标志为引擎 token 解析+Java 基线 HANDOFF.md:525 旁证；⑤world_extra.py:1005 注释残留另一修订版行号 :2715/2717，留注释勘正轮。
