@@ -515,6 +515,8 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 
 ## §238 mod 系统第一期：可开关内容包（2026-12-01，用户提出「结构类似 gamedata、支持新图像资源、尽量少改现有代码」，并点名参考 jootm2-ddtl 的 PNG 图集方案）
 
+> **mod 相关事实的活文档已移至 `HANDOFF-MODS.md`**（结构契约/号段/用法/二期候选）；本节是首轮落地记录，后续 mod 轮次记在 HANDOFF-MODS 的「轮次记录」。
+
 - **目录与开关**：`mods/mods.json` `{"enabled": ["<id>", …]}`（顺序=加载顺序，重启生效，本期无热切换）；`mods/<id>/mod.json`（图库声明 + 外观表）；`mods/<id>/gamedata/` 与仓库 gamedata 同构（只放新增行）；`mods/<id>/Data/` PNG 图集 + JSON 帧表。`mods/*` 已 gitignore（示例 mod 用 `node scripts/make_sample_mod.mjs` 重新生成，需要 ddtl worktree 的 sharp）。
 - **新模块 `pyserver/mods.py`**：`ModSet.load()`（非法/缺失 id 跳过、`../` 穿越被 `[A-Za-z0-9_-]{1,40}` 拦下）、`Mod.version()`（Data + Map 目录内容指纹，拼进 URL 的 `?v=`，**不并入全局 asset-version**——那个一变客户端清空全部 WIL 持久缓存）、`layered_csv`（同主键行在首次出现位置用最后一次的值替换）。config 新增 `mods_root` / `mods` 字段（`--mods` CLI 可覆盖）。
 - **服务端分层（改动每个 1~3 行）**：CSV 三表 `db.py _import_csv`（实测 300→303 items、208→210 monsters）；MapInfo/MonGen/MiniMap `gamedata.py parse_*`（标题/标志后层覆盖、门与刷怪累加）；`.map` 解析 `map_file_path/read_map/scan_available_maps/map_size`（mod 目录优先、本体垫底，_MAP_FILE_CACHE 的 key 加了 mods 维度）；MonItems `load_drop_tables`（同名文件后启用覆盖：242→244）；NPC 登记 `load_npc_spawns`（207→208）；NPC 脚本 `npc_script.load_script`（多带 `sub` 参数在 mod 的同名 Envir 子目录里先找——**mod 的 name.txt 优先于本体 name-map.txt** 是有意的：本体 xxx-0.txt 是按图分版本，mod 全图通用版应顶掉）。QuestDiary #CALL 子脚本未分层（mod NPC 用 #CALL 会找不到 mod 自己的子脚本，二期再补）。

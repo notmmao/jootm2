@@ -13,6 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | 文档 | 角色 |
 |---|---|
 | `HANDOFF-PYSERVER.md` | **本分支的主交接文档（多个 Agent 协作，每次改动后必须更新）**：只放 强制规则 / 已知缺陷 / 架构与命令 / 部署流程 / 最近轮次 / 归档索引；每轮改动在末尾追加 `## §N 标题（日期）`，文件超 ~500 行时把最老轮次移入归档 |
+| `HANDOFF-MODS.md` | **mod 内容包系统的独立交接文档（mod 相关改动的唯一活文档）**：开关用法、目录/图集格式契约、外观号段、实现落点、已验证结论与二期候选。做任何 mod 相关任务**先读它**；每轮 mod 改动在其 `## 8. 轮次记录` 追加一条，与 HANDOFF-PYSERVER 的 §N 并行（PYSERVER 侧只放当轮指向链接，不重复内容） |
 | `docs/handoff/archive-*.md` | 历史轮次的逐字归档（只读不改），追历史根因时查 |
 | `HANDOFF.md` | 远澜原版 Java 交接文档，**保持与上游基线零改动、永不编辑**；玩法数值、协议语义、特效帧号的权威参考 |
 | `README.md` | 运行方式与资源准备 |
