@@ -3637,9 +3637,15 @@ export class PlayScene extends Scene {
             cur._action = 'struck'; cur._actionAt = Date.now();
         }
         this._spawnDamageNumber(cur.x, cur.y, msg.damage, msg.magicId);
-        // 魔法命中特效（攻击类技能在目标位置爆炸/雷击）
-        if (msg.magicId && MAGIC_VFX[msg.magicId] && MAGIC_VFX[msg.magicId].hit) {
-            this._spawnFx({ kind: 'hit', fx: MAGIC_VFX[msg.magicId].hit, x: cur.x, y: cur.y });
+        // 魔法命中特效（攻击类技能在目标位置爆炸/雷击）。
+        // 带弹道的技能（vfx.fly：火球/大火球/灵魂火符系）不在这里爆——本服施法
+        // 即时结算（无原版 RM_DELAYMAGIC 飞行队列，§232 留案①），attack 消息与
+        // magicFire 同刻到达；若这里再放一次 boomSoulfu，就是用户反馈的
+        // 「起手怪身先炸一次、符落地又炸第二次」。爆炸归弹道落地一路
+        // （_tickFx fly 分支 :6527，含命中音效），这里只负责受击与飘字。
+        const vfxHit = msg.magicId ? MAGIC_VFX[msg.magicId] : null;
+        if (vfxHit && vfxHit.hit && !vfxHit.fly) {
+            this._spawnFx({ kind: 'hit', fx: vfxHit.hit, x: cur.x, y: cur.y });
         }
     }
 
