@@ -79,18 +79,35 @@ async function frameOf(s, i, scale, ref, opt = {}) {
   if (s.flip) img = img.flop();
   const size = Math.max(1, Math.round(fw * scale));
   let buf = await img.resize(size, size, { kernel: 'lanczos3' }).raw().toBuffer();
+  let cur = size;   // buf 当前边长（normH 二次缩放后会变，sharp 的 raw 元数据必须跟着走）
   if (opt.flash) for (let k = 0; k < buf.length; k += 4) if (buf[k + 3]) { buf[k] = Math.min(255, buf[k] + 90); buf[k + 1] = Math.min(255, buf[k + 1] + 70); buf[k + 2] = Math.min(255, buf[k + 2] + 70); }
-  const bb = bboxOf(buf, size, 0, size, size); if (!bb) return null;
+  let bb = bboxOf(buf, cur, 0, cur, cur); if (!bb) return null;
+  // 按帧画幅归一（ref.normH = 同方向 stand 内容高）：GPT 出图同一动作里各帧把角色
+  // 画得忽大忽小（角兽攻击帧整体缩水 ~23%，宽高同比例——不是姿势而是画幅不一致），
+  // 按帧缩放回 stand 高度；锚点用该帧自己的脚底/水平中心，缩放后脚点不漂移。
+  // k 夹到 [0.5,2] 防退化帧爆掉。
+  if (ref.normH) {
+    // normH 是原图像素高，buf 已按 strip 的 scale 缩过，目标高要同坐标系换算
+    const k = Math.min(2, Math.max(0.5, (ref.normH * scale) / (bb.maxy - bb.miny + 1)));
+    if (k < 0.999 || k > 1.001) {
+      const ns = Math.max(1, Math.round(cur * k));
+      buf = await sharp(buf, { raw: { width: cur, height: cur, channels: 4 } }).resize(ns, ns, { kernel: 'lanczos3' }).raw().toBuffer();
+      cur = ns;
+      bb = bboxOf(buf, cur, 0, cur, cur); if (!bb) return null;
+    }
+  }
   const w = bb.maxx - bb.minx + 1; const h = bb.maxy - bb.miny + 1;
-  const png = await sharp(buf, { raw: { width: size, height: size, channels: 4 } }).extract({ left: bb.minx, top: bb.miny, width: w, height: h }).png().toBuffer();
-  // 锚点参考：这条动图所有帧最低点（脚底）和水平中心，镜像时中心跟着翻
-  const cx = (s.flip ? fw - ref.cx : ref.cx) * scale; const by = ref.by * scale + (opt.dy || 0);
+  const png = await sharp(buf, { raw: { width: cur, height: cur, channels: 4 } }).extract({ left: bb.minx, top: bb.miny, width: w, height: h }).png().toBuffer();
+  // 锚点参考：默认用这条动图所有帧最低点（脚底）和水平中心（镜像时中心跟着翻）；
+  // 按帧归一的动作改用该帧自己的脚底/中心。
+  const cx = ref.normH ? (bb.minx + bb.maxx + 1) / 2 : (s.flip ? fw - ref.cx : ref.cx) * scale;
+  const by = ref.normH ? bb.maxy + 1 : ref.by * scale + (opt.dy || 0);
   return { png, w, h, px: Math.round(CELL_X - (cx - bb.minx) + (opt.dx || 0)), py: Math.round(FOOT_Y - (by - bb.miny)) };
 }
 async function refOf(s) {
-  let minx = 1e9, maxx = -1, by = -1; const fw = s.height;
-  for (let i = 0; i < s.n; i++) { const bb = bboxOf(s.raw, s.width, i * fw, fw, s.height); if (!bb) continue; minx = Math.min(minx, bb.minx); maxx = Math.max(maxx, bb.maxx); by = Math.max(by, bb.maxy); }
-  return { cx: (minx + maxx) / 2, by };
+  let minx = 1e9, maxx = -1, miny = 1e9, by = -1; const fw = s.height;
+  for (let i = 0; i < s.n; i++) { const bb = bboxOf(s.raw, s.width, i * fw, fw, s.height); if (!bb) continue; minx = Math.min(minx, bb.minx); maxx = Math.max(maxx, bb.maxx); miny = Math.min(miny, bb.miny); by = Math.max(by, bb.maxy); }
+  return { cx: (minx + maxx) / 2, by, refH: by - miny + 1 };
 }
 // 用正面站立高度定统一缩放
 async function scaleFor(pre, targetH) {
@@ -100,13 +117,27 @@ async function scaleFor(pre, targetH) {
 const pick = (n, k, i) => Math.min(n - 1, Math.floor(i * n / k));
 
 async function buildFrames(pre, table, targetH) {
-  const scale = await scaleFor(pre, targetH); const frames = {}; // 相对帧号 → frame
+  const baseScale = await scaleFor(pre, targetH); const frames = {}; // 相对帧号 → frame
+  // 画幅归一：GPT 出图各动作的内容高不一致（实测角兽 atk 比 stand 小 ~17%），
+  // 直接按原样入集会「攻击时整体缩水」。每个「动作×方向」条带按**同方向 stand
+  // 条带**的内容高归一（分方向是为了保留俯视/侧视固有的透视差），倒地(die)以
+  // 条带内最高帧为基准，倒下过程仍自然变小。
+  const standRefH = {};
+  for (let d = 0; d < 8; d++) {
+    const ss = await strip(pre, 'stand', DIRS[d]);
+    if (ss) standRefH[DIRS[d]] = (await refOf(ss)).refH;
+  }
   for (const [, [start, count, skip, src]] of Object.entries(table)) {
     for (let d = 0; d < 8; d++) {
       const dir = DIRS[d];
       const act = src === 'struck' ? 'stand' : src === 'dead' ? 'die' : src;
       const s = await strip(pre, act, dir); if (!s) continue;
       const ref = await refOf(s);
+      // 条带级归一（整体画幅偏小的条带一次性校正）；攻击再叠加按帧归一（挥击
+      // 各帧画幅忽大忽小，条带级基准会被最大帧顶掉而失效）。倒地不归一。
+      if (src === 'atk' && standRefH[dir]) ref.normH = standRefH[dir];
+      const scale = (standRefH[dir] && ref.refH)
+        ? baseScale * (standRefH[dir] / ref.refH) : baseScale;
       for (let i = 0; i < count; i++) {
         let fi = pick(s.n, count, i); const opt = {};
         if (src === 'struck') { fi = 0; opt.flash = i === 0; opt.dy = -1; }
@@ -251,7 +282,7 @@ await writeAtlas('npc_ddtl', Object.entries(npcFr).map(([k, f]) => [Number(k), f
 
 // 物品图标 ×3：帧 0..2 → looks 10000..10002；背包 48 / 地面 34（同 ddtl）
 const ICONS = [[0, 'it_hp_s'], [1, 'it_mp_s'], [2, 'it_hp_m']];
-await writeIconAtlas('items', 48, ICONS);
+await writeIconAtlas('items', 29, ICONS);   // ≤32×29（背包/快捷栏格子规格），快捷栏按原尺寸居中才放得下
 await writeIconAtlas('dnitems', 34, ICONS);
 
 writeText('gamedata/mud2/DB/StdItems.csv', STD_ITEMS);
