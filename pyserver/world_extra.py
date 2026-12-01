@@ -991,13 +991,16 @@ class WorldExtra:
             self.send_stats(p)
             return
         self.broadcast_around(p.map, {"type": "death", "id": p.id}, p.x, p.y)
-        # 原版 ObjBase.pas:2707-2718：玩家杀玩家，非正当防卫 +100 PK 点。
-        # IsGoodKilling（:2894-2910）= 死者当时处于 BoIllegalAttack 灰名
+        # 原版 ObjBase.pas:20943-20945：玩家杀玩家，非正当防卫 IncPkPoint(100)。
+        # IsGoodKilling（:21251-21255）= 死者当时处于 BoIllegalAttack 灰名
         # （说明死者先动的手），此时反击者不加 PK。灰名若已过期则照常加。
+        # 竞技场闸门（:20884-20885）：死者所在图带 FIGHT/FIGHT3 标志时 boPK
+        # 恒为 False，整段加值（PK 点/BodyLuck-500/诅咒/提示）一律跳过。
         now = now_ms()
+        fight = self.in_fight_zone(p)          # 原版 m_PEnvir = 死者环境
         if isinstance(killer, Player) and killer is not p:
             good_killing = p.illegal_attack_until > now
-            if not good_killing:
+            if not good_killing and not fight:
                 killer.pk_point += PK_POINT_PER_KILL
                 # 原版 ObjBase.pas:2715/2717：杀人者 BodyLuck -500，且
                 # 1/5 概率把身上武器诅咒一级（MakeWeaponUnlock）。
@@ -1015,8 +1018,11 @@ class WorldExtra:
                 self.remove_summon(summon)
         p.summon_ids.clear()
         p.hp, p.mp, p.dir = 0, 0, 4
-        # 原版 ObjBase.pas:2758 死亡扣 Level*5 BodyLuck（式子化简后就是这个）。
-        add_body_luck(p, -(p.level * 5))
+        # 原版死亡扣 Level*5 BodyLuck：AddBodyLuck(-(50-(50-Level*5)))
+        # （ObjBase.pas:21014），位于 :20983-20985 的 FIGHT/FIGHT3 闸门**之内**
+        # （本段实测核对，12-01 竞技场还原轮）——竞技场死亡同样不扣。
+        if not fight:
+            add_body_luck(p, -(p.level * 5))
         p.dead = True
         # 原版 m_boDeath 是**独立于「还在不在图上」**的死亡标志，但所有目标搜索都
         # 拿它过滤：`TAnimalObject.SearchTarget` 遍历视野时 `if not BaseObject.m_boDeath`
@@ -1030,7 +1036,10 @@ class WorldExtra:
         p.poison_ticks = 0
         p.inc_health = p.inc_spell = 0
         p.target_id = -1
-        self._death_drops(p, killer)
+        # 原版 :20983-20985：FIGHT/FIGHT3 图上 DropUseItems/ScatterBagItems/
+        # ScatterGolds 整段不执行——竞技场死亡零掉落（含被怪杀）。
+        if not fight:
+            self._death_drops(p, killer)
         self.send_stats(p)
         self.send_system(p, "你被击败了。按 Esc →「返回角色选择」重新登录即可在出生点复活。")
 
@@ -1049,8 +1058,8 @@ class WorldExtra:
         - 调用闸门（:2738-2755）：玩家被**怪**杀死才 ``DropUseItems``
           （``ehiter.RaceServer <> RC_USERHUMAN``，:2750；毒死 ExpHiter=nil
           走 :2753 也掉），被玩家杀不掉装备；背包 ``ScatterBagItems`` 无条件调
-          （:2755）。原版安全区 ``FightZone/Fight3Zone`` 整体豁免（:2729），
-          本项目地图无该标志，未实现。
+          （:2755）。原版 FIGHT/FIGHT3 竞技场图整体豁免掉落段（:20983-20985），
+          本服在 ``kill_player`` 调用点按 ``in_fight_zone`` 短路（2026-12-01）。
         - 金币：玩家死亡分支无 ``ScatterGolds`` 调用（仅怪 :2743），不掉。
         """
         from .world import Player

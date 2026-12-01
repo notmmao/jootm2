@@ -1869,6 +1869,8 @@ class GameWorld(WorldExtra):
 
     # ---- 地图 -----------------------------------------------------------
 
+    FIGHT_ZONE_FLAGS = frozenset({"FIGHT", "FIGHT3"})
+
     def get_or_load_map(self, name: str) -> GameMap | None:
         if not name:
             return self.default_map
@@ -1897,6 +1899,16 @@ class GameWorld(WorldExtra):
             if k.lower() == ml:
                 return v
         return frozenset()
+
+    def in_fight_zone(self, obj) -> bool:
+        """原版 MapInfo ``FIGHT``/``FIGHT3`` 竞技场标志（LocalDB.pas:584/:589
+        → Flag.boFIGHTZone/boFIGHT3Zone）。Die（ObjBase.pas:20884-20885/:20983-
+        20985）与 SetPKFlag（:21224-21225）都以**该对象所在地图**的这两个标志
+        豁免 PK 加值、死亡掉落与灰名。对象无地图（掉线瞬间等）按非竞技场处理。"""
+        m = getattr(obj, "map", None)
+        if m is None:
+            return False
+        return bool(self.FIGHT_ZONE_FLAGS & self.map_flags_of(m.name))
 
     def hole_at(self, map_name: str, x: int, y: int, now: int | None = None) -> bool:
         """格上是否有未过期出土洞（到期顺带清除，原理事件到点移除）。"""
@@ -2268,6 +2280,10 @@ class GameWorld(WorldExtra):
         置灰名（原版 `if (PkLevel<2) and (hiter.PkLevel<2)`）。
         """
         if attacker.pk_point >= RED_NAME_PK_POINT or victim.pk_point >= RED_NAME_PK_POINT:
+            return
+        # 原版 SetPKFlag（ObjBase.pas:21224-21225）：受击者所在图为 FIGHT/FIGHT3
+        # 竞技场时不给攻击者置犯罪灰名（m_PEnvir = SetPKFlag 的接收者 = 被打者）。
+        if self.in_fight_zone(victim):
             return
         # 受害者已是灰名 = 受害者先动的手，这里攻击者是反击方，不再置灰名。
         if victim.illegal_attack_until > now:
