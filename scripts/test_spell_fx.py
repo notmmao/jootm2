@@ -170,6 +170,10 @@ def main() -> int:
     service._cast_magic(sess, {"type": "castMagic", "magicId": 1,
                                "targetX": p.x + 1, "targetY": p.y,
                                "targetId": mob.id})
+    # §232 留案①还原（用户 2026-12-01 拍板「232 按原版」）：火球走
+    # RM_DELAYMAGIC 弹道队列，attack 在 600ms 后到点才下发（Magic.pas:292、
+    # ObjBase.pas:4565-4581）。本段测「命中广播字段」不测时序，直接推进队列。
+    service._tick_pending_player_magic(int(time.time() * 1000) + 1300)
     hits = [h for h in sess.messages if h.get("type") == "attack"]
     check("魔法命中 attack 广播已下发", any(h.get("targetId") == mob.id for h in hits),
           f"types={sess.types()}")

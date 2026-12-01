@@ -1298,6 +1298,10 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
     def tick(self) -> None:
         now = now_ms()
         self.world.tick(now)
+        # 玩家攻击魔法 RM_DELAYMAGIC 弹道队列结算（Magic.pas:292/414/443 →
+        # ObjBase.pas:4565-4581，§232 留案①）：结算体在 CombatHandlers，
+        # 故挂在 service 侧 world.tick 之后，与 Boss 弹道同一拍。
+        self._tick_pending_player_magic(now)
         # 运维日志批量缓冲的兜底刷盘（GM 关键事件已立即落盘）。
         self.world.drop_log.flush()
         # 托管与共用同一个 now：动作节拍与怪物 AI / 回血在同一个 tick 内对齐。

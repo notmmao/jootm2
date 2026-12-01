@@ -74,27 +74,57 @@ def test_shield() -> None:
 
 
 def test_delayed_magic() -> None:
-    """RM_DELAYMAGIC：先探伤门槛，再对 race>=RC_ANIMAL 的目标 ÷1.2 减伤
-    （ObjBase.pas:4577-4578 `Round(nPower / 1.2)`——用户 2026-12-01 拍板按
-    原版方向还原，旧断言写的 ×1.2/120 是 Java 基线的实现偏差）。"""
-    print("\n[3] 对怪倍率方向/顺序（ObjBase.pas:4565-4581）")
+    """RM_DELAYMAGIC = 发送端入队 + 飞行到点结算（§232 留案①还原，用户
+    2026-12-01 拍板「232 也要按原版」）。入队延迟 Magic.pas:292/414 600ms、
+    :443 灵魂火符 1200ms；结算顺序 ObjBase.pas:4565-4581：门槛 →
+    SetTargetCreat(:4576) → race>=RC_ANIMAL ÷1.2(:4577-4578) → 瞄准坐标
+    逐轴 ±2 复核(:4579) → RM_MAGSTRUCK。伤害口径不变（旧断言 ×1.2/120 是
+    Java 基线偏差，§232 已还原）。"""
+    print("\n[3] 飞行队列 + 对怪倍率方向/顺序（ObjBase.pas:4565-4581）")
     orig = hc.mag_struck_damage
     calls: list[int] = []
     h = CombatHandlers()
+    h.world = SimpleNamespace(combat_state={})     # type: ignore[attr-defined]
     h._broadcast_magic_hit = lambda *a: None       # type: ignore[method-assign]
     h._kill_if_dead = lambda *a: None              # type: ignore[method-assign]
+    h._magic_can_struck = lambda p, t: True        # type: ignore[method-assign]
     hc.mag_struck_damage = lambda target, dmg, now=None: calls.append(dmg) or dmg
     try:
-        target = SimpleNamespace(alive=True, race=50, hp=1000, max_hp=1000, id=2)
-        dmg = h._delayed_magic(SimpleNamespace(), target, 100, 1, 0)
+        target = SimpleNamespace(alive=True, race=50, hp=1000, max_hp=1000,
+                                 id=2, x=0, y=0)
+        caster = SimpleNamespace(id=1, target_id=-1, map=None)
+        d1 = h._delayed_magic(caster, target, 100, 1, 0, 0, 0)
+        d13 = h._delayed_magic(caster, target, 100, 13, 0, 0, 0)
+        check("火球入队延迟 600ms（Magic.pas:292）", d1 == 600, f"got={d1}")
+        check("灵魂火符入队延迟 1200ms（Magic.pas:443）", d13 == 1200, f"got={d13}")
+        check("施法瞬间不结算（calls 空、hp 未动）",
+              calls == [] and target.hp == 1000, f"calls={calls}")
+        q = h.world.combat_state["pending_player_magic"]
+        check("队列各存 1 项且 at=now+delay",
+              len(q) == 2 and q[0]["at"] == 600 and q[1]["at"] == 1200, f"q={q}")
+        calls.clear()
+        dmg = h._resolve_player_magic(caster, target, 100, 1, 0, 0, 0, 2)
         check("怪物走两次 GetMagStruckDamage：门槛 100 / 折算后 83",
               calls == [100, delphi_round(100 / 1.2)], f"calls={calls}")
         check("最终伤害按 ÷1.2 口径 83（不是 ×1.2 的 120）",
               dmg == delphi_round(100 / 1.2), f"got={dmg}")
+        check("门槛一过先记仇（ObjBase.pas:4576 SetTargetCreat）",
+              caster.target_id == 2, f"target_id={caster.target_id}")
         calls.clear()
         target.race = 0
-        h._delayed_magic(SimpleNamespace(), target, 100, 1, 0)
+        h._resolve_player_magic(caster, target, 100, 1, 0, 0, 0, 2)
         check("玩家目标不除 1.2", calls == [100, 100], f"calls={calls}")
+        # 坐标复核（:4579 逐轴 abs <= nRage）：跑 3 格 MISS、恰好 2 格仍中
+        calls.clear()
+        target.race = 50
+        target.x = 3
+        dmg = h._resolve_player_magic(caster, target, 100, 1, 0, 0, 0, 2)
+        check("目标飞出 ±2 → MISS（只做门槛掷骰，不出伤）",
+              dmg == 0 and calls == [100], f"calls={calls}")
+        target.x = 2
+        dmg = h._resolve_player_magic(caster, target, 100, 1, 0, 0, 0, 2)
+        check("逐轴 abs=2 仍在复核半径内（原版 <= 而非 <）",
+              dmg == delphi_round(100 / 1.2), f"got={dmg}")
     finally:
         hc.mag_struck_damage = orig
 

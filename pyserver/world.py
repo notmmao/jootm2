@@ -3234,7 +3234,7 @@ class GameWorld(WorldExtra):
         if mag_struck_damage(target, pwr, now) <= 0:
             return
         # 原版 :4577-4578：目标 race>=RC_ANIMAL 时 Round(pwr/1.2) **减伤**
-        # （玩家 race=0 不折；与 handlers_combat._delayed_magic 同一口径）
+        # （玩家 race=0 不折；与 handlers_combat._resolve_player_magic 同一口径）
         if getattr(target, "race", 0) >= 50:
             pwr = delphi_round(pwr / 1.2)
         dmg = mag_struck_damage(target, pwr, now)
@@ -3265,6 +3265,9 @@ class GameWorld(WorldExtra):
                 self.kill_monster(target, now, None)
 
     def _tick_pending_boss_magic(self, now: int) -> None:
+        # 玩家弹道魔法的同款队列在 combat_state["pending_player_magic"]，
+        # 结算体在 CombatHandlers（需 _grant_exp 等服务侧依赖），由
+        # GameService.tick 调 _tick_pending_player_magic 消费。
         queue = self.combat_state.get("pending_boss_magic") or []
         if not queue:
             return

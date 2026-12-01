@@ -1535,6 +1535,10 @@ def run_magic_pvp() -> int:
                    "targetX": target.x, "targetY": target.y}
             msg.update(kw)
             service._cast_magic(s1, msg)
+            # §232 留案①还原：1/5/11 弹道 600ms、13 火符 1200ms 入队结算
+            # （Magic.pas:292/414/443）。本段测「命中/闸门/记仇」语义不测
+            # 时序，施法后立即把队列推进到超过最大飞行延迟再断言。
+            service._tick_pending_player_magic(int(time.time() * 1000) + 1300)
 
         def struck(target) -> list[dict]:
             return [m for m in s2.messages if m.get("type") == "attack"

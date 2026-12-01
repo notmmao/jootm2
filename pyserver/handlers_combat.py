@@ -257,7 +257,7 @@ class CombatHandlers:
                 # 装备/断回血，攻击者是玩家再置灰名——与近战 PvP 同一条链路
                 # （world.wear_struck）。受害者侧的记仇（SetLastHiter，
                 # ObjBase.pas:5481）本服 Player 无 last_hiter_id 槽位、也没有
-                # 消费方，故不写；反击依赖施法者的 target_id（见 _delayed_magic）。
+                # 消费方，故不写；反击依赖施法者的 target_id（见 _resolve_player_magic）。
                 w.wear_struck(m, damage, attacker=p)
             else:
                 self._hate(m, p)
@@ -1304,8 +1304,43 @@ class CombatHandlers:
     def _anti_poison(a) -> int:
         return int(a.combat.get("antiPoison", 0)) if isinstance(a, Player) else 0
 
-    def _delayed_magic(self, p, target, pwr: int, magic_id: int, now: int) -> int:
-        """``RM_DELAYMAGIC`` 结算（ObjBase.pas:4565-4581）。
+    # 原版 RM_DELAYMAGIC 不是施法瞬间结算：发送端把 (威力, 瞄准坐标,
+    # 复核半径, 目标指针) 打进延迟消息，飞行到点才消费。延迟量（毫秒）取
+    # SendDelayMsg 实参：Magic.pas:292 火球/大火球 600、:414 雷电 600、
+    # :443 灵魂火符 1200；复核半径 nRage=2（ObjBase.pas:4579 逐轴
+    # abs(瞄准-当前) <= nRage，飞完人已跑出 → 不发 RM_MAGSTRUCK）。
+    _MAGIC_FLIGHT_MS = {1: 600, 5: 600, 11: 600, 13: 1200}
+    _MAGIC_FLIGHT_RANGE = 2
+
+    def _delayed_magic(self, p, target, pwr: int, magic_id: int, now: int,
+                       tx: int = -1, ty: int = -1) -> int:
+        """``RM_DELAYMAGIC`` 发送端（Magic.pas:292/414/443
+        ``PlayObject.SendDelayMsg(..., MakeLong(nTargetX,nTargetY), 2,
+        Integer(TargetBaseObject), '', 600/1200)``）：**只入队**，弹道飞到
+        点由 ``_tick_pending_player_magic`` 调 ``_resolve_player_magic`` 结算
+        （§232 留案①，用户 2026-12-01 拍板「232 按原版还原」）。
+
+        入队快照与原版消息体一一对应：威力 pwr、瞄准坐标 (tx,ty)（原版
+        nTargetX/Y 即施法请求坐标；调用点已保证与目标当前坐标差 ≤1，缺省
+        回退目标坐标）、复核半径 2、目标/施法者 id、施法者当时所在地图
+        （切图/下线作废）。返回本发飞行毫秒数（0=未入队）。
+        """
+        if target is None or not target.alive:
+            return 0
+        if tx < 0 or ty < 0:
+            tx, ty = target.x, target.y
+        delay = self._MAGIC_FLIGHT_MS.get(magic_id, 600)
+        self.world.combat_state.setdefault("pending_player_magic", []).append(
+            {"at": now + delay, "caster": p.id, "target": target.id,
+             "pwr": pwr, "magic_id": magic_id,
+             "tx": tx, "ty": ty, "range": self._MAGIC_FLIGHT_RANGE,
+             "map": p.map})
+        return delay
+
+    def _resolve_player_magic(self, p, target, pwr: int, magic_id: int,
+                              now: int, tx: int, ty: int,
+                              rng: int = 2) -> int:
+        """``RM_DELAYMAGIC`` 消费端（ObjBase.pas:4565-4581），弹道到点执行。
 
         原版是**两步**：先用原始 magpwr 调一次 ``GetMagStruckDamage`` 当门槛
         （``n > 0`` 才继续），然后对 ``RaceServer >= RC_ANIMAL`` 把**原始**
@@ -1317,8 +1352,16 @@ class CombatHandlers:
         目标可以是怪也可以是玩家（``IsProperTarget`` 无 race 闸门，
         Magic.pas:282/408/438）；玩家走 :4576 的 SetTargetCreat + 近战同一套
         受害者结算（``_broadcast_magic_hit`` / ``_kill_if_dead``）。
+
+        与纯原版的出入（用户拍板/宿主派单要求，2026-12-01）：消费端复用
+        ``_magic_can_struck`` 复核敌对关系（原版延迟消息持目标裸指针不再
+        复核，这里防「飞行途中开和平/入队」的悬挂语义）。**记仇顺序照原版**：
+        :4576 SetTargetCreat 在 :4579 坐标复核**之前**——门槛过了、哪怕人跑
+        出 ±2 打空，施法者也记住该目标。
         """
         if target is None or not target.alive:
+            return 0
+        if not self._magic_can_struck(p, target):
             return 0
         # 门槛：原版 :4573 `if target.GetMagStruckDamage(self, magpwr) > 0`，
         # 只看结果是否 >0，不把 n 作为后续伤害。
@@ -1333,6 +1376,10 @@ class CombatHandlers:
         # 玩家 race=RC_PLAYOBJECT=0 不受影响。Delphi ROUND 是四舍六入五取偶。
         if getattr(target, "race", 0) >= RC_ANIMAL:
             pwr = delphi_round(pwr / 1.2)
+        # 原版 :4579 坐标复核：弹道飞行期间目标走位（逐轴，非切比雪夫）跑出
+        # 瞄准点 ±rng → 不发 RM_MAGSTRUCK， MISS。
+        if abs(tx - target.x) > rng or abs(ty - target.y) > rng:
+            return 0
         dmg = mag_struck_damage(target, pwr, now)
         if dmg <= 0:
             return 0
@@ -1343,6 +1390,34 @@ class CombatHandlers:
         self._broadcast_magic_hit(p, target, dmg, magic_id)
         self._kill_if_dead(p, target, now)
         return dmg
+
+    def _tick_pending_player_magic(self, now: int) -> None:
+        """玩家攻击魔法弹道队列结算（service.tick 挂载，与 Boss 侧
+        ``_tick_pending_boss_magic`` 同构；§232 留案①）。
+
+        作废条件（不入结算、直接出队）：施法者下线（``actor`` 查不到）/
+        切图（``p.map`` 与入队快照不是同一 GameMap，防悬挂引用）/ 死亡，
+        目标死亡或已换图。目标跑位 ±2 的 MISS 判定在
+        ``_resolve_player_magic`` 内（ObjBase.pas:4579 顺序：先记仇后复核）。
+        """
+        w = self.world
+        queue = w.combat_state.get("pending_player_magic") or []
+        if not queue:
+            return
+        keep = []
+        for h in queue:
+            if now < h["at"]:
+                keep.append(h)
+                continue
+            p = w.actor(h["caster"])
+            t = w.actor(h["target"])
+            if (isinstance(p, Player) and p.alive and p.map is not None
+                    and p.map is h["map"]
+                    and t is not None and getattr(t, "alive", False)
+                    and t.map is p.map):
+                self._resolve_player_magic(p, t, h["pwr"], h["magic_id"],
+                                           now, h["tx"], h["ty"], h["range"])
+        w.combat_state["pending_player_magic"] = keep
 
     def _direct_magic(self, p, target, pwr: int, magic_id: int, now: int) -> int:
         """``RM_MAGSTRUCK`` 直接结算（爆裂火焰/冰咆哮/地狱雷光/穿透魔法/火墙）。
@@ -1376,7 +1451,7 @@ class CombatHandlers:
             if not self._magic_can_struck(p, target) or blocked or not magic_hits(target):
                 return False
             pwr = magic_power(p, t, lv)
-            self._delayed_magic(p, target, pwr, magic_id, now)
+            self._delayed_magic(p, target, pwr, magic_id, now, tx, ty)
             if magic_id == 5 and p.level > target.level:
                 # MagHbFireBall 的击退：Random(lv)-1 > 0 才推
                 gap = p.level - target.level
@@ -1489,7 +1564,7 @@ class CombatHandlers:
                     pwr = delphi_round(pwr * 1.5)   # 只有雷电术对不死系 ×1.5
             else:
                 pwr = taoist_power(p, t, lv)        # 灵魂火符走 SC，无不死系加成
-            self._delayed_magic(p, target, pwr, magic_id, now)
+            self._delayed_magic(p, target, pwr, magic_id, now, tx, ty)
             # 原版 :415 / :444 boTrain 同样要求 RaceServer >= RC_ANIMAL。
             return isinstance(target, Monster)
 
