@@ -15,6 +15,7 @@ from .drop_rates import load_drop_rates
 from .weekend import drop_rate as weekend_drop_rate, exp_rate as weekend_exp_rate
 from .holiday import exp_rate as holiday_exp_rate
 from .gamedata import parse_map_quest, read_lines
+from .mods import ModSet
 from .util import (
     BAG_SIZE, DEEP_RED_PK_POINT, GROUND_ITEM_TTL_MS, NAME_COLOR_NPC,
     PK_POINT_PER_KILL, RED_NAME_PK_POINT, SIGHT_RANGE, U_WEAPON,
@@ -270,50 +271,57 @@ def _num(v: str, default: int = 0) -> int:
         return default
 
 
-def load_drop_tables(envir: Path) -> dict[str, list[DropEntry]]:
+def load_drop_tables(envir: Path, mods: ModSet | None = None) -> dict[str, list[DropEntry]]:
+    """``MonItems/*.txt`` → 怪物名 → 掉落条目。传 ``mods`` 时同名文件后启用的覆盖先前的。"""
     out: dict[str, list[DropEntry]] = {}
-    d = envir / "MonItems"
-    if not d.is_dir():
-        return out
-    for path in sorted(d.glob("*.txt")):
-        entries: list[DropEntry] = []
-        for line in read_lines(path):
-            t = line.strip()
-            if not t or t.startswith(";"):
-                continue
-            tokens = t.split()
-            if len(tokens) < 2 or "/" not in tokens[0]:
-                continue
-            prob = tokens[0].split("/", 1)
-            n, m = _num(prob[0]), _num(prob[1])
-            if n > 0 and m > 0:
-                entries.append(DropEntry(n - 1, m, tokens[1],
-                                         _num(tokens[2], 1) if len(tokens) > 2 else 1))
-        if entries:
-            # 数据里有「洞蛆1 .txt」「蜜蜂 .txt」这类文件名带尾随空格的文件
-            # （原版 Mir200 的 MonItems 就这样），不去空格永远匹配不上怪物名。
-            out[path.stem.strip()] = entries
+    dirs = [envir / "MonItems"]
+    if mods:
+        dirs += mods.envir_dirs("MonItems")
+    for d in dirs:
+        if not d.is_dir():
+            continue
+        for path in sorted(d.glob("*.txt")):
+            entries: list[DropEntry] = []
+            for line in read_lines(path):
+                t = line.strip()
+                if not t or t.startswith(";"):
+                    continue
+                tokens = t.split()
+                if len(tokens) < 2 or "/" not in tokens[0]:
+                    continue
+                prob = tokens[0].split("/", 1)
+                n, m = _num(prob[0]), _num(prob[1])
+                if n > 0 and m > 0:
+                    entries.append(DropEntry(n - 1, m, tokens[1],
+                                             _num(tokens[2], 1) if len(tokens) > 2 else 1))
+            if entries:
+                # 数据里有「洞蛆1 .txt」「蜜蜂 .txt」这类文件名带尾随空格的文件
+                # （原版 Mir200 的 MonItems 就这样），不去空格永远匹配不上怪物名。
+                out[path.stem.strip()] = entries
     return out
 
 
-def load_npc_spawns(envir: Path) -> list[dict]:
+def load_npc_spawns(envir: Path, mods: ModSet | None = None) -> list[dict]:
+    """Npcs.txt / MerChant.txt 的 NPC 登记；传 ``mods`` 时追加各 mod 的同名文件。"""
     spawns: list[dict] = []
     for filename, merchant in (("Npcs.txt", False), ("MerChant.txt", True)):
-        for line in read_lines(envir / filename):
-            t = line.strip()
-            if not t or t.startswith(";"):
-                continue
-            p = _split_quoted(t)
-            if len(p) < 7:
-                continue
-            if merchant:
-                spawns.append(dict(name=p[4], script_name=p[0], map_name=p[1],
-                                   x=_num(p[2]), y=_num(p[3]), face=_num(p[5]),
-                                   appr=_num(p[6]), kind=0, merchant=True))
-            else:
-                spawns.append(dict(name=p[0], script_name=p[0], map_name=p[2],
-                                   x=_num(p[3]), y=_num(p[4]), face=_num(p[5]),
-                                   appr=_num(p[6]), kind=_num(p[1]), merchant=False))
+        base = envir / filename
+        for src in ([base] if mods is None else mods.envir_layers(base)):
+            for line in read_lines(src):
+                t = line.strip()
+                if not t or t.startswith(";"):
+                    continue
+                p = _split_quoted(t)
+                if len(p) < 7:
+                    continue
+                if merchant:
+                    spawns.append(dict(name=p[4], script_name=p[0], map_name=p[1],
+                                       x=_num(p[2]), y=_num(p[3]), face=_num(p[5]),
+                                       appr=_num(p[6]), kind=0, merchant=True))
+                else:
+                    spawns.append(dict(name=p[0], script_name=p[0], map_name=p[2],
+                                       x=_num(p[3]), y=_num(p[4]), face=_num(p[5]),
+                                       appr=_num(p[6]), kind=_num(p[1]), merchant=False))
     return spawns
 
 
@@ -365,7 +373,8 @@ class WorldExtra:
 
     def init_extra(self) -> None:
         envir = self.config.envir_dir
-        self.drop_tables = load_drop_tables(envir)
+        mods = self.config.mods
+        self.drop_tables = load_drop_tables(envir, mods)
         # 统一倍率表（config/game_rates.json）：金币/物品掉落与击杀经验，
         # 改这里就能整体调节奏，不用去动 MonItems 里几百个 1/n 单条概率。
         # 旧文件名 drop_rates.json 作为兼容回退。
@@ -431,14 +440,15 @@ class WorldExtra:
         from .npc_script import load_script
 
         envir = self.config.envir_dir
-        for s in load_npc_spawns(envir):
+        for s in load_npc_spawns(envir, self.config.mods):
             npc = Npc(id=self.new_id(), name=s["name"], script_name=s["script_name"],
                       map_name=s["map_name"], x=s["x"], y=s["y"], face=s["face"],
                       appr=s["appr"], kind=s["kind"], merchant=s["merchant"])
             d = envir / ("Market_Def" if npc.merchant else "Npc_Def")
             key = f"{'M' if npc.merchant else 'N'}:{npc.script_name}:{npc.map_name}"
             if key not in self.script_cache:
-                self.script_cache[key] = load_script(d, npc.script_name, npc.map_name)
+                self.script_cache[key] = load_script(
+                    d, npc.script_name, npc.map_name, self.config.mods, d.name)
             npc.script = self.script_cache[key]
             self.npcs[npc.id] = npc
             self.npcs_by_map.setdefault(npc.map_name, []).append(npc)

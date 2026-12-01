@@ -40,3 +40,7 @@ apk/app/src/main/assets/
 # 安全扫描 / 外部工具的临时文件（非本项目产物）
 .security/
 .security_*.tmp
+
+# mod 内容包（数据与图集）暂不入库，只跟踪开关 mods/mods.json；
+# 示例 mod 用 scripts/make_sample_mod.mjs 生成
+mods/*/

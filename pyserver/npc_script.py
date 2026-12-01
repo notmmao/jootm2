@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .gamedata import read_lines
+from .mods import ModSet
 from .util import BAG_SIZE, U_WEAPON, delphi_round
 from .weapon_upgrade import UPGRADE_FEE
 
@@ -235,8 +236,22 @@ class NpcScript:
         return rows
 
 
-def load_script(directory: Path, name: str, map_id: str) -> NpcScript | None:
-    """与 NpcData.loadScript 一致：优先 ``name-map.txt``，再 ``name.txt``，大小写不敏感。"""
+def load_script(directory: Path, name: str, map_id: str,
+                mods: "ModSet | None" = None, sub: str = "") -> NpcScript | None:
+    """与 NpcData.loadScript 一致：优先 ``name-map.txt``，再 ``name.txt``，大小写不敏感。
+
+    传 ``mods`` 与 ``sub``（directory 在 Envir 下的子目录名）时，先在各 mod 的
+    同名子目录里找（后启用的优先），本体垫底。
+    """
+    dirs = [directory] if mods is None else [*reversed(mods.envir_dirs(sub)), directory]
+    for d in dirs:
+        script = _script_in(d, name, map_id)
+        if script is not None:
+            return script
+    return None
+
+
+def _script_in(directory: Path, name: str, map_id: str) -> NpcScript | None:
     if not directory.is_dir():
         return None
     for candidate in (directory / f"{name}-{map_id}.txt", directory / f"{name}.txt"):

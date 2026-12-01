@@ -20,7 +20,7 @@ const RANGE_SLACK = 512;        // 每段末尾多要一点字节：个别 WIL �
 // （无头 / GPU 读回异常）里 convertToBlob() 会抛 NotReadableError，且该失败不可重试，
 // 表现为 UI 按钮贴图整片空白。HTML canvas 的 toDataURL() 读回稳定，同样可作为
 // drawImage 的源，性能等价；仅在没有 document 的 worker 里退回 OffscreenCanvas。
-function createCanvas(w, h) {
+export function createCanvas(w, h) {
     if (typeof document !== 'undefined') {
         const c = document.createElement('canvas');
         c.width = w;

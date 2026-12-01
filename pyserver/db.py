@@ -20,6 +20,7 @@ from .templates import (
     ItemTemplate, MagicTemplate, MonsterTemplate,
     dumps, item_from_csv, magic_from_csv, monster_from_csv, num, read_csv_rows,
 )
+from .mods import ModSet, layered_csv
 
 CHAR_COLUMNS = (
     "id, account_id, name, sex, hair, job, level, exp, map_name, x, y, dir, "
@@ -198,15 +199,16 @@ class Database:
 
     # ------------------------------------------------------------ 模板导入
 
-    def seed_game_data(self, mud2_dir: Path) -> None:
+    def seed_game_data(self, mud2_dir: Path, mods: ModSet | None = None) -> None:
         """模板三表（std_items/monsters/magics）**每次启动都从 gamedata CSV 重灌**。
 
         CSV 是唯一事实源，表只是它的镜像：改 CSV → 重启即生效，不再出现
         「旧库把新值压住」的问题（HANDOFF §73 修炼点、§79 商品数值都踩过）。
         只重建模板表，`accounts/characters` 等玩家数据绝不影响。
         CSV 缺失或读取失败：保留现有表；表也为空才落内置 defaults（冒烟场景）。
+        传 ``mods`` 时各 mod 的同名 CSV 行追加在本体之后（同主键行覆盖本体）。
         """
-        if self._import_csv(mud2_dir):
+        if self._import_csv(mud2_dir, mods):
             self._migrate_char_level_hp()
             return
         if self.scalar("SELECT COUNT(*) FROM std_items") == 0:
@@ -249,11 +251,15 @@ class Database:
             print(f"[db] level-hp curve migration: {n} characters rescaled "
                   f"(base+(lv-1)*3 -> original quadratic curve)")
 
-    def _import_csv(self, mud2_dir: Path) -> bool:
+    def _import_csv(self, mud2_dir: Path, mods: ModSet | None = None) -> bool:
         try:
-            items = read_csv_rows(mud2_dir / "StdItems.csv")
-            monsters = read_csv_rows(mud2_dir / "Monster.csv")
-            magics = read_csv_rows(mud2_dir / "Magic.csv")
+            def rows(name: str) -> list[list[str]]:
+                base = mud2_dir / name
+                return layered_csv(base, mods.db_layers(base)) if mods else read_csv_rows(base)
+
+            items = rows("StdItems.csv")
+            monsters = rows("Monster.csv")
+            magics = rows("Magic.csv")
             # 我本沉默私服内容剥离（config/content_policy.json，默认可关）
             from .content_filter import ContentPolicy, filter_csv_rows
             policy = ContentPolicy.load(Path(__file__).resolve().parent.parent)

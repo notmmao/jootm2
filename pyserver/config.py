@@ -10,6 +10,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .mods import ModSet
+
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 # GM 账号（登录名）：可以使用 @命令（移动/金/等级/制造/刷怪）。
@@ -28,6 +30,7 @@ DEFAULTS: dict[str, str] = {
     # /site 访问跳转到 list2（Vercel CDN）。设为空字符串则回退到本地静态服务。
     "website.redirect": "https://list.notmmao.com/mir2-wiki/",
     "gamedata.root": "gamedata",
+    "mods.root": "mods",
     "world.width": "200",
     "world.height": "200",
     "world.playerSpawnX": "100",
@@ -211,6 +214,9 @@ class ServerConfig:
     elite_dc_mult: float = 1.5
     elite_exp_mult: float = 3.0
     elite_drop_mult: float = 5.0
+    # ---- mod 系统（pyserver/mods.py）：空集 = 与没有 mod 时完全一致 ----
+    mods_root: Path = PROJECT_ROOT / "mods"
+    mods: ModSet | None = None
 
     @property
     def mud2_dir(self) -> Path:
@@ -244,6 +250,7 @@ class ServerConfig:
             f"  web       = {self.web_root}\n"
             f"  gamedata  = {self.gamedata_root}\n"
             f"  resources = {self.resources_root}\n"
+            f"  mods      = {self.mods_root} ({len(self.mods.mods) if self.mods else 0} enabled)\n"
             f"  website   = {self.website_root}\n"
             f"  site jump = {self.website_redirect or '(本地静态服务)'}"
         )
@@ -353,8 +360,11 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
                 out.append(day)
         return tuple(out) or (6, 7)
 
+    mods_root = _resolve(root, val("mods.root", None, "mods", "mods"))
     return ServerConfig(
         root=root,
+        mods_root=mods_root,
+        mods=ModSet.load(mods_root),
         host=val("server.host", _ENV_KEYS["host"], "host", "0.0.0.0"),
         port=as_int("server.port", _ENV_KEYS["port"], "port", 8080),
         db_file=_resolve(root, val("db.file", _ENV_KEYS["db"], "db", "data/jootm2.db")),

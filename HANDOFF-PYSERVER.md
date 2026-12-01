@@ -510,3 +510,19 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **探针坑（记档）**：手势模块在 onEnter 的 gate.promise **之后**创建——探针必须等 `window.__edgeGesture` 就绪再采证，仅等 map ready 会首发打空（沿用探针三原则的时序坑新例）。
 - **遗留**：APK WebView 真机待用户实测（Chromium 模拟触摸 vs 真机多指差异）；竖屏上下黑带映射未做；手感三常量（MIN_BAR_PX=24/SWIPE_FACTOR=1.4/FADE_MS=800）在 EdgeGesture.mjs 顶部可调。
 - **部署状态（12-01 24:1x）**：342b749 已上线——`/api/version`=342b749、`/api/status` 200（黑边手势随本包上线，待用户 APK 真机手感反馈）。
+
+---
+
+## §238 mod 系统第一期：可开关内容包（2026-12-01，用户提出「结构类似 gamedata、支持新图像资源、尽量少改现有代码」，并点名参考 jootm2-ddtl 的 PNG 图集方案）
+
+- **目录与开关**：`mods/mods.json` `{"enabled": ["<id>", …]}`（顺序=加载顺序，重启生效，本期无热切换）；`mods/<id>/mod.json`（图库声明 + 外观表）；`mods/<id>/gamedata/` 与仓库 gamedata 同构（只放新增行）；`mods/<id>/Data/` PNG 图集 + JSON 帧表。`mods/*` 已 gitignore（示例 mod 用 `node scripts/make_sample_mod.mjs` 重新生成，需要 ddtl worktree 的 sharp）。
+- **新模块 `pyserver/mods.py`**：`ModSet.load()`（非法/缺失 id 跳过、`../` 穿越被 `[A-Za-z0-9_-]{1,40}` 拦下）、`Mod.version()`（Data + Map 目录内容指纹，拼进 URL 的 `?v=`，**不并入全局 asset-version**——那个一变客户端清空全部 WIL 持久缓存）、`layered_csv`（同主键行在首次出现位置用最后一次的值替换）。config 新增 `mods_root` / `mods` 字段（`--mods` CLI 可覆盖）。
+- **服务端分层（改动每个 1~3 行）**：CSV 三表 `db.py _import_csv`（实测 300→303 items、208→210 monsters）；MapInfo/MonGen/MiniMap `gamedata.py parse_*`（标题/标志后层覆盖、门与刷怪累加）；`.map` 解析 `map_file_path/read_map/scan_available_maps/map_size`（mod 目录优先、本体垫底，_MAP_FILE_CACHE 的 key 加了 mods 维度）；MonItems `load_drop_tables`（同名文件后启用覆盖：242→244）；NPC 登记 `load_npc_spawns`（207→208）；NPC 脚本 `npc_script.load_script`（多带 `sub` 参数在 mod 的同名 Envir 子目录里先找——**mod 的 name.txt 优先于本体 name-map.txt** 是有意的：本体 xxx-0.txt 是按图分版本，mod 全图通用版应顶掉）。QuestDiary #CALL 子脚本未分层（mod NPC 用 #CALL 会找不到 mod 自己的子脚本，二期再补）。
+- **资源索引**：`generate_resources_index(root, mods)` 把 mod 图集并进 resources.json——新 key 条目 `{"a": "mods/<id>/Data/x.json?v=<指纹>"}`；续接原版库另带 `"from": <起点>` 与本体的 `x`/`l`（前端 `getTexture(i)`：`i<from` 交给内部 WIL，`>=from` 查图集第 `i-from` 帧，调用点零改动）。mod 地图并进 `maps`。外观表 `looks: {monsters: {appr: {lib, offset}}, npcs: …}`。`gen_pack_manifest.py`/`warm_cf_cache.py` 用 `entry.get("x")`/字符串递归读索引，mod 条目不炸它们（未逐脚本验证，待下次打包时确认）。
+- **图像层**：新增 `frontend/gfx/atlas.mjs`（AtlasLib，移植 ddtl-legend 同名文件 **MIT, Copyright (c) 2026 林星 (linxing)**，保留声明注释）：`getTexture` 返回值与 WIL 同构 `{canvas,px,py,width,height}`；补齐 ddtl 没有的 `loadIndex/prefetch/indexLoaded/imageCount`（boot 预热③、mapPreload、诊断面板会调）与 `lastError`（不逐帧打日志）；画布用 `wil.mjs` 新导出的 `createCanvas`（**HTML canvas**——ddtl 用 OffscreenCanvas 优先，与 PlayScene `_libUrl`→`toDataURL` 链路冲突，wil.mjs §注释有教训）；PNG 加载走 `createImageBitmap`。`Images.mjs getLib` 按 `urls.atlas` 分支（续接库先建 WIL 垫底）。
+- **号段（用户授权自定）**：怪物 Appr≥1000（现有最大 903 沙巴克城墙）、NPC Appr≥200（现有最大 45）、物品 Looks≥10000。`actorData.mjs` 的 `getMonImgLib/getMonOffset/getNpcOffset` 先查 `resource.mjs modLooks()`（resources.json 的 looks），原版号不受影响（实测 appr900→effect、appr19→mon2、NPC appr10 offset=600）。
+- **静态路由**：`/resources/mods/<id>/...` → `mods_root/<id>/...`（net.py 复用 `_serve_file`，穿越防护同源；实测 200/404/穿越全对）。mod 的 .png/.json 命中既有 immutable/短缓存分档。
+- **实测（8091 活服 + Playwright，`data/mod_e2e_probe.py` 16/16 PASS，截图 data/mod-*.png）**：图集真像素解码、续接库双向（10000 出 mod 图、117 木剑走 WIL）、号段注入与原版不受影响、`_libUrl` toDataURL、进游戏后场景里见 mod NPC 药师·老林（appr200）与角兽群（appr1000，25/25 血条正常渲染）、GM @制造 三种 mod 药进背包且粉红图标出格子（续接图库在真实背包 UI 生效）。**关 mod 回归**：`{}` 后索引回 58 库无 looks、CSV 300/208、掉落 242、NPC 207，全量消息回归失败项与开 mod 时逐条相同（基线既有：技能修炼 3 条 + 未覆盖 afk/onlineList/queryUserState/tokenLogin，非本分支引入）。
+- **离线回归**：`test_pyserver.py` 新增 `[9] mod 系统` 21 断言（分层/覆盖/指纹/穿越/索引合并），全量 **149 PASS / 0 FAIL**；`test_tick_systems.py` 189 PASS / 1 FAIL（「MonItems 尾随空格」为基线既有，stash 对照确认，与本分支无关）。
+- **遗留（二期候选）**：mod 自带动作表（现在必须套 MA14/MA50 等，每怪 440 帧）；QuestDiary 分层；运行期热开关；mod 美术版权与入库策略（当前 mods/ 不入 git）；关 mod 后玩家背包遗留 mod 物品的表现未测（模板查不到时的行为沿既有路径）；`gen_pack_manifest`/`warm_cf_cache` 对 mod 条目的处理未逐脚本验证。
+- **未部署**（仅本地分支 feat/mod-system）；mods/ 目录不在镜像内——**部署时 mods/ 与 resources/ 同待遇，需 scp 或另行挂载**（部署机制二期定）。

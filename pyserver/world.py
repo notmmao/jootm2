@@ -1456,21 +1456,21 @@ class GameWorld(WorldExtra):
 
         sp = parse_start_point(config.envir_dir / "StartPoint.txt")
         self.start_x, self.start_y = sp.x, sp.y
-        self.default_map = GameMap(read_map(sp.map_id, config.map_dir))
+        self.default_map = GameMap(read_map(sp.map_id, config.map_dir, config.mods))
         self.maps[self.default_map.name] = self.default_map
         # 全部出生点登记（原版 CheckHomePos 用：走到出生点 ±50 格内即搬家，
         # 回城卷/死亡回城回的就是这个动态家点；ObjBase.pas:13103-13121）
         self.start_points = parse_start_points(config.envir_dir / "StartPoint.txt")
         self._home_check: dict[int, int] = {}   # player_id -> 上次检查时刻
 
-        self.available_maps = scan_available_maps(config.map_dir)
+        self.available_maps = scan_available_maps(config.map_dir, config.mods)
         # 磁盘文件名大小写不统一（d710.map / D701.map），MapInfo.txt 里的
         # gate id 也不统一（D710 / D701）。Windows 文件系统不敏感所以一直
         # 没暴露，Linux 部署会整条门被丢弃（石墓 D710、地牢 D601 等）。
         # 存在性判断一律走小写集合；gate / map 的 id 本身保留 MapInfo 原始
         # 大小写，因为 map_titles / map_flags / mini_index 的 key 就是它。
         self._available_lower = {m.lower() for m in self.available_maps}
-        info: MapInfo = parse_map_info(config.envir_dir / "MapInfo.txt")
+        info: MapInfo = parse_map_info(config.envir_dir / "MapInfo.txt", config.mods)
         self.map_titles = info.titles
         self.map_flags = info.flags          # DARK / DAY / MINE 等地图标志
         # 与 Java 一致：两端都没有 .map 文件的连接不生效。
@@ -1492,7 +1492,7 @@ class GameWorld(WorldExtra):
         for _gs in self.gates_by_src.values():
             for _g in _gs:
                 if _g.dst_map not in self.cave_maps:
-                    _s = map_size(_g.dst_map, config.map_dir)
+                    _s = map_size(_g.dst_map, config.map_dir, config.mods)
                     if _s and max(_s) >= 100:
                         self.cave_maps.add(_g.dst_map)
         # 洞穴系列必经大厅（石墓入口 / 祖玛大殿）显式纳入，见 BIGMAP_EXTRA_ENTRIES 注释。
@@ -1501,9 +1501,10 @@ class GameWorld(WorldExtra):
             if _mid.lower() in self._available_lower:
                 self.cave_maps.add(_mid)
 
-        self.map_mini_index = parse_mini_map(config.envir_dir / "MiniMap.txt")
+        self.map_mini_index = parse_mini_map(config.envir_dir / "MiniMap.txt", config.mods)
         print(f"[world] loaded {len(self.map_mini_index)} minimap entries")
-        self.mon_gen_entries: list[MonGen] = parse_mon_gen(config.envir_dir / "MonGen.txt")
+        self.mon_gen_entries: list[MonGen] = parse_mon_gen(
+            config.envir_dir / "MonGen.txt", config.mods)
         self.notice_lines = parse_notice(config.notice_file)
         self.spawn_monsters(self.default_map)
         self.init_extra()
@@ -1878,7 +1879,7 @@ class GameWorld(WorldExtra):
             return self.maps[name]
         if name.lower() not in self._available_lower:
             return None
-        game_map = GameMap(read_map(name, self.config.map_dir))
+        game_map = GameMap(read_map(name, self.config.map_dir, self.config.mods))
         self.maps[name] = game_map
         self.spawn_monsters(game_map)
         return game_map

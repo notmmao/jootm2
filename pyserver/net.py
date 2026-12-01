@@ -593,6 +593,11 @@ class Server:
                                       "Cache-Control": "no-cache"},
                                 head_only=req.method == "HEAD")
         if _is_under(req.path, self.config.resources_prefix):
+            # mod 的图集与地图挂在 /resources/mods/ 下（前端与预热脚本按同一前缀取），
+            # 实际文件在 mods_root/<id>/。
+            mods_prefix = self.config.resources_prefix + "/mods"
+            if _is_under(req.path, mods_prefix):
+                return self._serve_file(req, req.path, self.config.mods_root, mods_prefix, "")
             return self._serve_file(req, req.path, self.config.resources_root,
                                     self.config.resources_prefix, "resources.json")
         if _is_under(req.path, self.config.website_prefix):

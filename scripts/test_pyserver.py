@@ -636,6 +636,118 @@ def test_shop_goods() -> None:
           f"price={h._sell_price(npc, tw, it_worn)}")
 
 
+def test_mods() -> None:
+    print("\n[9] mod 系统（分层加载 / 外观表 / 资源索引）")
+    from pyserver.gamedata import map_file_path, scan_available_maps
+    from pyserver.mods import ModSet, layered_csv
+    from pyserver.npc_script import load_script
+    from pyserver.world_extra import load_drop_tables, load_npc_spawns
+
+    def write(path: Path, text: str) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        check("没有 mods.json = 空集", ModSet.load(root).mods == ())
+        envir = root / "gamedata" / "Mir200" / "Envir"
+        db = root / "gamedata" / "mud2" / "DB"
+        maps = root / "gamedata" / "Mir200" / "Map"
+        write(envir / "MonGen.txt", "0 300 300 鸡 10 5\n")
+        write(envir / "MapInfo.txt", "[0 比奇省] SAFE\n0 1,1 -> 3 2,2\n")
+        write(envir / "MiniMap.txt", "0\t1\n")
+        write(envir / "MerChant.txt", '"老脚本" 0 300 300 老商人 3 10\n')
+        write(envir / "MonItems" / "鸡.txt", "1/1 木剑 1\n")
+        write(envir / "Market_Def" / "老脚本-0.txt", "[goods]\n木剑 100 0\n")
+        write(db / "StdItems.csv", "Idx,Name\n1,木剑\n2,布衣\n")
+        maps.mkdir(parents=True)
+        (maps / "0.map").write_bytes(b"m")
+        res = root / "res"
+        for name in ("Data", "Map", "Wav"):
+            (res / name).mkdir(parents=True)
+        (res / "Map" / "0.map").write_bytes(b"m")
+        (res / "Data" / "hum.wix").write_bytes(b"x" * 48)
+        (res / "Data" / "hum.wil").write_bytes(b"x" * 1080)
+        (res / "Data" / "items.wix").write_bytes(b"x" * 48)
+        (res / "Data" / "items.wil").write_bytes(b"x" * 1080)
+
+        def mod_dir(mid: str) -> Path:
+            d = root / "mods" / mid
+            (d / "Data").mkdir(parents=True)
+            return d
+
+        a, b = mod_dir("a"), mod_dir("b")
+        write(a / "mod.json", json.dumps({
+            "id": "a", "images": {"mon_x": {"a": "Data/mon.json"},
+                                  "items": {"a": "Data/items.json", "from": 10000}},
+            "monsters": {"1000": {"lib": "mon_x", "offset": 0}, "坏": {"lib": 1}},
+        }))
+        write(a / "Data" / "mon.json", '{"image":"mon.png","frames":{}}')
+        write(b / "mod.json", json.dumps({"id": "b", "npcs": {"200": {"lib": "npc_x", "offset": 0}}}))
+        write(a / "gamedata" / "Mir200" / "Envir" / "MonGen.txt", "0 310 310 雪狼A 3 2\n")
+        write(b / "gamedata" / "Mir200" / "Envir" / "MonGen.txt", "0 320 320 雪狼B 3 2\n")
+        write(b / "gamedata" / "Mir200" / "Envir" / "MapInfo.txt",
+              "[0 比奇省(改)]\n[ZZ 新图]\nZZ 1,1 -> 0 2,2\n")
+        write(b / "gamedata" / "Mir200" / "Envir" / "MiniMap.txt", "ZZ\t9\n")
+        (b / "gamedata" / "Mir200" / "Map").mkdir(parents=True)
+        (b / "gamedata" / "Mir200" / "Map" / "ZZ.map").write_bytes(b"z")
+        write(a / "gamedata" / "Mir200" / "Envir" / "MonItems" / "鸡.txt", "1/1 A的物品 1\n")
+        write(b / "gamedata" / "Mir200" / "Envir" / "MonItems" / "鸡.txt", "1/1 B的物品 1\n")
+        write(a / "gamedata" / "Mir200" / "Envir" / "Market_Def" / "老脚本.txt", "[goods]\n新药 100 0\n")
+        write(b / "gamedata" / "Mir200" / "Envir" / "MerChant.txt", '"新脚本" 0 300 305 新商人 3 200\n')
+        write(a / "gamedata" / "mud2" / "DB" / "StdItems.csv", "Idx,Name\n1,木剑(改)\n90001,新药\n")
+        write(root / "mods" / "mods.json", json.dumps({"enabled": ["a", "b", "ghost", "../evil"]}))
+
+        ms = ModSet.load(root / "mods")
+        check("启用两个 mod，缺失 / 非法 id 跳过", [m.id for m in ms.mods] == ["a", "b"],
+              str([m.id for m in ms.mods]))
+        mon_gen = parse_mon_gen(envir / "MonGen.txt", ms)
+        check("MonGen 分层追加", [e.monster_name for e in mon_gen] == ["鸡", "雪狼A", "雪狼B"])
+        check("不传 mods = 只有本体", len(parse_mon_gen(envir / "MonGen.txt")) == 1)
+        info = parse_map_info(envir / "MapInfo.txt", ms)
+        check("MapInfo 标题后层覆盖、门累加",
+              info.titles == {"0": "比奇省(改)", "ZZ": "新图"} and len(info.gates) == 2
+              and info.flags == {"0": {"SAFE"}},
+              f"titles={info.titles} gates={len(info.gates)}")
+        check("MiniMap 合并", parse_mini_map(envir / "MiniMap.txt", ms) == {"0": 1, "ZZ": 9})
+        base_csv = db / "StdItems.csv"
+        rows = layered_csv(base_csv, ms.db_layers(base_csv))
+        check("CSV 分层：mod 行追加、同 Idx 覆盖本体", rows == [["1", "木剑(改)"], ["2", "布衣"], ["90001", "新药"]],
+              str(rows))
+        check("掉落表：后启用的 mod 覆盖同名文件", load_drop_tables(envir, ms)["鸡"][0].item_name == "B的物品")
+        spawns = load_npc_spawns(envir, ms)
+        check("NPC 登记分层", [s["name"] for s in spawns] == ["老商人", "新商人"]
+              and spawns[1]["appr"] == 200, str([s["name"] for s in spawns]))
+        script = load_script(envir / "Market_Def", "老脚本", "0", ms, "Market_Def")
+        check("NPC 脚本：mod 的 name.txt 优先于本体的 name-map.txt",
+              script is not None and script.goods_rows()[0][0] == "新药")
+        check("mod 地图可解析、本体地图仍在",
+              map_file_path("ZZ", maps, ms) == b / "gamedata" / "Mir200" / "Map" / "ZZ.map"
+              and map_file_path("0", maps, ms) == maps / "0.map"
+              and scan_available_maps(maps, ms) == {"0", "ZZ"})
+
+        idx = generate_resources_index(res, ms)
+        a_mod = ms.mods[0]
+        v = a_mod.version()
+        check("图集条目带 mod 路径与指纹", idx["images"]["mon_x"] == {"a": f"mods/a/Data/mon.json?v={v}"},
+              str(idx["images"].get("mon_x")))
+        check("续接条目带 from 与本体 WIL",
+              idx["images"]["items"] == {"a": f"mods/a/Data/items.json?v={v}", "from": 10000,
+                                         "x": "Data/items.wix", "l": "Data/items.wil"},
+              str(idx["images"].get("items")))
+        check("外观表并入索引（坏条目丢弃）",
+              idx["looks"] == {"monsters": {"1000": {"lib": "mon_x", "offset": 0}},
+                               "npcs": {"200": {"lib": "npc_x", "offset": 0}}})
+        check("mod 地图并入索引", idx["maps"]["zz"].startswith("mods/b/gamedata/Mir200/Map/ZZ.map?v=")
+              and idx["maps"]["0"] == "Map/0.map")
+        write(a / "Data" / "mon.json", '{"image":"mon.png","frames":{"0":[0,0,1,1,0,0]}}')
+        check("图集内容变化 → 指纹变化", a_mod.version() != v)
+        plain = generate_resources_index(res)
+        check("不传 mods = 索引与原先一致（无 mod 条目 / 外观表）",
+              "looks" not in plain and set(plain["images"]) == {"hum", "items"}
+              and all(set(e) == {"x", "l"} for e in plain["images"].values()))
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description="pyserver 离线自检")
     ap.add_argument("--live", type=int, metavar="PORT", help="额外探测运行中的服务端端口")
@@ -652,6 +764,7 @@ def main() -> int:
     test_http_ws_helpers()
     test_misc()
     test_shop_goods()
+    test_mods()
     if a.live:
         test_live(a.live)
     print("\n" + "=" * 64)

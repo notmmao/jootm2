@@ -32,6 +32,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--gamedata", help="gamedata 根目录")
     ap.add_argument("--web", dest="web", help="frontend 根目录")
     ap.add_argument("--resources", help="客户端资源根目录（Data/Map/Wav）")
+    ap.add_argument("--mods", dest="mods", help="mod 根目录（默认 mods/，开关见其中 mods.json）")
     ap.add_argument("--website", help="数据库静态站点根目录（默认 data/website，挂载在 /site）")
     ap.add_argument("--website-redirect", dest="website_redirect",
                     help="/site 跳转目标（默认 list2；传空字符串则本地静态服务）")
@@ -52,9 +53,9 @@ async def amain(args: argparse.Namespace) -> int:
         cfg = replace(cfg, tick_ms=max(10, args.tick_ms))
 
     db = Database(cfg.db_file)
-    db.seed_game_data(cfg.mud2_dir)
+    db.seed_game_data(cfg.mud2_dir, cfg.mods)
     if not args.no_resource_index:
-        generate_resources_index(cfg.resources_root)
+        generate_resources_index(cfg.resources_root, cfg.mods)
     service = GameService(cfg, db)
     # 离线修炼重启续挂（docs/OFFLINE-AFK-PLAN.md §3.2）：启动时拉起所有
     # status=running 的会话，并补偿 afk.restartBonusMinutes 分钟。

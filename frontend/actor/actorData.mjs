@@ -3,6 +3,9 @@
 //   - HA（人类动作表）、MA9~MA52（怪物/NPC 动作表）
 //   - RaceByPM / GetMonImg / GetOffset / GetNpcOffset
 // 图库 key 与 resources.json 的小写 base name 对应：hum/hair/weapon/mon1~mon21/npc。
+// mod 外观（mod.json 的 monsters/npcs 表）优先于下面的原版公式。
+
+import { modLooks } from '../gfx/resource.mjs';
 
 const HUMANFRAME = 600;       // 每个人物外观占 600 帧
 const MERCHANTFRAME = 60;     // 每个 NPC 外观占 60 帧（GetNpcOffset）
@@ -302,8 +305,10 @@ export function npcAction(appr) {
     return MA.MA50;
 }
 
-/** GetMonImg：appr → 图库 key（mon1~mon21 / effect）。 */
+/** GetMonImg：appr → 图库 key（mon1~mon21 / effect）；mod 外观优先。 */
 export function getMonImgLib(appr) {
+    const look = modLooks()?.monsters?.[appr];
+    if (look) return look.lib;
     const n = Math.floor(appr / 10);
     if (n === 0) return 'mon1';
     if (n >= 1 && n <= 20) return 'mon' + (n + 1);
@@ -311,8 +316,10 @@ export function getMonImgLib(appr) {
     return 'mon1';   // 默认
 }
 
-/** GetOffset：appr → 帧偏移。 */
+/** GetOffset：appr → 帧偏移；mod 外观优先。 */
 export function getMonOffset(appr) {
+    const look = modLooks()?.monsters?.[appr];
+    if (look) return look.offset;
     const nrace = Math.floor(appr / 10);
     const npos = appr % 10;
     switch (nrace) {
@@ -369,6 +376,8 @@ const NPC_PLACEHOLDER_APPR = new Set([
 
 /** GetNpcOffset：appr → NPC 帧偏移；占位图 appr 回退到默认外观（appr=0）。 */
 export function getNpcOffset(appr) {
+    const look = modLooks()?.npcs?.[appr];
+    if (look) return look.offset;
     if (NPC_PLACEHOLDER_APPR.has(appr)) appr = 0;
     if (appr >= 0 && appr <= 22) return MERCHANTFRAME * appr;
     if (appr === 23) return 1380;
