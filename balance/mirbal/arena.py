@@ -144,6 +144,7 @@ def _ensure_summon(srv, w, p, gm):
             now = clock.advance_ms(100)
             try:
                 w.tick(now)
+                srv._tick_pending_player_magic(now)   # 玩家弹道魔法飞行队列（§232 留案①）
             except Exception as e:
                 _note_error(e, "召唤")
 
@@ -214,6 +215,7 @@ def run_combo(tree, job, level, tier, monsters, fights=10, seed=1):
                     try:
                         w.tick(now)
                         srv.autopilot.tick(now)
+                        srv._tick_pending_player_magic(now)   # 玩家弹道魔法飞行队列（§232 留案①）
                     except Exception as e:      # 服务端异常：记录并继续（见 SERVER_ERRORS）
                         _note_error(e, mt.name)
                     if not p.alive or getattr(p, "dead", False):
