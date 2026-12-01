@@ -119,7 +119,11 @@ function ensureLayer() {
         + '<div id="boot-line"><span id="boot-status">正在载入…</span>'
         + '<span id="boot-pct">0%</span></div>'
         + '<div id="boot-tip">首次加载需下载客户端素材，之后自动使用本地缓存</div>';
-    document.body.appendChild(root);
+    // 原生层是 #stage 的子元素（index.html :144），随舞台 transform:scale(k)
+    // 缩放；重建层必须挂回同一父节点，否则手机上（k≈0.5）800×600 会以原始
+    // 尺寸直接渲染，进度条「突然变大」。stage 不存在时才退回 body。
+    const host = document.getElementById('stage') || document.body;
+    host.appendChild(root);
     return root;
 }
 

@@ -494,3 +494,10 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **实测（8093 活服 + data/_t_hosted_loot/probe.py 真 asyncio tick+WS，LEGACY=1 桩做改前基线）**：场景 A 改前 16s 内 2 格金币/物品全程未捡直冲 11 格怪（首伤 t=2.86）→ 改后 t<0.8s 双收（gold 0→140）再接敌（首伤 t=3.54，拾取 0.0 < 接敌 3.54）；场景 B 8 格金币+怪贴身仍先打（#11 保留）；场景 C 60s 长窗零震荡零方向翻转。金币与物品同池（world_extra.py:672 ground_items，GroundItem.gold>0 即金币堆）——「分池」系误区，两者都在拾取决策视野内。
 - **回归（宿主复跑）**：test_autopilot 66/0、test_hosted_fixes 14/0、unbind 23/0、taoist 28/0、afk 53/0、pyserver 132/0、kite 5/0、flee 8/0。
 - **注意**：OfflinePilot 继承同一入口，离线修炼同步获得 ≤3 格近掉落豁免（一致性收益）。权衡点：怪 ≤2 格豁免失效（转身必吃背身刀）——嫌保守改 CLOSE_FIGHT_DIST 一常量。遗留：法师 KITE 状态与豁免的联动未做（等夜间实测反馈）；托管对真人威胁仍不感知（§229 遗留⑤）。
+
+## §236 修 sceneGate 重建层挂错父节点：手机上进度条「突然变大」（2026-12-01，用户手机实测反馈）
+- **根因**：原生 #boot-layer 是 #stage 子元素（index.html:144），随舞台 `transform:scale(k)` 缩放；§233 的 `ensureLayer()` 却 `document.body.appendChild` 挂到 body——手机竖屏 k≈0.5（390px 宽），重建的 800×600 层以原始尺寸渲染，进度条视觉放大一倍且溢出屏幕。桌面端 k≈1 不可见，故 Playwright 桌面两态没抓到。
+- **修法**：boot.mjs ensureLayer 改挂 `#stage`（不存在才退回 body），一行级改动。
+- **验证（移动视口 390×844 + dpr2 + is_mobile）**：抢跑时序（趁预热未完进图 + NoticeScene 回 `noticeOk`）观测到门禁层 `parent='stage'`、layerW=400.0 == stageW=400.0（=800×0.5，修复前会是 800）；B 原探针 A-new 复跑 PASS（6.28s done 放行，行为不回归）。探针 data/_t_gate_parent_probe.py。
+- **取证插曲**：门禁 localhost 不弹的两类假象——①后台预热把进图资源全暖完（进图 fetch 增量 <3 按设计不弹）；②新号进图先落 NoticeScene，需回 noticeOk 才进 PlayScene（B 探针 :89-90 有处理，复用时别漏）。
+- **状态**：[渲染] 提交；随下次部署上线（当前线上 af3ce8a 未含此修复）。
