@@ -486,3 +486,4 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **实测**：进程内基线（seed 20261201）改前 0137 击杀 pk=100/body_luck 6000→5940/地面+17/挂灰名 → 改后全 0、bag 60/60、出普通图对照恢复 +100/34 掉落；活服 8091 双 WS 15/15（近战/火球/0139 大厅三链路零提示零掉落，DB character_pk 时序旁证竞技场阶段仅 2 分钟衰减不加值）。
 - **回归（宿主复跑）**：test_pyserver 132/0、test_all_messages 115/3(预存)+10/0+8/0+魔法PvP 40/0（普通图 pk 断言不受影响）、test_death_drop 20/9=预存持平、tick 189/1 预存、kite 5/0、flee 8/0、hosted 14/0。
 - **遗留**：①FIGHT3 的 m_nFightZoneDieCount 计数/行会争夺（CmdStartContest ObjBase.pas:11226+、Guild.pas:771-797）本服未实装（0137 用 FIGHT 不涉及）；②SETMAPMODE 动态改标志（ObjNpc.pas:9598）未做；③SetPKFlag 一次性旗+RefNameColor 即时重发、灰名豁免不即时广播 nameColor（既有简化）；④原版发行包无 Envir/MapInfo 样例，0137 标志为引擎 token 解析+Java 基线 HANDOFF.md:525 旁证；⑤world_extra.py:1005 注释残留另一修订版行号 :2715/2717，留注释勘正轮。
+- **部署状态（12-01 20:4x）**：af3ce8a 已上线阿里云——`/api/version`=af3ce8a、`/api/status` 200；本批七提交（§233 五项 + §234 两项）整包随镜像走，无 scp 项、无 wiki 改动（本批未动 gen_website）。deploy_image.sh 末尾又现 exit 23 瞬时写失败，独立 curl 复核通过。
