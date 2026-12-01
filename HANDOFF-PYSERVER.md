@@ -487,3 +487,10 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **回归（宿主复跑）**：test_pyserver 132/0、test_all_messages 115/3(预存)+10/0+8/0+魔法PvP 40/0（普通图 pk 断言不受影响）、test_death_drop 20/9=预存持平、tick 189/1 预存、kite 5/0、flee 8/0、hosted 14/0。
 - **遗留**：①FIGHT3 的 m_nFightZoneDieCount 计数/行会争夺（CmdStartContest ObjBase.pas:11226+、Guild.pas:771-797）本服未实装（0137 用 FIGHT 不涉及）；②SETMAPMODE 动态改标志（ObjNpc.pas:9598）未做；③SetPKFlag 一次性旗+RefNameColor 即时重发、灰名豁免不即时广播 nameColor（既有简化）；④原版发行包无 Envir/MapInfo 样例，0137 标志为引擎 token 解析+Java 基线 HANDOFF.md:525 旁证；⑤world_extra.py:1005 注释残留另一修订版行号 :2715/2717，留注释勘正轮。
 - **部署状态（12-01 20:4x）**：af3ce8a 已上线阿里云——`/api/version`=af3ce8a、`/api/status` 200；本批七提交（§233 五项 + §234 两项）整包随镜像走，无 scp 项、无 wiki 改动（本批未动 gen_website）。deploy_image.sh 末尾又现 exit 23 瞬时写失败，独立 curl 复核通过。
+
+## §235 托管近掉落豁免：脚下/≤3 格掉落先捡再打（2026-12-01，用户反馈「金币离我 2 格也是优先打 10 格外的怪，不合理」）
+- **根因**：§229 #11「杀怪优先」把拾取冻结实现成了「视野（均衡档 sight=12）内任何一只可打的怪一律冻结主动拾取」（autopilot.py 旧 :1888 `loot = None if _nearby_threat(...) else _choose_loot(...)`），与掉落距离无关——2 格金币被 10 格外怪压制。用户不否定杀怪优先本身，否定的是近距离掉落也被压制。
+- **修正（唯一改动文件 autopilot.py +63/-2，不回退 #11 杀怪优先/KITE 跑步/#12 解捆/#8 取消托管）**：新增 `LOOT_NEAR_DIST=3`（≈跑两步走一步全程 <2.5s）与 `CLOSE_FIGHT_DIST=2`（与 KITE_TRIGGER_DIST 同口径）；`_fight` 闸门改三分支——有威胁且最近怪 >2 格 → `_near_loot` 豁免（≤3 格掉落先捡再打，过滤/评分与 `_choose_loot` 完全一致，d=0 归 `_pickup` 不占移动权防转身）；怪 ≤2 格（`_close_combat`）或无掉落 → 维持怪优先。脚下拾取本就正常（_tick_combat 先于 _fight 无条件跑），未动。
+- **实测（8093 活服 + data/_t_hosted_loot/probe.py 真 asyncio tick+WS，LEGACY=1 桩做改前基线）**：场景 A 改前 16s 内 2 格金币/物品全程未捡直冲 11 格怪（首伤 t=2.86）→ 改后 t<0.8s 双收（gold 0→140）再接敌（首伤 t=3.54，拾取 0.0 < 接敌 3.54）；场景 B 8 格金币+怪贴身仍先打（#11 保留）；场景 C 60s 长窗零震荡零方向翻转。金币与物品同池（world_extra.py:672 ground_items，GroundItem.gold>0 即金币堆）——「分池」系误区，两者都在拾取决策视野内。
+- **回归（宿主复跑）**：test_autopilot 66/0、test_hosted_fixes 14/0、unbind 23/0、taoist 28/0、afk 53/0、pyserver 132/0、kite 5/0、flee 8/0。
+- **注意**：OfflinePilot 继承同一入口，离线修炼同步获得 ≤3 格近掉落豁免（一致性收益）。权衡点：怪 ≤2 格豁免失效（转身必吃背身刀）——嫌保守改 CLOSE_FIGHT_DIST 一常量。遗留：法师 KITE 状态与豁免的联动未做（等夜间实测反馈）；托管对真人威胁仍不感知（§229 遗留⑤）。

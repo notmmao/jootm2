@@ -81,6 +81,13 @@ PATH_PLAN_TOTAL_NODES = 300000  # 单次规划总节点上限（超大图兜底�
 _DELTAS = tuple(direction_delta(d) for d in range(8))
 _INF = 1 << 30
 LOOT_LOCK_MS = 8000             # 拾取目标锁定时长，避免多件掉落间来回抖动
+# 近处掉落豁免（用户 2026-12-01：怪在 10 格外、金币在 2 格也不捡）：杀怪优先
+# 闸门生效时，≤3 格的掉落（不含脚下格，脚下归 _pickup 顺手捡）仍先捡再去打。
+# 3 格 ≈ 跑两步走一步，全程 <2.5s，代价可控；再远就维持 #11 的「先清怪」。
+LOOT_NEAR_DIST = 3
+# 敌对怪逼近到近战位（≤2，与 KITE_TRIGGER_DIST 同口径）时豁免失效——
+# 战斗中转身捡东西会断出手、还会被打背身震荡，此刻一律打怪优先。
+CLOSE_FIGHT_DIST = 2
 BUTCH_LOCK_MS = 15_000          # 挖肉尸体锁定（一只动物要挖 3~10 次 × 600ms）
 BUTCH_INTERVAL_MS = 700         # 挖肉动作节奏（服务端校验 600ms，留余量防无效连点）
 UNREACHABLE_MS = 10_000         # 不可达目标黑名单时长（怪会移动，不能永久拉黑）
@@ -1281,7 +1288,8 @@ class AutoPilot:
 
         拾取分两层：脚下物品的顺手捡（``_pickup``，不占移动权）与主动
         走向掉落物（``_fight`` 里的 loot 锁）；后者在视野内有贴身/可打
-        怪时被 ``_nearby_threat`` 冻结——杀怪优先（用户 2026-11-30 #11）。
+        怪时被 ``_nearby_threat`` 冻结——杀怪优先（用户 2026-11-30 #11），
+        但 ≤3 格的近处掉落豁免（用户 2026-12-01；怪逼近近战位则豁免失效）。
 
         独立成方法是为了让离线代理（OfflinePilot）能在补给状态下替换
         _fight 段，同时完整复用装备维护与生存逻辑。
@@ -1885,7 +1893,15 @@ class AutoPilot:
 
         # 杀怪优先（用户 2026-11-30 #11）：视野内有贴身/能打的怪时冻结
         # 主动拾取（不设/不续 loot 锁），先清怪；清完后拾取自然恢复。
-        loot = None if self._nearby_threat(w, p, cfg, now) else self._choose_loot(w, p, cfg, now)
+        # 例外（用户 2026-12-01）：怪还远、掉落就在 ≤3 格内时先顺路捡——
+        # 但怪已逼近到近战位（_close_combat）则豁免失效，绝不中断战斗。
+        threat = self._nearby_threat(w, p, cfg, now)
+        loot = None
+        if threat:
+            if not self._close_combat(w, p, now):
+                loot = self._near_loot(w, p, cfg, now)
+        else:
+            loot = self._choose_loot(w, p, cfg, now)
         if loot is not None:
             d = max(abs(p.x - loot.x), abs(p.y - loot.y))
             if d == 0:                       # 同格才能捡（原版 GetItem 自身坐标）
@@ -2012,6 +2028,51 @@ class AutoPilot:
                 continue
             return True
         return False
+
+    def _close_combat(self, w, p, now: int) -> bool:
+        """敌对活怪是否已逼近到近战位 —— 决定近处掉落豁免是否失效。
+
+        口径与 ``_nearby_threat`` 一致（活怪、非召唤物），但只看
+        ``CLOSE_FIGHT_DIST`` 半径：这个距离内怪已经能打到我（走一步即贴身），
+        转身捡东西等于中断出手 + 被打背身，所以战斗优先。怪还在远处
+        逼近（>2 格）时不构成豁免失效——正是用户 2026-12-01 反馈的
+        「怪 10 格、金币 2 格也不捡」场景。
+        """
+        for a in w.nearby(p.map, p.x, p.y, CLOSE_FIGHT_DIST):
+            if isinstance(a, Monster) and a.alive and a.master_id < 0:
+                return True
+        return False
+
+    def _near_loot(self, w, p, cfg, now: int):
+        """杀怪优先闸门生效时豁免选出的近处掉落：≤LOOT_NEAR_DIST（不含脚下）。
+
+        过滤口径与 ``_choose_loot`` 完全一致（值得捡 / 归属 / 背包位 /
+        落点未被活物占 / 未被拉黑），评分同式；不设 8s 拾取锁——3 格目标
+        全程不过几步，锁抖动在这个尺度没有意义，且捡完转打怪、清完怪后
+        远处拾取自然回到 ``_choose_loot`` 的锁定轨道。脚下格（d=0）留给
+        ``_pickup`` 顺手捡（不占移动权，不构成转身），不从这里走。
+        """
+        best, best_score = None, -1.0
+        for gi in w.ground_items.values():
+            if gi.map is not p.map or not _want_pickup(w, gi, cfg):
+                continue
+            if not w._can_pick_owner(p, gi):
+                continue
+            if self.unreachable.get(gi.id, 0) > now:
+                continue
+            d = max(abs(p.x - gi.x), abs(p.y - gi.y))
+            if d < 1 or d > LOOT_NEAR_DIST:
+                continue
+            if not gi.is_gold() and len(p.bag) >= BAG_SIZE:
+                continue
+            if _tile_blocked_by_other(p, gi.x, gi.y):
+                continue
+            t = None if gi.is_gold() else _template(w, gi.item)
+            value = 80 if gi.is_gold() else max(1, t.price if t else 1)
+            score = value / (1.0 + d * 0.7)
+            if score > best_score:
+                best, best_score = gi, score
+        return best
 
     def _butch_corpses(self, srv, w, p, cfg, now: int) -> bool:
         """空档期挖肉。返回 True = 本 tick 已被挖肉占用（走位或出刀）。
