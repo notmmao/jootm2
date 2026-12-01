@@ -18,7 +18,8 @@ import { assetCache } from '../gfx/assetCache.mjs';
 import { SCREEN_WIDTH, MAPSURFACEHEIGHT } from './config.mjs';
 
 // TFrmDlg 底板与常驻控件（PlayScene._libUrl('prguse', idx) 直接用 idx 作帧号）
-const HUD_FRAMES = {
+// 导出给 PlayScene 的进场资源门禁复用（core/boot.mjs sceneGate），单一事实源。
+export const HUD_FRAMES = {
     prguse: [
         1,                                  // DBottom 800×251 底板
         4, 5, 6, 7,                        // 血/魔球、经验/负重条

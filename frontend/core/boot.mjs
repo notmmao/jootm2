@@ -11,6 +11,7 @@ import { getLib } from '../image/Images.mjs';
 import { imageKeys, mapUrl } from '../gfx/resource.mjs';
 import { assetCache } from '../gfx/assetCache.mjs';
 import { loadWholeBytes } from '../gfx/fileCache.mjs';
+import { scheduler } from '../gfx/scheduler.mjs';
 import { preloadMapTextures, waitIdle, onPreloadProgress } from './mapPreload.mjs';
 
 const ID_ROOT = 'boot-layer';
@@ -101,6 +102,110 @@ export const boot = {
         if (tip) tip.textContent = '请检查网络后刷新页面重试（Ctrl+F5 可强制刷新）';
     },
 };
+
+// ---- 进场景 Loading 门禁（需求④，2026-12-01） ----
+// boot.finish() 会把 Loading DOM 从页面移除；进 PlayScene 时若资源没缓存齐，
+// 要把同一条进度条再挂回来。ensureLayer 负责从零重建（样式在 index.html 的
+// <style> 里，重建同 id 元素即继承同款外观）。
+function ensureLayer() {
+    let root = $(ID_ROOT);
+    if (root) return root;
+    root = document.createElement('div');
+    root.id = ID_ROOT;
+    root.innerHTML =
+        '<div id="boot-title">传奇 MIR2</div>'
+        + '<div id="boot-sub">LEGEND OF MIR · 1.80</div>'
+        + '<div id="boot-bar"><div id="boot-fill"></div></div>'
+        + '<div id="boot-line"><span id="boot-status">正在载入…</span>'
+        + '<span id="boot-pct">0%</span></div>'
+        + '<div id="boot-tip">首次加载需下载客户端素材，之后自动使用本地缓存</div>';
+    document.body.appendChild(root);
+    return root;
+}
+
+/**
+ * 进游戏场景的资源门禁。用法（PlayScene.onEnter）：
+ *   const gate = sceneGate('正在载入游戏资源…');
+ *   gate.track(lib, indices);                    // 注册一批纹理预取
+ *   gate.beginMap(); gate.mapProgress(d, t); gate.endMap();
+ *   await gate.promise;                          // 'done' | 'timeout'
+ * 语义：
+ *  - 宽限期 graceMs 后若仍未就绪、且真实网络 fetch（scheduler.totalRequests
+ *    增量）≥ 3，才挂进度条——缓存全命中（内存/IndexedDB/OPFS 本地读，解码稍慢
+ *    也不算）永不出现 loading，这正是需求「缓存都在就不显示」；一两个 LRU 尾块
+ *    的零星补载不弹条（与旧懒加载行为一致）；
+ *  - 全部就绪后淡出放行；
+ *  - 硬超时 timeoutMs 直接放行：未取到的帧退回 ActorSprite/MapActor 原有懒加载
+ *    兜底，绝不死等；
+ *  - localStorage jootm2.preload='0'（关了批量预载）→ 门禁整体跳过，进图走
+ *    原懒加载路径，与开关语义一致。
+ */
+export function sceneGate(label, opts = {}) {
+    try {
+        if (localStorage.getItem('jootm2.preload') === '0') {
+            const noop = () => {};
+            return { promise: Promise.resolve('skip'), track: noop,
+                     beginMap: noop, mapProgress: noop, endMap: noop };
+        }
+    } catch { /* 隐私模式：照常启用门禁 */ }
+    const graceMs = opts.graceMs === undefined ? 350 : opts.graceMs;
+    const timeoutMs = opts.timeoutMs === undefined ? 15000 : opts.timeoutMs;
+    let pending = 0, done = 0, total = 0;
+    let mapDone = 0, mapTotal = 0, mapOpen = false;
+    let shown = false, over = false;
+    let settle;
+    const promise = new Promise((r) => { settle = r; });
+    const paint = () => {
+        if (shown) boot.progress(label, done + mapDone, (total + mapTotal) || 1);
+    };
+    const finish = (how) => {
+        if (over) return;
+        over = true;
+        clearTimeout(timer);
+        clearInterval(tick);
+        // 立刻把这批新下的分片落盘（与后台预热同口径）。不指望 pagehide：
+        // 进完图很快关标签页的会话会丢掉写队列，下次冷启又重下一遍。
+        try { assetCache.flush().catch(() => {}); } catch { /* 隐私模式 */ }
+        if (shown) boot.finish();
+        console.info('[boot] 场景资源门禁放行:', how,
+            `(纹理批 ${done}/${total}, 地图 ${mapDone}/${mapTotal})`);
+        settle(how);
+    };
+    const reqs0 = scheduler.totalRequests;   // 真实网络 fetch 基线
+    const check = () => {
+        if (over) return;
+        if (pending === 0 && !mapOpen) { finish('done'); return; }
+        // 弹条判据 = 宽限期到了还没就绪，且门禁创建以来真实发起的网络 fetch
+        // ≥ 3。注意不能用 active+queue：scheduler 把「OPFS/IndexedDB 本地读」
+        // 的 schedule 任务也算在飞，暖缓存下同样有几十条排队，会被误判成要下载。
+        // 阈值 3：允许 LRU 尾块的零星补载（一两个分片、几十毫秒完事）不惊动
+        // 界面；冷缓存一次进图动辄上百个 fetch，必然弹条。
+        if (!shown && performance.now() - t0 >= graceMs
+            && scheduler.totalRequests - reqs0 >= 3) {
+            shown = true;
+            ensureLayer();
+        }
+        paint();
+    };
+    const t0 = performance.now();
+    const timer = setTimeout(() => finish('timeout'), timeoutMs);
+    // 完成判定不能只靠回调（prefetch 的 onProgress 稀疏）：100ms 兜底轮询，
+    // 全部任务自然收尾时同样触发 check → 'done'。
+    const tick = setInterval(check, 100);
+    return {
+        promise,
+        track(lib, indices) {
+            const w = getLib(lib);
+            if (!w || !indices || !indices.length) return;
+            pending++; total++;
+            const step = () => { done++; pending--; check(); };
+            w.prefetch(indices).then(step, step);   // 单库失败不拖门禁（懒加载兜底）
+        },
+        beginMap() { mapOpen = true; check(); },
+        mapProgress(d, t) { mapDone = d; mapTotal = t; check(); },
+        endMap() { mapOpen = false; if (mapTotal) { mapDone = mapTotal; } check(); },
+    };
+}
 
 /** 服务端素材指纹 + 默认出生点；Java 版或接口不可用时退回固定命名空间。 */
 export const bootInfo = { version: 'default', start: null };

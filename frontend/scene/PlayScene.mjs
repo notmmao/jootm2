@@ -9,8 +9,8 @@ import * as A from '../actor/actorData.mjs';
 import { getLib } from '../image/Images.mjs';
 import { SCREEN_WIDTH, SCREEN_HEIGHT, MAPSURFACEHEIGHT } from '../core/config.mjs';
 import { perf } from '../core/perf.mjs';
-import { cancelWarm } from '../core/boot.mjs';
-import { cancelPreload } from '../core/mapPreload.mjs';
+import { cancelWarm, sceneGate } from '../core/boot.mjs';
+import { cancelPreload, HUD_FRAMES } from '../core/mapPreload.mjs';
 import { scheduler } from '../gfx/scheduler.mjs';
 import { toLocal, fitCanvasToDevice } from '../core/viewport.mjs';
 
@@ -348,16 +348,28 @@ export class PlayScene extends Scene {
         // 已在飞的请求也要掐掉：后台预载的「取消」只保证不再领新任务，
         // 登录阶段那 10 张 800×600 开门帧仍在占着全部 6 条连接。
         try { scheduler.abortPending('enter-game'); } catch { /* 忽略 */ }
+        // 需求④（2026-12-01）：冷缓存进游戏先出 Loading，资源就绪再放人。
+        // 门禁覆盖首批必需纹理（实体站走帧 / HUD / 已学技能特效帧 + 地图纹理）；
+        // 全部命中缓存时 sceneGate 不碰 DOM（零 loading、不闪烁），有缺失才挂
+        // 进度条，15 秒硬超时兜底放行（未取的帧退回原懒加载路径，绝不死等）。
+        const gate = sceneGate('正在载入游戏资源…', { timeoutMs: 15000 });
+        for (const job of this._entryTextureJobs()) gate.track(job.lib, job.indices);
+        gate.beginMap();
         try {
             await this.mapActor.enter(map.name, player.x || 0, player.y || 0,
-                (done, total) => { this._mapLoadingText = `正在加载地图资源 ${done}/${total}…`; });
+                (done, total) => {
+                    this._mapLoadingText = `正在加载地图资源 ${done}/${total}…`;
+                    gate.mapProgress(done, total);
+                });
         } catch (e) {
             console.error('[play]', e);
             // 地图加载失败（如资源清单里没有该图）：留着错误文案，别永远「正在加载地图…」
             this._mapLoadError = String((e && e.message) || e);
         } finally {
             this._mapLoadingText = null;
+            gate.endMap();
         }
+        await gate.promise;
 
         this._miniMapIndex = this.snapshot.miniMapIndex;
         const sm = (this.snapshot && this.snapshot.map) || {};
@@ -404,6 +416,77 @@ export class PlayScene extends Scene {
         // 把登录阶段的在飞请求掐断；1.5s 后再补一次只重发仍为 null 的帧。
         this._prefetchLevelupFx();
         setTimeout(() => this._prefetchLevelupFx(true), 1500);
+    }
+
+    /**
+     * 进游戏首批必需纹理清单（需求④ Loading 门禁）。刻意克制，不铺 58 个 WIL：
+     * 只收快照内实体的即战帧（玩家 stand/walk 全部 8 向；本人再加 hit/spell；
+     * 怪/NPC stand/walk 全部 8 向）+ HUD 常驻帧（与 mapPreload 同一清单）+
+     * 已学技能的飞行/命中特效帧。晚到的动作帧仍走 ActorSprite 懒加载兜底。
+     */
+    _entryTextureJobs() {
+        const byLib = new Map();   // lib -> Set(index)
+        const add = (lib, idx) => {
+            if (!Number.isFinite(idx) || idx < 0) return;
+            let s = byLib.get(lib);
+            if (!s) { s = new Set(); byLib.set(lib, s); }
+            s.add(idx | 0);
+        };
+        for (const e of this.entities.values()) {
+            if (e.type === 'player') {
+                const dress = e.dress != null ? e.dress : (e.sex || 0);
+                const weapon = e.weapon != null ? e.weapon : 0;
+                const sex = e.sex || 0;
+                const hair = Math.min(Math.max(e.hair | 0, 0), A.HAIR_STYLES - 1) * 2;
+                const acts = e === this.self
+                    ? ['stand', 'walk', 'hit', 'spell'] : ['stand', 'walk'];
+                for (const key of acts) {
+                    const seg = A.HA[key];
+                    if (!seg) continue;
+                    for (let d = 0; d < 8; d++) {
+                        const af = A.actionFrames(0, seg, d);
+                        for (let r = 0; r < af.count; r++) {
+                            const cf = af.start + r;
+                            add('hum', A.HUMANFRAME * dress + cf);
+                            if (weapon >= 2) add('weapon', A.HUMANFRAME * weapon + cf);
+                            if (hair > 1) add('hair', A.HUMANFRAME * (hair + sex) + cf);
+                        }
+                    }
+                }
+                continue;
+            }
+            const segs = e.type === 'npc' ? A.npcAction(e.appr) : A.raceByPM(e.raceImg);
+            if (!segs) continue;
+            const offset = e.type === 'npc' ? A.getNpcOffset(e.appr) : A.getMonOffset(e.appr);
+            const lib = e.type === 'npc' ? 'npc' : A.getMonImgLib(e.appr);
+            for (const key of ['stand', 'walk']) {
+                const seg = segs[key] || segs.stand;
+                if (!seg) continue;
+                for (let d = 0; d < 8; d++) {
+                    const af = A.actionFrames(0, seg, d);
+                    for (let r = 0; r < af.count; r++) add(lib, offset + af.start + r);
+                }
+            }
+        }
+        // HUD 常驻底板/按钮（与后台预载同一清单，单一事实源）
+        for (const [lib, ids] of Object.entries(HUD_FRAMES)) {
+            for (const id of ids) add(lib, id);
+        }
+        // 已学技能的飞行/命中特效帧（进图头几秒就会放出来的那批）
+        for (const key of Object.keys((this.self && this.self.skills) || {})) {
+            const v = MAGIC_VFX[Number(key)];
+            if (!v) continue;
+            for (const name of [v.fly, v.hit]) {
+                const def = name ? FX_FRAMES[name] : null;
+                if (!def) continue;
+                for (let d = 0; d < (def.dirStride ? 16 : 1); d++) {
+                    for (let r = 0; r < def.frames; r++) {
+                        add(def.lib, def.base + d * (def.dirStride || 0) + r);
+                    }
+                }
+            }
+        }
+        return [...byLib.entries()].map(([lib, s]) => ({ lib, indices: [...s] }));
     }
 
     // ---- HUD（对齐原版 TFrmDlg：DBottom 底板 Prguse[1] 800×251 @ y=349）----
