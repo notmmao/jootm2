@@ -270,14 +270,20 @@ def main() -> int:
                 sc._cycleMapView = () => window.__ui.push('map');
                 sc._toggleSystemMenu = () => window.__ui.push('menu');
             }""")
-            check("低频键默认收起（简化平板 UI）",
-                  not p.locator("#tc-s2").is_visible()
-                  and not p.locator("#tc-s3").is_visible()
+            check("技能 1-3 默认常显",
+                  p.locator("#tc-s1").is_visible()
+                  and p.locator("#tc-s2").is_visible()
+                  and p.locator("#tc-s3").is_visible())
+            check("低频键默认收起（技能 4-6 / 说）",
+                  not p.locator("#tc-s4").is_visible()
+                  and not p.locator("#tc-s5").is_visible()
+                  and not p.locator("#tc-s6").is_visible()
                   and not p.locator("#tc-chat").is_visible())
             p.locator("#tc-more").click()
-            check("点「更多」展开低频键",
-                  p.locator("#tc-s2").is_visible()
-                  and p.locator("#tc-s3").is_visible()
+            check("点「更多」展开技能 4-6 与说",
+                  p.locator("#tc-s4").is_visible()
+                  and p.locator("#tc-s5").is_visible()
+                  and p.locator("#tc-s6").is_visible()
                   and p.locator("#tc-chat").is_visible())
             for i in (1, 2, 3):
                 p.locator("#tc-s%d" % i).click()
@@ -289,8 +295,9 @@ def main() -> int:
             check("药水键接快捷栏 1", r["belts"] == [0], str(r["belts"]))
             check("背包/地图/菜单键接线", r["ui"] == ["bag", "map", "menu"], str(r["ui"]))
             p.locator("#tc-more").click()
-            check("再点「更多」收回低频键",
-                  not p.locator("#tc-s2").is_visible()
+            check("再点「更多」收回 4-6，1-3 仍显示",
+                  not p.locator("#tc-s4").is_visible()
+                  and p.locator("#tc-s2").is_visible()
                   and p.locator("#tc-more").inner_text() == "更多")
 
             print("\n[5] 按钮不穿透画布 / 场景退出清理")

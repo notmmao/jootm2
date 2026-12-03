@@ -584,10 +584,20 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **根因**：触屏控件原先全部 `stage.appendChild` 进 800×600 逻辑层，缩放后摇杆/攻击/技能/药/包/图/单/说压在游戏画面与原生 HUD 上；4:3 平板没有黑边，竖屏则直接无空间。
 - **产品决策（用户拍板）**：4:3 平板也固定预留左右侧栏（主动缩舞台）；竖屏不做「请横屏」，改上下控制栏，同样保证控件不压画面。
 - **舞台预留**：`core/viewport.mjs` 新增 `setInsetsProvider(fn)`；`fitStage` 用 `innerWidth/Height - insets` 计算可用区并在其中居中，insets 非零时自动倍率下限 0.5→**0.35**；insets 全零时公式与旧版逐字等价，桌面零变化。`main.mjs` 在 `fitStage()` 之前加 `body.touch` 并注册 `touchInsets`，登录/选角也预留，进游戏不跳变。
-- **几何规则**：横屏 `rail = clamp(104, round(vh*0.18), 168)`，左右各一条；竖屏 `top = clamp(48, round(vh*0.08), 72)`、`bottom = clamp(120, round(vh*0.2), 190)`，并叠加 iOS `env(safe-area-inset-*)` 探针（零尺寸 div 读 computedStyle）。实测：844×390→栏 104、舞台 520×390（k=0.65）；1280×390→栏 104、舞台 520×390；1180×820→栏 148、舞台 884×663；390×844→上 67/下 169、舞台 390×292；320×568→上 48/下 120、舞台 320×240。
+- **几何规则**：横屏 `rail = clamp(104, round(vh*0.18), 168)`，左右各一条；竖屏 `top = clamp(48, round(vh*0.08), 72)`、`bottom = clamp(120, round(vh*0.2), 190)`，并叠加 iOS `env(safe-area-inset-*)` 探针（零尺寸 div 读 computedStyle）。实测：844×390→栏 104、舞台 520×390（k=0.65）；1280×390→栏 104、舞台 520×390；1180×820→栏 148、舞台 884×663；390×844→上 67/下 169、舞台 390×292；320×568→上 48/下 120（§244 起下栏最小 160，舞台仍 320×240）、舞台 320×240。
 - **DOM 与行为**：`TouchControls` 根节点改为 body 级 fixed 层 `#touch-ui`（z-index 60，pointer-events 仅按钮/摇杆开启），四个容器 `#touch-rail-left/right`、`#touch-bar-top/bottom`；按钮只建一次，`layout()` 按舞台矩形重排并互相 reparent，`onStageFit` 触发。保留全部既有 id（`#tc-attack` 等）、`#touch-move-zone`、新 `#touch-stick`，`direction()/running()/consumeSwallow()/enabled/destroy()` API 不变，`PlayScene` 未改。摇杆改固定底座，向量按 CSS px 计算（不再 `toLocal`），死区 0.24、跑步阈值 0.72 不变。
 - **极矮横屏**：`vh<385` 时切 compact——功能键（包/图/单/说）移到左栏、技能+攻击留在右栏，避免右栏三组超屏；844×390 及以上维持预览确认的「右栏功能/技能/攻击」。
 - **黑边手势**：`EdgeGesture._onStart` 对 `#touch-ui` 内起点直接 return，按钮/摇杆拖动不再误调亮度/音量；空白侧栏仍可手势。竖屏 `#rotate-tip` 横幅 CSS 移除（否则盖住上栏）。
 - **测试**：新增 `scripts/test_touch_rails.py` **39/39**（五尺寸矩阵无控件交叠、舞台 4:3、back buffer 800×600、视口 800×445、横竖切换回收、按钮拖动不启手势、空白侧栏可调音量、截图 `data/touch-rails-*.png`）；既有 `test_touch_controls` **36/36**（摇杆常显断言已改）、`test_touch_spell_menu` **20/20**、`test_touch_smart_target` **32/32**；四个改动 `.mjs` `node --check` 通过。
 - **已知边界**：iOS 真机刘海/地址栏伸缩只做了 env 探针，Chromium 无法完全模拟，需用户真机确认；320×568 等超小屏可玩但字小；背包/商店等临时弹窗仍在舞台内（本次只外移常驻控件）。
 - **未部署**；`frontend/*`、`scripts/test_touch_*` 为本次范围，用户本地 `mods/mods.json` 未夹带。
+
+## §244 触屏技能键常显并显示技能名，更多展开 4-6（2026-12-03，用户反馈「技能 1/2/3 默认都显示，绑定后显示名字，更多展开 4/5/6」）
+
+- **常显与扩展**：技能 1/2/3 不再藏进「更多」，默认常驻；新增 `#tc-s4/#tc-s5/#tc-s6`，由「更多」与「说」一起展开/收起。`bind` 循环改为 1..6，F1-F6 均走既有 `_castFromSlot(n, true)`。
+- **技能名**：`TouchControls.shortSkillName(magicId, fullName)` 内置 MagId→短名映射表（1 火球、2 治愈、3 剑术…31 魔盾、32 圣言、33 冰咆，共 33 条，最多 2 字）；未列出的技能回退服务端全名截前 2 个 Unicode 字符。未绑定槽仍显示「技N」，按钮 `title` 带全名与 F 键。
+- **刷新链路**：PlayScene 构造 TouchControls 时传入 `skillAt(n)`（按 `self.skills[].key` 查 magicId/name）；`stats.skills` 更新处调用 `touch.refreshSkills()`，F11 改键/学新技能由服务端下发的 stats 自动刷新，无需轮询。
+- **展开布局**：横屏右栏技能组默认纵向三键，展开后变 2 列网格（六键 + 更多仍放得下，844×390 不超屏）；竖屏下栏展开后技能行换行成两行，攻击键留在右下。竖屏下栏最小高度 120→**160**（320×568 舞台仍为 320×240，未被压缩），保证小屏展开也不裁切；技能/攻击在竖屏按 `--rail` 收敛尺寸。
+- **测试**：`test_touch_rails` 增至 **49/49**（新增技能短名映射 `['火球','雷电','治愈','魔盾','技5','技6']`、真实 `stats` 消息触发刷新、展开态 844×390/390×844/320×568 六键无交叠与截图 `data/touch-rails-expanded-*.png`）；`test_touch_controls` **37/37**（断言改为 1-3 常显、4-6+说默认收起）、`test_touch_spell_menu` **20/20**、`test_touch_smart_target` **32/32**；`node --check` 通过。
+- **已知边界**：竖屏 390×844 展开态两行技能 + 攻击刚好压进下栏（166/169），刘海与地址栏伸缩仍需真机确认。
+- **未部署**。

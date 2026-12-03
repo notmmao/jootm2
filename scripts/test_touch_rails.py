@@ -250,6 +250,42 @@ def main() -> int:
             n = page.evaluate("document.querySelectorAll('#touch-ui').length")
             check("只有一个 #touch-ui 根节点", n == 1, str(n))
 
+            print("\n[2b] 技能键名映射与「更多」展开 4-6")
+            # 走真实 stats 消息路径（服务端改键后就是下发 skills），验证刷新钩子已接线
+            page.evaluate("""() => {
+                const sc = window.__sceneManager.current;
+                sc.onMessage('stats', {id: sc.self.id, skills: {
+                    1: {name: '火球术', key: 1, level: 1},
+                    11: {name: '雷电术', key: 2, level: 1},
+                    2: {name: '治愈术', key: 3, level: 1},
+                    31: {name: '魔法盾', key: 4, level: 1},
+                }});
+            }""")
+            labels = page.evaluate("""() => [1,2,3,4,5,6].map(
+                n => document.getElementById('tc-s' + n).innerText)""")
+            check("技能 1-4 显示绑定短名（≤2 字）",
+                  labels == ["火球", "雷电", "治愈", "魔盾", "技5", "技6"], str(labels))
+            check("未绑定槽显示技N", labels[4] == "技5" and labels[5] == "技6", str(labels))
+
+            page.locator("#tc-more").click()
+            check("更多展开技能 4-6",
+                  all(page.locator(f"#tc-s{i}").is_visible() for i in (4, 5, 6)))
+            for name, w, h in (("landscape", 844, 390), ("portrait", 390, 844),
+                               ("small-portrait", 320, 568)):
+                page.set_viewport_size({"width": w, "height": h})
+                page.wait_for_timeout(300)
+                g = geometry(page)
+                check(f"展开态 {w}×{h} 无控件压画面", not g["inter"], str(g["inter"])[:200])
+                check(f"展开态 {w}×{h} 六技能都可见",
+                      all(page.locator(f"#tc-s{i}").is_visible() for i in range(1, 7)))
+                page.screenshot(path=str(SHOT_DIR / f"touch-rails-expanded-{name}.png"))
+            page.set_viewport_size({"width": 844, "height": 390})
+            page.wait_for_timeout(250)
+            page.locator("#tc-more").click()
+            check("再点更多收回 4-6、1-3 仍显示",
+                  not page.locator("#tc-s4").is_visible()
+                  and page.locator("#tc-s3").is_visible())
+
             print("\n[3] 按钮上拖动不触发黑边手势")
             pot = page.locator("#tc-potion").bounding_box()
             px, py = pot["x"] + pot["width"] / 2, pot["y"] + pot["height"] / 2

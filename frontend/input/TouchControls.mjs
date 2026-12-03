@@ -18,6 +18,24 @@ const LONGPRESS_SLOP = 10; // 允许的手指抖动容差（逻辑像素）
 
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
+// 技能短名（按钮最多显示 2 个汉字）。键 = Magic.csv 的 MagId；未列出的技能
+// 退回服务端下发的全名截前 2 字，保证新增技能也不会显示空按钮。
+const SKILL_SHORT = {
+    1: '火球', 2: '治愈', 3: '剑术', 4: '精神', 5: '大火', 6: '施毒',
+    7: '攻杀', 8: '抗拒', 9: '地火', 10: '疾光', 11: '雷电', 12: '刺杀',
+    13: '火符', 14: '幽灵', 15: '战甲', 16: '困魔', 17: '骷髅', 18: '隐身',
+    19: '群隐', 20: '诱惑', 21: '瞬移', 22: '火墙', 23: '爆裂', 24: '雷光',
+    25: '半月', 26: '烈火', 27: '野蛮', 28: '启示', 29: '群疗', 30: '神兽',
+    31: '魔盾', 32: '圣言', 33: '冰咆',
+};
+
+/** 技能短名：优先映射表，其次全名前 2 个字符（按 Unicode 码点，不切坏汉字）。 */
+export function shortSkillName(magicId, fullName) {
+    if (SKILL_SHORT[magicId]) return SKILL_SHORT[magicId];
+    const s = String(fullName || '');
+    return s ? Array.from(s).slice(0, 2).join('') : '';
+}
+
 /**
  * 是否移动触屏设备。
  * - URL `?touch=1` / `?touch=0` 可强制覆盖（触屏笔记本手动开、自动化回归用）；
@@ -68,7 +86,7 @@ export function touchInsets() {
     if (vh >= vw * 1.15) {
         const sa = safeArea();
         const tb = Math.round(clamp(vh * 0.08, 48, 72));
-        const bb = Math.round(clamp(vh * 0.2, 120, 190));
+        const bb = Math.round(clamp(vh * 0.2, 160, 190));
         return { l: 0, r: 0, t: tb + Math.round(sa.t), b: bb + Math.round(sa.b) };
     }
     const rail = Math.round(clamp(vh * 0.18, RAIL_MIN, RAIL_MAX));
@@ -92,7 +110,7 @@ const STYLE = `
 .tr-group{display:flex;flex-direction:column;align-items:center;gap:8px;}
 .tr-group.row{flex-direction:row;gap:6px;}
 .tr-grid{display:grid;grid-template-columns:repeat(2,auto);gap:7px;}
-.tr-cluster{display:flex;flex-direction:column;align-items:flex-end;gap:8px;}
+.tr-cluster{display:flex;flex-direction:column;align-items:flex-end;gap:6px;}
 .tr-cluster .row{display:flex;align-items:flex-end;gap:8px;}
 .tr-btn{position:relative;border-radius:50%;display:flex;align-items:center;justify-content:center;
   background:radial-gradient(circle at 34% 28%,#332813 0%,#241b10 46%,#0b0805 100%);
@@ -124,11 +142,24 @@ const STYLE = `
   width:calc(var(--rail)*.44);height:calc(var(--rail)*.44);}
 #touch-ui.compact .tr-btn.tr-fn{width:calc(var(--rail)*.38);height:calc(var(--rail)*.38);}
 #touch-ui.compact .tr-btn.tr-attack{width:calc(var(--rail)*.62);height:calc(var(--rail)*.62);}
+/* 技能 1-3 常驻纵向排列；展开 4-6 时改两列网格（六键 + 更多仍塞得进侧栏） */
+.tr-skillgrid{display:flex;flex-direction:column;align-items:center;gap:8px;}
+#touch-ui.expanded .tr-skillgrid{display:grid;grid-template-columns:repeat(2,auto);
+  gap:6px;justify-items:center;}
+#touch-ui.portrait.expanded #touch-skills-row{flex-wrap:wrap;max-width:62vw;
+  justify-content:flex-end;}
 /* 竖屏上栏：六个按钮尽量保持 44px 触控尺寸，窄屏按可用宽度均分 */
 #touch-ui.portrait #touch-bar-top .tr-btn{
   width:min(44px,calc((100vw - 65px)/6));height:min(44px,calc((100vw - 65px)/6));
   font-size:13px;border-radius:12px;}
 #touch-ui.portrait #touch-bar-top .tr-btn::after{border-radius:8px;}
+/* 竖屏下栏：展开 4-6 后两行技能 + 攻击要压进下栏（小屏也不裁切） */
+#touch-ui.portrait .tr-btn.tr-skill{
+  width:min(44px,calc(var(--rail)*.46));height:min(44px,calc(var(--rail)*.46));font-size:13px;}
+#touch-ui.portrait .tr-btn.tr-attack{
+  width:min(66px,calc(var(--rail)*.62));height:min(66px,calc(var(--rail)*.62));font-size:22px;}
+#touch-ui.portrait .tr-btn.tr-more{
+  width:min(40px,calc(var(--rail)*.38));height:min(32px,calc(var(--rail)*.30));}
 #touch-move-zone{pointer-events:auto;touch-action:none;display:flex;
   align-items:center;justify-content:center;}
 .tr-stick{position:relative;width:calc(var(--rail)*.92);height:calc(var(--rail)*.92);
@@ -169,6 +200,7 @@ export class TouchControls {
         this._bindLongPress(stage);
         onStageFit(() => { if (this.root) this.layout(); });
         this.layout();
+        this.refreshSkills();
     }
 
     _injectStyle() {
@@ -213,6 +245,9 @@ export class TouchControls {
         this.s1 = this._btn('tc-s1', '技1', 'tr-skill');
         this.s2 = this._btn('tc-s2', '技2', 'tr-skill');
         this.s3 = this._btn('tc-s3', '技3', 'tr-skill');
+        this.s4 = this._btn('tc-s4', '技4', 'tr-skill');
+        this.s5 = this._btn('tc-s5', '技5', 'tr-skill');
+        this.s6 = this._btn('tc-s6', '技6', 'tr-skill');
         this.more = this._btn('tc-more', '更多', 'tr-more');
         this.bag = this._btn('tc-bag', '包', 'tr-fn');
         this.map = this._btn('tc-map', '图', 'tr-fn');
@@ -225,11 +260,15 @@ export class TouchControls {
         this.gFuncs = document.createElement('div');
         this.gFuncs.className = 'tr-grid';
         this.gFuncs.append(this.bag, this.map, this.menu, this.chat);
+        this.gSkillGrid = document.createElement('div');
+        this.gSkillGrid.className = 'tr-group tr-skillgrid';
+        this.gSkillGrid.append(this.s1, this.s2, this.s3, this.s4, this.s5, this.s6);
         this.gSkills = document.createElement('div');
         this.gSkills.className = 'tr-group';
-        this.gSkills.append(this.s1, this.s2, this.s3, this.more);
+        this.gSkills.append(this.gSkillGrid, this.more);
         this.skillsRow = document.createElement('div');
         this.skillsRow.className = 'row';
+        this.skillsRow.id = 'touch-skills-row';
         this.attackRow = document.createElement('div');
         this.attackRow.className = 'row';
         this.cluster = document.createElement('div');
@@ -250,17 +289,31 @@ export class TouchControls {
         document.body.appendChild(root);
         this._bindEvents();
 
-        // 平板简化：低频的「技2/技3/说」默认收起，点「更多」才展开。
-        this.s2.style.display = 'none';
-        this.s3.style.display = 'none';
-        this.chat.style.display = 'none';
-        this.more.addEventListener('click', () => {
-            const expanded = this.s2.style.display !== 'none';
-            for (const el of [this.s2, this.s3, this.chat]) {
-                el.style.display = expanded ? 'none' : '';
-            }
-            this.more.textContent = expanded ? '更多' : '收起';
-        });
+        // 技能 1/2/3 常驻；「更多」展开 4/5/6（「说」仍随更多收起）。
+        this.expanded = false;
+        this.more.addEventListener('click', () => this._setExpanded(!this.expanded));
+        this._setExpanded(false);
+    }
+
+    _setExpanded(expanded) {
+        this.expanded = !!expanded;
+        for (const el of [this.s4, this.s5, this.s6, this.chat]) {
+            el.style.display = this.expanded ? '' : 'none';
+        }
+        this.more.textContent = this.expanded ? '收起' : '更多';
+        this.root.classList.toggle('expanded', this.expanded);
+    }
+
+    /** 按 self.skills 的键位绑定刷新技能按钮文字（PlayScene 在 stats.skills 更新后调用）。 */
+    refreshSkills() {
+        if (!this.root) return;
+        for (let i = 1; i <= 6; i++) {
+            const b = this['s' + i];
+            const sk = this.handlers.skillAt ? this.handlers.skillAt(i) : null;
+            const label = sk ? shortSkillName(sk.magicId, sk.name) : '';
+            b.textContent = label || ('技' + i);
+            b.title = sk && sk.name ? `${sk.name}（F${i}）` : `F${i} 未绑定技能`;
+        }
     }
 
     _bindEvents() {
@@ -278,7 +331,7 @@ export class TouchControls {
         bind(this.map, () => this.handlers.onMap && this.handlers.onMap());
         bind(this.menu, () => this.handlers.onMenu && this.handlers.onMenu());
         bind(this.chat, () => this.handlers.onChat && this.handlers.onChat());
-        for (let i = 1; i <= 3; i++) {
+        for (let i = 1; i <= 6; i++) {
             bind(this['s' + i], () => this.handlers.onSkill && this.handlers.onSkill(i));
         }
 
@@ -338,6 +391,7 @@ export class TouchControls {
             // 从竖屏切回：按钮原先直接挂在上栏/技能行里，先收回各自分组
             this.gLeftTop.append(this.pick, this.potion);
             this.gFuncs.append(this.bag, this.map, this.menu, this.chat);
+            this.gSkillGrid.append(this.s1, this.s2, this.s3, this.s4, this.s5, this.s6);
             const leftX = Math.max(0, r.left - railW);
             const leftW = Math.max(0, r.left - leftX);
             const rightX = r.right;
@@ -359,13 +413,14 @@ export class TouchControls {
                 this.railL.append(this.gLeftTop, this.moveZone);
                 this.railR.append(this.gFuncs, this.gSkills, this.attack);
             }
-            this.gSkills.append(this.s1, this.s2, this.s3, this.more);
+            this.gSkills.append(this.gSkillGrid, this.more);
         } else {
             const sa = safeArea();
             const st = Math.round(sa.t);
             const sb = Math.round(sa.b);
             const tb = Math.round(clamp(vh * 0.08, 48, 72));
-            const bb = Math.round(clamp(vh * 0.2, 120, 190));
+            // 下栏最小 160：展开技能 4-6 后两行技能 + 攻击仍放得下（小屏竖屏不裁切）。
+            const bb = Math.round(clamp(vh * 0.2, 160, 190));
             this.barT.style.cssText =
                 `display:flex;left:0;top:0;width:${vw}px;height:${tb + st}px;padding:${st}px 10px 0;`;
             this.barB.style.cssText =
@@ -374,7 +429,7 @@ export class TouchControls {
                 `position:relative;width:calc(var(--rail)*1.08);height:100%;flex:none;`;
 
             this.barT.append(this.potion, this.pick, this.bag, this.map, this.menu, this.chat);
-            this.skillsRow.append(this.s1, this.s2, this.s3, this.more);
+            this.skillsRow.append(this.s1, this.s2, this.s3, this.s4, this.s5, this.s6, this.more);
             this.attackRow.append(this.attack);
             this.barB.append(this.moveZone, this.cluster);
         }

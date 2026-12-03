@@ -410,6 +410,14 @@ export class PlayScene extends Scene {
             onPick: () => this._touchPick(),
             onPotion: () => { this._takeOverAuto(); this._useQuickSlot(0); },
             onSkill: (n) => { this._takeOverAuto(); this._castFromSlot(n, true); },
+            // 触屏技能键文字：按 self.skills 的 key 找绑定技能（F1-F6）。
+            skillAt: (n) => {
+                const skills = (this.self && this.self.skills) ? this.self.skills : {};
+                for (const [id, sk] of Object.entries(skills)) {
+                    if (sk && sk.key === n) return { magicId: Number(id), name: sk.name || '' };
+                }
+                return null;
+            },
             onBag: () => this._toggleBag(),
             onMap: () => this._cycleMapView(),
             onMenu: () => { if (!this._closeTopWindow()) this._toggleSystemMenu(); },
@@ -2569,6 +2577,8 @@ export class PlayScene extends Scene {
                                 && this.statePage === 3) {
                             this._refreshSkillPage();
                         }
+                        // 触屏技能键文字随绑定变化（F11 改键 / 学新技能）
+                        if (e === this.self && this.touch) this.touch.refreshSkills();
                     }
                     // 战斗属性（幽灵盾/神圣战甲等 buff 改变 AC/MAC，F10 状态页实时刷新）
                     if (msg.ac !== undefined) e.ac = msg.ac;
