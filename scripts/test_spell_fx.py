@@ -118,10 +118,11 @@ def main() -> int:
     w, p, sess, service = build()
     p.equipment = [None] * 13
 
-    # 学火球(1)/治愈(2)/灵魂火符(13)，便于直接驱动 _cast_magic
+    # 学火球(1)/治愈(2)/灵魂火符(13)/诱惑之光(20)，便于直接驱动 _cast_magic
     learn(p, 1)
     learn(p, 2)
     learn(p, 13)
+    learn(p, 20)
 
     print("\n[1] 没蓝：广播 spellFail、不扣 MP、无 magicFire")
     p.mp = 0
@@ -180,6 +181,38 @@ def main() -> int:
     check("命中广播带 noAttackAnim（前端不再把 spell 覆盖成砍怪动作）",
           any(h.get("targetId") == mob.id and h.get("noAttackAnim") for h in hits),
           f"hits={hits}")
+
+    print("\n[6] magicFire 可选 targetId：有目标带、无目标不带，伤害/耗蓝不变"
+          "（原版特效绑 TargetActor，PlayScn.pas:1459-1466）")
+    mob.hp = max(mob.max_hp, 3000)   # 防止连发火球把靶怪打死，影响后续断言
+    # 有目标：诱惑之光命中怪 → magicFire 带 targetId（前端特效跟随目标用）
+    cast(service, sess, p, 20, target_id=mob.id)
+    fires20 = [m for m in sess.messages
+               if m.get("type") == "magicFire" and m.get("magicId") == 20]
+    check("诱惑之光 magicFire 已下发", len(fires20) == 1, f"fires={fires20}")
+    check("诱惑之光 magicFire 带 targetId==目标 id",
+          fires20 and fires20[0].get("targetId") == mob.id, f"{fires20}")
+    check("诱惑之光耗蓝 > 0（不改耗蓝）", p.mp < 500, f"mp={p.mp}")
+    # 无目标空挥：火球 magicFire 不带 targetId 字段（纯增量可选，不污染老消息）
+    p.mp = 500
+    cast(service, sess, p, 1, target_id=-1)
+    fires1 = [m for m in sess.messages
+              if m.get("type") == "magicFire" and m.get("magicId") == 1]
+    check("火球空挥 magicFire 已下发", len(fires1) == 1, f"fires={fires1}")
+    check("无目标 magicFire 不带 targetId 字段",
+          fires1 and "targetId" not in fires1[0], f"{fires1}")
+    # 伤害不变：带目标火球推进延迟队列，命中 attack 的 damage 仍 > 0
+    p.mp = 500
+    cast(service, sess, p, 1, target_id=mob.id)
+    fires1b = [m for m in sess.messages
+               if m.get("type") == "magicFire" and m.get("magicId") == 1]
+    check("火球带目标 magicFire 带 targetId",
+          fires1b and fires1b[0].get("targetId") == mob.id, f"{fires1b}")
+    service._tick_pending_player_magic(int(time.time() * 1000) + 1300)
+    hits = [h for h in sess.messages if h.get("type") == "attack"
+            and h.get("targetId") == mob.id]
+    check("火球命中伤害仍 > 0（targetId 不影响伤害）",
+          any(h.get("damage", 0) > 0 for h in hits), f"hits={hits}")
 
     print(f"\n结果: PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0

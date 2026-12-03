@@ -122,6 +122,9 @@ def drop_count(config, elite, n=4000, seed=7):
         add_ground_item=lambda gi: made.append(gi),
         item_template_by_name=lambda nm: it,
         new_item_instance=lambda tpl, dura: {"index": tpl.index},
+        # drop_loot 现走怪物掉落专用实例（含普通极品掷点）；药 StdMode=0 不参与，
+        # 白板结果与旧 new_item_instance 等价，这里直接给同形桩。
+        monster_drop_instance=lambda tpl: {"index": tpl.index},
         new_id=lambda: len(made) + 1,
     )
     m = SimpleNamespace(template=SimpleNamespace(name="稻草人"), elite=elite,

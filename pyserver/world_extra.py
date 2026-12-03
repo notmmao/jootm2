@@ -74,6 +74,18 @@ SKELETON_RACE_MAX = 80
 # ``ObjBase.pas:17466`` 里间隔不足直接 Exit（连点无效）。
 BUTCH_INTERVAL_MS = 600
 
+# 怪物掉落普通极品参与的 StdMode（ItmUnit.pas RandomUpgradeItem 的
+# ITEM_WEAPON=5/6、ITEM_ARMOR=10/11、ITEM_ACCESSORY=15/19/20/21/22/23/24/26）。
+# 书（4/41）、肉（40）、矿（43）等不参与。
+UPGRADE_STD_MODES = frozenset({5, 6, 10, 11, 15, 19, 20, 21, 22, 23, 24, 26})
+
+
+def get_random_range(count: int, rate: int) -> int:
+    """原版 ``TItem.GetRandomRange``（ItmUnit.pas:88-95）：做 ``count`` 次
+    ``Random(rate)=0`` 的成功计数（二项分布），不是均匀随机。"""
+    return sum(1 for _ in range(count) if random.randrange(rate) == 0)
+
+
 
 # ---------------------------------------------------------------- 数据结构
 
@@ -497,6 +509,102 @@ class WorldExtra:
                 "name": t.name, "durability": d, "durabilityMax": t.duraMax,
                 "lucky": 0, "slot": -1}
 
+    def monster_drop_instance(self, t) -> dict:
+        """怪物掉落专用实例：初始耐久 20%~100%（UsrEngn.pas:1581）+ 原版
+        普通极品掷点——每件独立 ``Random(10)=0`` 才调 ``RandomUpgradeItem``
+        （UsrEngn.pas:1588-1589；属性表 ItmUnit.pas:183-369）。通用
+        ``new_item_instance`` 保持白板：商店/GM/任务/初始装备不产极品。
+
+        属性只加**上限**侧（原版 GetItemAddValue ItmUnit.pas:117-157 把
+        btValue 并入 StdItem 的 HiByte），实例存独立 ``add*`` 字段：
+        - 全体：addDcMax/addMcMax/addScMax（DC/MC/SC 上限）、addAcMax、
+          addMacMax（AC/MAC 上限侧）；
+        - 武器 5/6：addAcMax=准确侧 btValue[5]、addMacMax=攻速侧 btValue[6]
+          （recompute 按 macMax>10 同款规则折算）、addSource=btValue[7]
+          （正值 → StdItem.Source → m_AddAbil.btWeaponStrong，减武器磨损）。
+          原版 RandomUpgradeItem 的武器分支不掷 btValue[3]/[4]（幸运/诅咒），
+          故本函数不生成 addAcMin/addMacMin；recompute/估价保留读取是为了
+          兼容将来其它来源写入。
+        ``add*`` 与武器升级专用 upDc/upMc/upSc（GetUpgradeStdItem 链路）
+        完全分离。addSource 由 handlers_combat._weapon_strong() 消费。
+        """
+        dura = max(1, java_div(t.duraMax * (20 + int(random.random() * 81)), 100))
+        it = self.new_item_instance(t, dura)
+        mode = t.stdMode
+        if mode not in UPGRADE_STD_MODES or random.randrange(10) != 0:
+            return it
+
+        def add_dura(n_count: int, n_rate: int, mult: int) -> None:
+            n_val = (get_random_range(n_count, n_rate) + 1) * mult
+            it["durabilityMax"] = min(65000, int(it["durabilityMax"]) + n_val)
+            it["durability"] = min(65000, int(it["durability"]) + n_val)
+
+        if mode in (5, 6):                       # 武器（ItmUnit.pas:184-226）
+            if random.randrange(15) == 0:
+                it["addDcMax"] = get_random_range(12, 15) + 1
+            if random.randrange(20) == 0:        # 攻速 btValue[6]
+                n_incp = (get_random_range(12, 15) + 1) // 3
+                if n_incp > 0:
+                    it["addMacMax"] = n_incp if random.randrange(3) != 0 else n_incp + 10
+            if random.randrange(15) == 0:
+                it["addMcMax"] = get_random_range(12, 15) + 1
+            if random.randrange(15) == 0:
+                it["addScMax"] = get_random_range(12, 15) + 1
+            if random.randrange(24) == 0:
+                it["addAcMax"] = get_random_range(12, 15) // 2 + 1   # 准确
+            if random.randrange(3) < 2:
+                add_dura(12, 12, 2000)
+            if random.randrange(10) == 0:
+                it["addSource"] = get_random_range(12, 15) // 2 + 1
+        elif mode in (10, 11):                   # 衣服（ItmUnit.pas:227-248）
+            if random.randrange(30) == 0:
+                it["addAcMax"] = get_random_range(6, 15) + 1
+            if random.randrange(30) == 0:
+                it["addMacMax"] = get_random_range(6, 15) + 1
+            if random.randrange(40) == 0:
+                it["addDcMax"] = get_random_range(6, 20) + 1
+            if random.randrange(40) == 0:
+                it["addMcMax"] = get_random_range(6, 20) + 1
+            if random.randrange(40) == 0:
+                it["addScMax"] = get_random_range(6, 20) + 1
+            if random.randrange(8) < 6:
+                add_dura(6, 10, 2000)
+        else:                                    # 首饰（ItmUnit.pas:249-370）
+            # AC/MAC 概率与取值段：20/21/24→1/60、26→1/20、19/23→1/40、
+            # 15→AC 1/40 / MAC 1/30；22 无 AC/MAC 掷点。取值均
+            # GetRandomRange(6,20)+1。
+            if mode in (20, 21, 24):
+                ac_rate, mac_rate = 60, 60
+            elif mode == 26:
+                ac_rate, mac_rate = 20, 20
+            elif mode == 15:
+                ac_rate, mac_rate = 40, 30
+            elif mode in (19, 23):
+                ac_rate, mac_rate = 40, 40
+            else:
+                ac_rate = None                   # 22
+            if ac_rate is not None:
+                if random.randrange(ac_rate) == 0:
+                    it["addAcMax"] = get_random_range(6, 20) + 1
+                if random.randrange(mac_rate) == 0:
+                    it["addMacMax"] = get_random_range(6, 20) + 1
+            if random.randrange(30) == 0:
+                it["addDcMax"] = get_random_range(6, 20) + 1
+            if random.randrange(30) == 0:
+                it["addMcMax"] = get_random_range(6, 20) + 1
+            if random.randrange(30) == 0:
+                it["addScMax"] = get_random_range(6, 20) + 1
+            if mode in (20, 21, 24, 26):         # 耐久 15/20 概率、(6,12)*1000
+                if random.randrange(20) < 15:
+                    add_dura(6, 12, 1000)
+            elif mode == 19:                     # 耐久 3/4 概率、(6,10)*1000
+                if random.randrange(4) < 3:
+                    add_dura(6, 10, 1000)
+            else:                                # 15/22/23：3/4 概率、(6,12)*1000
+                if random.randrange(4) < 3:
+                    add_dura(6, 12, 1000)
+        return it
+
     def count_item(self, p, name: str) -> int:
         if name == "金币":
             return min(p.gold, 2_147_483_647)
@@ -719,7 +827,10 @@ class WorldExtra:
         owner_id = killer.id if killer is not None and isinstance(killer, Player) else -1
         for e in table:
             # 原版概率是 num/den（MonItems 的 `1/4`），倍率在判定时相乘。
-            if not rates.hit(mon, e.item_name, e.sel_point + 1, e.max_point, boost):
+            # 金币无模板不传 std_mode；其余先取模板供 local 规则匹配 StdMode。
+            t = None if e.item_name == "金币" else self.item_template_by_name(e.item_name)
+            if not rates.hit(mon, e.item_name, e.sel_point + 1, e.max_point, boost,
+                             std_mode=t.stdMode if t is not None else None):
                 continue
             pos = self.scatter_pos(m.map, m.x, m.y)
             if pos is None:
@@ -730,11 +841,9 @@ class WorldExtra:
                 gi = GroundItem(self.new_id(), None, gold, pos[0], pos[1],
                                 now_ms(), m.map, owner_id)
             else:
-                t = self.item_template_by_name(e.item_name)
                 if t is None:
                     continue
-                dura = max(1, java_div(t.duraMax * (20 + int(random.random() * 81)), 100))
-                gi = GroundItem(self.new_id(), self.new_item_instance(t, dura), 0,
+                gi = GroundItem(self.new_id(), self.monster_drop_instance(t), 0,
                                 pos[0], pos[1], now_ms(), m.map, owner_id)
             placed = self.add_ground_item(gi)
             # 运维日志（2026-11-29）：每次实际落地一条，便于事后统计爆率、
@@ -773,7 +882,10 @@ class WorldExtra:
         out: list[dict] = []
         log = getattr(self, "drop_log", None)
         for e in table:
-            if not rates.hit(mon, e.item_name, e.sel_point + 1, e.max_point, boost):
+            # 与 drop_loot 同口径：模板先取（金币除外），std_mode 供 local 规则。
+            t = None if e.item_name == "金币" else self.item_template_by_name(e.item_name)
+            if not rates.hit(mon, e.item_name, e.sel_point + 1, e.max_point, boost,
+                             std_mode=t.stdMode if t is not None else None):
                 continue
             if e.item_name == "金币":
                 gold = max(1, java_div(e.count, 2) + int(random.random() * e.count))
@@ -788,11 +900,9 @@ class WorldExtra:
                               chance=f"{e.sel_point + 1}/{e.max_point}",
                               boost=boost, by=p.name)
                 continue
-            t = self.item_template_by_name(e.item_name)
             if t is None:
                 continue
-            dura = max(1, java_div(t.duraMax * (20 + int(random.random() * 81)), 100))
-            out.append(self.new_item_instance(t, dura))
+            out.append(self.monster_drop_instance(t))
             if log is not None:
                 log.event("butch", monster=mon, map=m.map.name if m.map else "",
                           x=m.x, y=m.y, item=e.item_name, gold=0,

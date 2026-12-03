@@ -271,6 +271,23 @@ def test_attack_wear(w, p, sess, service):
           f"types={sess.types()}")
     p.map.actors.pop(m.id, None)
 
+    # 怪物普通极品 btValue[7]（addSource）并入 btWeaponStrong：模板 strong=1 +
+    # addSource=2 → 磨损 Random(5)+2-3；addSource 拉满（如 7）时 wear≤0 不扣耐久、
+    # 也不反向加耐久（_attack_monster 有 ``if wear > 0`` 闸门）。
+    it = p.equipment[1]
+    it["addSource"] = 2
+    check("_weapon_strong = 模板 strong + addSource",
+          service._weapon_strong(p) == 3, str(service._weapon_strong(p)))
+    it["durability"] = 1500
+    it["addSource"] = 7
+    m2 = spawn_mon(w, p, service, add_mon_template(w))
+    service._attack_monster(p, m2)
+    check("addSource 拉满 → wear≤0 不反向加耐久",
+          int(p.equipment[1]["durability"]) == 1500,
+          str(p.equipment[1]["durability"]))
+    it.pop("addSource", None)
+    p.map.actors.pop(m2.id, None)
+
 
 def test_monster_hit_player(w, p, sess, service):
     print("\n[4] 玩家被怪击 → StruckDamage 磨损装备")

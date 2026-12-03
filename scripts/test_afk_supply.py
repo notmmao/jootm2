@@ -22,14 +22,15 @@ import json
 import sys
 import tempfile
 from pathlib import Path
+from types import SimpleNamespace
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from pyserver.afk import (SUPPLY_BUY, SUPPLY_GOTO_ANCHOR, SUPPLY_GOTO_TOWN,  # noqa: E402
                           SUPPLY_RETRY_MS, SUPPLY_SELL, OfflinePilot,
-                          NullSession, amulet_sheets, count_potions,
-                          supply_gate_route)
+                          NullSession, _pick_potion_grade, amulet_sheets,
+                          count_potions, potion_keep, supply_gate_route)
 from pyserver.config import load  # noqa: E402
 from pyserver.db import Database  # noqa: E402
 from pyserver.service import GameService  # noqa: E402
@@ -200,12 +201,74 @@ def main() -> int:
               any(o[2].name.startswith("魔法药") for o in mp_offers),
               str([o[2].name for o in mp_offers][:3]))
 
+        # ---- 3b. 买药选档：按 maxHP/maxMP 40% 选最小够用档（用户 2026-12-03）----
+        # 真实模板恢复量：红 20/50/90/180，蓝 30/80/150/250；
+        # 双回药（太阳水 30/40、强效太阳水 50/80、万年雪霜 100/100）不参与。
+        print("\n=== 3b. 买药选档（max_stat × 40%，整数判据 rec×5 ≥ stat×2）===")
+
+        def potion_offer(name, npc_id=1, px=0, py=0, price=None):
+            t = w.item_template_by_name(name)
+            assert t is not None, f"缺药水模板 {name}"
+            g = {"index": t.index, "price": price if price is not None else t.price}
+            return (SimpleNamespace(id=npc_id, x=px, y=py, name=f"商人{npc_id}"), g, t)
+
+        BLUE = ["魔法药(小量)", "魔法药(中量)", "强效魔法药", "超强魔法药"]
+        blue_offers = [potion_offer(n, npc_id=i + 1) for i, n in enumerate(BLUE)]
+
+        def grade_name(offers, stat):
+            idx = _pick_potion_grade(offers, stat)
+            return next(o[2].name for o in offers if int(o[1]["index"]) == idx)
+
+        check("目标恰好 30（max=75）→ 小蓝", grade_name(blue_offers, 75) == "魔法药(小量)")
+        check("目标略超 30（max=76）→ 中蓝", grade_name(blue_offers, 76) == "魔法药(中量)")
+        check("目标恰好 80（max=200）→ 中蓝", grade_name(blue_offers, 200) == "魔法药(中量)")
+        check("目标超 80（max=201）→ 强效蓝", grade_name(blue_offers, 201) == "强效魔法药")
+        check("目标超 150（max=376）→ 最强档超强蓝",
+              grade_name(blue_offers, 376) == "超强魔法药")
+        check("最强缺货 → 回退最强可用（只到强效 150）",
+              grade_name(blue_offers[:3], 376) == "强效魔法药")
+        check("只剩小蓝 → 回退小蓝",
+              grade_name(blue_offers[:1], 376) == "魔法药(小量)")
+        check("22 级法师 maxMP=323 → 强效魔法药（不选中蓝）",
+              grade_name(blue_offers, 323) == "强效魔法药",
+              f"idx={_pick_potion_grade(blue_offers, 323)}")
+        check("红药同理按 maxHP 选档（max=200 → 强效金创 90）",
+              grade_name([potion_offer(n, npc_id=i + 1) for i, n in
+                          enumerate(["金创药(小量)", "金创药(中量)", "强效金创药",
+                                     "超强金创药"])], 200) == "强效金创药")
+        dual_only = [potion_offer("太阳水"), potion_offer("强效太阳水")]
+        check("只有双回药 → 不参与档位（返回 None）",
+              _pick_potion_grade(dual_only, 323) is None)
+        check("双回药混在候选里也被排除（蓝按纯蓝选）",
+              grade_name(blue_offers + dual_only, 323) == "强效魔法药")
+        check("三职业保留线不变：战(20,0) 法(6,18) 道(10,10)",
+              potion_keep(0) == (20, 0) and potion_keep(1) == (6, 18)
+              and potion_keep(2) == (10, 10))
+        # 缓存商人只能在同档货源里挑，不会把选好的档串回缓存店的低档货
+        cached_small = potion_offer("魔法药(小量)", npc_id=7, px=0, py=0)
+        other_strong = potion_offer("强效魔法药", npc_id=8, px=50, py=50)
+        pilot_probe.supply_npc_id = 7          # 锁定在只卖小蓝的商人
+        picked = pilot_probe._supply_pick_offer(
+            w, p, [o for o in blue_offers + [cached_small, other_strong]
+                   if int(o[1]["index"]) == w.item_template_by_name("强效魔法药").index])
+        check("缓存商人只卖小蓝 → 不串档，仍选别店的强效蓝",
+              picked[0].id == 8, f"npc={picked[0].id}")
+        # 同档多店：价低优先（价格相同再比距离）
+        shop_a = potion_offer("强效魔法药", npc_id=9, px=3, py=3, price=600)
+        shop_b = potion_offer("强效魔法药", npc_id=10, px=30, py=30, price=540)
+        picked = pilot_probe._supply_pick_offer(w, p, [shop_a, shop_b])
+        check("同档多店价低者胜", picked[0].id == 10, f"npc={picked[0].id}")
+        shop_b2 = potion_offer("强效魔法药", npc_id=11, px=1, py=1, price=540)
+        picked = pilot_probe._supply_pick_offer(w, p, [shop_a, shop_b2])
+        check("同价取更近的店", picked[0].id == 11, f"npc={picked[0].id}")
+        pilot_probe.supply_npc_id = 0
+
         print("\n=== 4. 满包触发补给：卖肉到账 → 买药到账 → 回锚点 ===")
         s2 = FakeSession()
         p2 = login(srv, s2, "SupplyA", job=0)
         p2.level = 15
-        p2.hp = p2.max_hp = max(200, p2.max_hp)
-        p2.gold = 5000
+        p2.hp = p2.max_hp = max(200, p2.max_hp)   # 选档目标 80 → 强效金创(90)
+        p2.gold = 20000   # 2026-12-03 起按档选药，强效比小贵（540/瓶），金币备足
         clear_threats(srv, p2)
         check("放到屠夫(313,271)旁", place(srv, p2, 314, 272), f"pos=({p2.x},{p2.y})")
         meat_t = w.item_template_by_name("肉")
@@ -230,13 +293,20 @@ def main() -> int:
               f"active={pilot.active} state={pilot.supply_state} reason={pilot.reason}")
         hp_have, _ = count_potions(w, p2)
         check("买药到账（≥4 瓶血药）", hp_have >= 4, f"hp_potions={hp_have}")
+        strong = w.item_template_by_name("强效金创药")
+        check("战士 maxHP=200 按档买到强效金创药（不再买小蓝价的小瓶）",
+              strong is not None and any(int(it.get("index", 0)) == strong.index
+                                         for it in p2.bag),
+              str([it.get("name") for it in p2.bag][:6]))
         check("肉已卖空",
               not any(t is not None and t.stdMode == 40
                       for it in p2.bag
                       for t in [w.item_templates.get(int(it.get("index", 0)))]),
               f"bag={len(p2.bag)}")
-        check("卖肉收入超过买药支出（金币净增）", p2.gold > 5000,
-              f"gold {5000} → {p2.gold}")
+        # 语义变化（2026-12-03 选档）：强效药单价高于卖肉收入，金币净减是
+        # 预期行为——这里只断言肉卖出 + 药款真实扣了账 + 没触发金币熔断。
+        check("肉卖出且有买药支出（金币 < 起始 20000）",
+              0 < p2.gold < 20000, f"gold 20000 → {p2.gold}")
         check("回锚点（同图且 1 格内）",
               p2.map.name == pilot.anchor_map
               and max(abs(p2.x - pilot.anchor_x), abs(p2.y - pilot.anchor_y)) <= 1,

@@ -635,7 +635,9 @@ MAINT_LEG_RETRY = 3              # 单段路连续失败次数
 # 一键维护修理的装备槽（用户 2026-11-26 点名：衣服、戒指、头盔、手镯、项链、武器）
 MAINT_EQUIP_SLOTS = (U_WEAPON, U_DRESS, U_HELMET, U_NECKLACE,
                      U_RINGL, U_RINGR, U_ARMRINGL, U_ARMRINGR)
-MAINT_REPAIR_DURA_PCT = 50       # 耐久低于上限该比例才修（与离线补给一致）
+# 修理阈值已废除（用户 2026-12-03 拍板）：一键维护改成「一次性修全部磨损」，
+# 只要 dura < durabilityMax 就修（不再有旧 MAINT_REPAIR_DURA_PCT=50 的比例线）。
+# 离线补给的 50%/25% 触发线在 afk.py，与本处无关，保持不变。
 
 MAINT_SELL = "sell"
 MAINT_REPAIR = "repair"
@@ -861,7 +863,7 @@ class MaintenanceFlow:
                 continue
             dura = int(it.get("durability", 0) or 0)
             dmax = int(it.get("durabilityMax", 0) or 0)
-            if not (dmax > 0 and dura * 100 < dmax * MAINT_REPAIR_DURA_PCT):
+            if not (dmax > 0 and dura < dmax):   # 有磨损就修（用户 2026-12-03）
                 continue
             npc = self._repair_npc(srv, w, p, it, t)
             if npc is None:
@@ -2603,10 +2605,10 @@ class AutoPilotManager:
             if slot < len(p.equipment) and p.equipment[slot] is not None:
                 it = p.equipment[slot]
                 d, dm = int(it.get("durability", 0) or 0), int(it.get("durabilityMax", 0) or 0)
-                if dm > 0 and d * 100 < dm * MAINT_REPAIR_DURA_PCT:
+                if dm > 0 and d < dm:            # 有磨损就修（用户 2026-12-03）
                     worn += 1
         if not meat and not worn:
-            return False, "背包里没有肉、身上也没有低耐久装备，无需维护"
+            return False, "背包里没有肉、身上也没有磨损装备，无需维护"
         stamp = now_ms()
         drv = self._maints.get(p.id)
         if drv is None:

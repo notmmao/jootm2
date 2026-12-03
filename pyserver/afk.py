@@ -166,6 +166,35 @@ def is_dual_potion(t) -> bool:
                 and t.acMin > 0 and t.macMin > 0)
 
 
+def _pick_potion_grade(offers, max_stat: int):
+    """按 max_stat 的 40% 目标恢复量选药档（用户 2026-12-03）。
+
+    offers 为 [(npc, goods行, 模板)]（已按红/蓝分类），返回目标档的
+    goods index；调用方把货源过滤到该档后再走 ``_supply_pick_offer``，
+    价格/距离/锁定商人都只在同档货源内生效，不会串档。双回药不参与
+    档位选择（应急物资，清包规则管）。规则：
+      * 目标恢复量 = max_stat × 0.40；整数运算判 rec×5 ≥ max_stat×2，
+        避免浮点误差把「恰好 30」错判进下一档；
+      * 有 ≥目标的档 → 选其中最小档（够用就好，不浪费金币）；
+      * 全部 <目标 → 选最强可用档（缺大药时宁可贵也要续航）。
+    无候选（只卖双回药/空列表）返回 None。
+    """
+    cands = [o for o in offers if not is_dual_potion(o[2])]
+    if not cands:
+        return None
+
+    def rec(o):
+        t = o[2]
+        return max(t.acMin, t.macMin)
+
+    above = [o for o in cands if rec(o) * 5 >= max_stat * 2]
+    if above:
+        best = min(above, key=rec)      # 够用就好：≥目标的最小档
+    else:
+        best = max(cands, key=rec)      # 缺大药：最强可用档兜底
+    return int(best[1]["index"])
+
+
 def excess_potion_cands(w, p) -> list:
     """按 ``POTION_KEEP`` 保留线列出全部**过剩**药水，弱药排前。
 
@@ -1979,14 +2008,25 @@ class OfflinePilot(AutoPilot):
         est = self._supply_potion_target()
         hp_target = min(est, hp_keep) if hp_keep > 0 else 0
         mp_target = min(est, mp_keep) if want_mp else 0
+        # 选档（用户 2026-12-03）：按自身 max_mp/max_hp 的 40% 目标恢复量
+        # 先定档，再把货源过滤到该档才交给 _supply_pick_offer（缓存商人
+        # 也只能在同档里挑，不会给 22 级法师买小蓝）。
         if mp_have < mp_target and mp_offers:
-            offer = self._supply_pick_offer(w, p, mp_offers)
-            if self._supply_buy_once(srv, w, p, now, offer, mp_target - mp_have):
-                return
+            idx = _pick_potion_grade(mp_offers, p.max_mp)
+            grade = ([o for o in mp_offers if int(o[1]["index"]) == idx]
+                     if idx is not None else [])
+            if grade:
+                offer = self._supply_pick_offer(w, p, grade)
+                if self._supply_buy_once(srv, w, p, now, offer, mp_target - mp_have):
+                    return
         if hp_have < hp_target and hp_offers:
-            offer = self._supply_pick_offer(w, p, hp_offers)
-            if self._supply_buy_once(srv, w, p, now, offer, hp_target - hp_have):
-                return
+            idx = _pick_potion_grade(hp_offers, p.max_hp)
+            grade = ([o for o in hp_offers if int(o[1]["index"]) == idx]
+                     if idx is not None else [])
+            if grade:
+                offer = self._supply_pick_offer(w, p, grade)
+                if self._supply_buy_once(srv, w, p, now, offer, hp_target - hp_have):
+                    return
         # 买满（或无可买/金币不够）→ 收工回锚点：保持「各类至少 1 瓶或
         # 无货源」的老口径，补不满不强求（下一轮触发线会再安排进城）。
         hp_have, mp_have = count_potions(w, p)

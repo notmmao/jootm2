@@ -178,7 +178,7 @@ def main() -> int:
         m.map = p.map
         seen: list[float] = []
         orig_hit = DropRates.hit
-        def spy_hit(self, monster, item, num, den, boost=1.0):
+        def spy_hit(self, monster, item, num, den, boost=1.0, std_mode=None):
             seen.append(boost)
             return False
         DropRates.hit = spy_hit

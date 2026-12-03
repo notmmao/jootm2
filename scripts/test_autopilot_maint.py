@@ -465,5 +465,82 @@ run_until(pilot, srv, w, p, steps=40)
 check("7 张全留，无卖无丢", len(p.bag) == 7 and not calls["sell"] and not calls["drop"],
       f"bag={len(p.bag)} sell={calls['sell']} drop={calls['drop']}")
 
+# ---- 一次性修全部磨损（用户 2026-12-03：废除 50% 修理阈值）----
+print("\n[19] 99% 磨损也会修（旧 MAINT_REPAIR_DURA_PCT=50 已废除）")
+pilot, srv, w, p, calls = make_env(
+    meat=[(1, 500)],
+    equipment={U_WEAPON: item(10, 600, durability=99, dmax=100)})
+flow = MaintenanceFlow(started_at=1000)
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=40)
+check("99% 被脱下修理", len(calls["repair"]) == 1 and len(calls["off"]) == 1,
+      f"repair={len(calls['repair'])} off={len(calls['off'])}")
+check("修满穿回、收尾", p.equipment[U_WEAPON]["durability"] == 100
+      and pilot.maint is None)
+
+print("\n[20] 满耐久 100%：只卖肉，不碰装备")
+pilot, srv, w, p, calls = make_env(
+    meat=[(1, 500)],
+    equipment={U_WEAPON: item(10, 600, durability=100, dmax=100)})
+flow = MaintenanceFlow(started_at=1000)
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=20)
+check("卖了 1 块肉", len(calls["sell"]) == 1)
+check("无脱下/修理", len(calls["off"]) == 0 and len(calls["repair"]) == 0,
+      f"off={len(calls['off'])} repair={len(calls['repair'])}")
+check("收尾 maint=None", pilot.maint is None)
+
+print("\n[21] 多件 99/50/1/100%：前三件修，满耐久跳过")
+pilot, srv, w, p, calls = make_env(
+    meat=[(1, 500)],
+    equipment={U_WEAPON: item(10, 601, durability=99, dmax=100),
+               U_DRESS: item(11, 602, durability=50, dmax=100),
+               U_NECKLACE: item(12, 603, durability=1, dmax=100),
+               U_RINGL: item(13, 604, durability=100, dmax=100)})
+flow = MaintenanceFlow(started_at=1000)
+pilot.maint = flow
+run_until(pilot, srv, w, p, steps=60)
+check("三件磨损各修一次", len(calls["repair"]) == 3, f"repair={len(calls['repair'])}")
+check("满耐久戒指没被脱下", len(calls["off"]) == 3
+      and p.equipment[U_RINGL] is not None
+      and p.equipment[U_RINGL]["durability"] == 100,
+      f"off={len(calls['off'])}")
+check("三件都修满穿回", all(p.equipment[s]["durability"] == 100
+                            for s in (U_WEAPON, U_DRESS, U_NECKLACE)),
+      str([p.equipment[s]["durability"] for s in (U_WEAPON, U_DRESS, U_NECKLACE)]))
+check("收尾 maint=None", pilot.maint is None)
+
+print("\n[22] start_maint 预检：无肉+全满拒绝；只要有磨损（哪怕 99%）就受理")
+from pyserver.autopilot import AutoPilotManager  # noqa: E402
+
+_w_start = SimpleNamespace(
+    item_templates={500: SimpleNamespace(stdMode=40, durabilityMax=0, price=20)},
+    send_system=lambda *a, **k: None)
+
+
+def start_env(equip=None, meat_n=0):
+    eq = [None] * EQUIP_SLOTS
+    for slot, (dura, dmax) in (equip or {}).items():
+        eq[slot] = item(20 + slot, 600, durability=dura, dmax=dmax)
+    bag = [item(1 + i, 500, std_mode=40) for i in range(meat_n)]
+    p = SimpleNamespace(id=9, name="T", session=object(), alive=True, dead=False,
+                        bag=bag, equipment=eq)
+    mgr = AutoPilotManager(SimpleNamespace(world=_w_start))
+    mgr.push_maint = lambda *a, **k: None
+    return mgr, p
+
+
+mgr, pp = start_env()
+ok, msg = mgr.start_maint(pp, mode="maint")
+check("无肉+装备全满 → 拒绝（提示改口「磨损装备」）",
+      ok is False and "无需维护" in msg and "磨损" in msg, msg)
+mgr, pp = start_env(equip={U_WEAPON: (99, 100)})
+ok, msg = mgr.start_maint(pp, mode="maint")
+check("99% 磨损一件（无肉）也受理", ok is True and "修 1 件" in msg, msg)
+check("维护流程已挂上", mgr.maint_busy(9))
+mgr, pp = start_env(meat_n=2)
+ok, msg = mgr.start_maint(pp, mode="maint")
+check("只有肉、装备全满 → 受理卖肉", ok is True and "修 0 件" in msg, msg)
+
 print(f"\n结果: {P} PASS / {F} FAIL")
 sys.exit(1 if F else 0)

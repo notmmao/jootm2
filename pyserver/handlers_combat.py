@@ -706,9 +706,16 @@ class CombatHandlers:
 
     def _weapon_strong(self, p) -> int:
         """原版 ``m_AddAbil.btWeaponStrong``：武器的 Strong 属性（本项目
-        ItemTemplate.strong，176 数据一般为 0）。"""
+        ItemTemplate.strong，176 数据一般为 0）+ 怪物掉落普通极品
+        btValue[7]（实例 addSource）。
+
+        原版 ItmUnit.pas:127-130 把 btValue[7] 正值写进 StdItem.Source，
+        ObjBase.pas:3096-3105 再把正 Source 并入 btWeaponStrong（减武器磨损）。
+        """
         t = self._weapon_template(p)
-        return int(getattr(t, "strong", 0) or 0) if t is not None else 0
+        base = int(getattr(t, "strong", 0) or 0) if t is not None else 0
+        it = (p.equipment[U_WEAPON] if p.equipment else None) or {}
+        return base + int(it.get("addSource", 0) or 0)
 
     def _damage_weapon(self, p, amount: int) -> None:
         """武器磨损入口（统一走 GameWorld.do_damage_weapon：原版
@@ -1285,6 +1292,11 @@ class CombatHandlers:
                                       tx, ty, target, blocked)
         fire = {"type": "magicFire", "casterId": p.id, "magicId": magic_id,
                 "effect": t.effect, "targetX": cast_tx, "targetY": cast_ty}
+        # 原版特效绑 TargetActor（PlayScn.pas:1459-1466，magiceff.pas:803-815
+        # 每帧读目标坐标含行走偏移）：有有效目标时带可选 targetId 供前端特效
+        # 跟随（诱惑之光等）；无目标技能不加字段，纯增量、可选。
+        if isinstance(target, (Monster, Player)):
+            fire["targetId"] = target.id
         if blocked:
             fire["blocked"] = True
         w.broadcast_around(p.map, fire, p.x, p.y, SIGHT_RANGE)

@@ -151,6 +151,13 @@ const PASSIVE_MAGICS = new Set([3, 4, 7, 12]);
 // 诱惑之光20 刻意不在此列——它是触屏菜单的核心用途。
 const SELF_MAGICS = new Set([2, 17, 18, 19, 21, 29, 30]);
 
+// 移动端触屏技能键的「智能选目标」分类（用户 2026-12-03 拍板；桌面鼠标/键盘不传 smart）。
+// 只覆盖单体攻击与治愈术，其余技能（战士面向、地面/点目标、自身/群体）保持原有语义。
+// 单体攻击：火球1/大火球5/施毒6/雷电11/灵魂火符13/诱惑之光20/圣言32。
+const SMART_ATTACK_MAGICS = new Set([1, 5, 6, 11, 13, 20, 32]);
+// 友方单体：治愈术 2（只治自己/其他玩家/自己宝宝，不搜最近友方）。
+const SMART_ALLY_MAGICS = new Set([2]);
+
 // ---- 技能特效帧（magic/magic2 库，对齐原版 EffectBase + EXPLOSIONBASE 简化映射）----
 // 每项 = 起始帧 + 连续帧数，动画帧间隔约 80ms（原版 NextFrameTime）。
 // 帧号对齐原版 EffectBase[Effect-1] 表：命中爆炸 = EffectBase + EXPLOSIONBASE(170)，
@@ -402,7 +409,7 @@ export class PlayScene extends Scene {
             onAttack: () => this._touchAttack(),
             onPick: () => this._touchPick(),
             onPotion: () => { this._takeOverAuto(); this._useQuickSlot(0); },
-            onSkill: (n) => { this._takeOverAuto(); this._castFromSlot(n); },
+            onSkill: (n) => { this._takeOverAuto(); this._castFromSlot(n, true); },
             onBag: () => this._toggleBag(),
             onMap: () => this._cycleMapView(),
             onMenu: () => { if (!this._closeTopWindow()) this._toggleSystemMenu(); },
@@ -1574,12 +1581,13 @@ export class PlayScene extends Scene {
             + 'font-family:SimSun,serif;font-size:12px;padding:0 2px;pointer-events:auto;display:none;';
     }
 
-    // F1-F8 施法：按快捷键 key（F11 技能设置页绑定）查找技能
-    _castFromSlot(fkey) {
+    // F1-F8 施法：按快捷键 key（F11 技能设置页绑定）查找技能。
+    // smart=true 仅由触屏技能键传入（智能选目标）；物理键盘保持 false。
+    _castFromSlot(fkey, smart = false) {
         const skills = this.self && this.self.skills ? this.self.skills : {};
         for (const [magicId, sk] of Object.entries(skills)) {
             if (sk && sk.key === fkey) {
-                this._castMagic(Number(magicId));
+                this._castMagic(Number(magicId), null, smart);
                 return;
             }
         }
@@ -1588,12 +1596,28 @@ export class PlayScene extends Scene {
         this._log(`F${fkey} 没有绑定技能（F11 技能页 → 点技能 → 设快捷键）`, '#c9a24a');
     }
 
-    _castMagic(magicId, explicitTarget = null) {
+    _castMagic(magicId, explicitTarget = null, smart = false) {
         // 纯被动技能（基本剑术3/精神力战法4/攻杀7）不可施放
         if (PASSIVE_MAGICS.has(magicId)) return;
         // 原版 ClMain.pas:2421 施法前提是 CanNextAction（上一个动作播完）；
         // 没有这道闸，治愈/施毒可以插在攻击动作里连续按，恢复完全不打断进攻节奏。
         if (!this._isIdle()) return;
+        // 触屏技能键智能选目标（桌面鼠标/键盘与长按显式目标都不传 smart，行为不变）。
+        // 必须在设置 _action='spell' 之前解析：找不到合法目标就直接返回——
+        // 零发包 / 零耗蓝 / 零服务端 CD，也不留 360ms 施法动作锁。
+        let smartTarget = null;
+        if (smart === true) {
+            if (SMART_ATTACK_MAGICS.has(magicId)) {
+                smartTarget = this._smartAttackTarget(explicitTarget);
+                if (!smartTarget) {
+                    this._log('附近没有可施法目标', '#c9a24a');
+                    return;
+                }
+            } else if (SMART_ALLY_MAGICS.has(magicId)) {
+                // 永远有目标：合法友方，否则自己（不搜最近友方）。
+                smartTarget = this._smartAllyTarget(explicitTarget);
+            }
+        }
         // 本地立刻进施法动作（不等服务端回包）： SPELL_ANIM_MS 内 _isIdle()=false，
         // 攻击/移动被锁住——对应原版 g_dwMagicDelayTime = 200 + Magic.DB Delay。
         if (this.self) {
@@ -1608,6 +1632,16 @@ export class PlayScene extends Scene {
         // 法师/道士技能：朝鼠标位置释放（原版 UseMagic：MagicTarget=FocusCret，无则取鼠标格子坐标）
         const { tx, ty } = this._gridFromXY(this._lastMouse.mx, this._lastMouse.my);
         let targetId = 0, targX = tx, targY = ty;
+        if (smartTarget) {
+            // 智能目标直接以实体坐标为落点。治愈默认自己时也取自己脚下，不能
+            // 用最后鼠标位置——触屏从没悬停过鼠标，(0,0) 会超出服务端施法半径
+            // （Magic.pas:266 逐轴 8 格）白扣蓝。
+            targetId = smartTarget.id;
+            targX = smartTarget.x;
+            targY = smartTarget.y;
+            this.conn.send('castMagic', { magicId, targetX: targX, targetY: targY, targetId });
+            return;
+        }
         // 目标优先级：显式目标（触屏菜单点选）> 鼠标悬停 > 触屏锁定的 castTarget。
         // 触屏没有 hover，magicTarget 永远为 null；若不回退 castTarget，
         // targetId=0 → 服务端 CastTarget=nil → 诱惑之光/施毒等目标技能全部失效。
@@ -1622,6 +1656,77 @@ export class PlayScene extends Scene {
             targX = t.x; targY = t.y;
         }
         this.conn.send('castMagic', { magicId, targetX: targX, targetY: targY, targetId });
+    }
+
+    // ---- 触屏智能选目标（用户 2026-12-03 拍板）--------------------------------
+    /** 智能攻击目标是否合法：只选当前图（换图时 entities 会被清空）、
+     *  屏内可见、存活且未成尸的敌方怪。玩家/自己/自家宝宝（masterId=自己）一律排除，
+     *  与 _touchAttack/_actorAtScreen 的既有过滤口径一致。 */
+    _smartAttackValid(e) {
+        if (!e || !this.self) return false;
+        if (e.id === this.self.id) return false;
+        if (e.type !== 'monster') return false;
+        if (e.dead || e._corpse || e.alive === false) return false;
+        if (e.hp == null || e.hp <= 0) return false;
+        if (this._isOwnSlave(e)) return false;
+        // 服务端施法半径 8 格（Magic.pas:266、handlers_combat.py 先扣 MP 再判
+        // |dx|/|dy|>8 放弃）：镜头横向可见约 ±11 格，9~11 格的目标会被选中后
+        // 白扣蓝 spellFail。智能选敌必须同时满足 ≤8 格，否则视为无目标。
+        if (this._dist(this.self, e) > 8) return false;
+        return this._isOnScreen(e);
+    }
+
+    /** 触屏攻击智能选敌：有效显式/悬停目标 > 有效 castTarget > 屏内最近活怪。
+     *  同距用 id 小者优先，避免 entities 迭代顺序抖动导致目标来回跳。
+     *  返回 null = 没有任何合法目标（调用方提示并零发包返回）。 */
+    _smartAttackTarget(explicitTarget) {
+        const hover = explicitTarget || this.magicTarget;
+        if (this._smartAttackValid(hover)) return hover;
+        const locked = this.castTarget != null ? this.entities.get(this.castTarget) : null;
+        if (this._smartAttackValid(locked)) return locked;
+        let best = null, bestD = Infinity, bestId = Infinity;
+        for (const e of this.entities.values()) {
+            if (!this._smartAttackValid(e)) continue;
+            const d = this._dist(this.self, e);
+            if (d < bestD || (d === bestD && e.id < bestId)) {
+                best = e; bestD = d; bestId = e.id;
+            }
+        }
+        return best;
+    }
+
+    /** 触屏治愈智能选友：有效显式友方 > 悬停友方 > castTarget 友方，否则自己。
+     *  只认自己 / 其他玩家 / 自家宝宝（masterId=自己）；野生怪与他人宝宝不可选，
+     *  也不主动搜最近友方。 */
+    _smartAllyTarget(explicitTarget) {
+        const locked = this.castTarget != null ? this.entities.get(this.castTarget) : null;
+        for (const c of [explicitTarget, this.magicTarget, locked]) {
+            if (this._smartAllyValid(c)) return c;
+        }
+        return this.self;
+    }
+
+    _smartAllyValid(e) {
+        if (!e || !this.self) return false;
+        if (e.id === this.self.id) return true;
+        if (e.dead || e._corpse || e.alive === false) return false;
+        if (e.hp != null && e.hp <= 0) return false;
+        if (e.type === 'player') return true;     // 其他玩家
+        return this._isOwnSlave(e);               // 自己宝宝；野生怪/他人宝宝为 false
+    }
+
+    /** 目标是否在前端镜头可见范围内。依据与渲染裁剪同一份 MapActor.visibleRange
+     *  （map/MapActor.mjs:61，render 用的同一个函数）。地图尚未就绪时退回服务端
+     *  视野半径 12 格（pyserver SIGHT_RANGE），因为实体快照本身就来自该视野。 */
+    _isOnScreen(e) {
+        if (!e || !this.self) return true;
+        const ma = this.mapActor;
+        if (!ma || !ma.map || typeof ma._visibleRange !== 'function') {
+            return this._dist(this.self, e) <= 12;
+        }
+        const r = ma._visibleRange(ma.map, ma._cx, ma._cy);
+        return e.x >= r.left && e.x <= r.right
+            && e.y >= r.top && e.y <= r.bottom;
     }
 
     // 朝目标点移动一步（原版 ProcessActionMessages：每步按当前坐标重算朝目标的方向）
@@ -2327,6 +2432,7 @@ export class PlayScene extends Scene {
                         // 正在播死亡动画（稻草人 SM_NOWDEATH 火焰爆炸）时别掐掉，
                         // 否则 entityAdd(corpse) 会把刚设的 die 腰斩成定格帧。
                         const dying = cur._action === 'die' && cur._dieUntil && Date.now() < cur._dieUntil;
+                        this._clearMoveInterpolation(cur);
                         if (!dying) {
                             cur._action = 'death';
                             cur._dieUntil = 0;
@@ -2361,6 +2467,18 @@ export class PlayScene extends Scene {
                 }
                 const e = this.entities.get(msg.id);
                 if (e) {
+                    // 尸体不消费移动（不写插值、不切 walk）：怪死在移动中途时，
+                    // 服务端不再发它的 move，但缓冲里晚到的步会落到尸体头上，
+                    // 造成「死亡怪轻微位移」。复活消息（alive）会重置视觉状态。
+                    if (e._corpse || e.alive === false) break;
+                    // 出土/复活动作（death 段正向播）未播完：原版 Actor.pas:1622
+                    // 动作未结束不消费下一条消息。最小机制：只覆盖单槽 _pendingMove，
+                    // 不改显示坐标、不启动插值、不切动作；到期由渲染循环衔接。
+                    if (e._actionUntil && Date.now() < e._actionUntil) {
+                        e._pendingMove = { x: msg.x, y: msg.y,
+                                           dir: msg.dir, run: msg.run, rush: msg.rush };
+                        break;
+                    }
                     const moved = (e.x !== msg.x || e.y !== msg.y);
                     if (!moved) {
                         // 纯转向（位置不变，如攻击/挖肉前转身）：人还在走就排队，
@@ -2591,8 +2709,12 @@ export class PlayScene extends Scene {
                 if (ent && (!this.self || ent.id !== this.self.id)) {
                     this.entities.set(ent.id, ent);
                     this._registerSound(ent);
+                    this._clearMoveInterpolation(ent);
                     ent._action = 'digup';
                     ent._actionAt = Date.now();
+                    // 到期前到达的 move 进单槽缓存（原版 Actor.pas:1622 动作未
+                    // 结束不消费下一条消息）；时长按该实体 death 段帧数×ftime。
+                    ent._actionUntil = Date.now() + this._deathSegMs(ent);
                     this._spawnFx({ kind: 'digDust', x: msg.x, y: msg.y, dir: msg.dir || 0 });
                 }
                 break;
@@ -2622,12 +2744,16 @@ export class PlayScene extends Scene {
                 if (ent && (!this.self || ent.id !== this.self.id)) {
                     this.entities.set(ent.id, ent);
                     this._registerSound(ent);
+                    // 复活重新初始化视觉状态：清尸体遗留的插值/挂起 move，
+                    // 动作 = ActDeath 段正向播（躺尸抖一下站起来），期间 move 缓存。
+                    this._clearMoveInterpolation(ent);
                     ent.alive = true;
                     ent._corpse = false;
                     ent._dieUntil = 0;
                     ent.skeleton = false;
                     ent._action = 'alive';
                     ent._actionAt = Date.now();
+                    ent._actionUntil = Date.now() + this._deathSegMs(ent);
                 }
                 break;
             }
@@ -2641,6 +2767,9 @@ export class PlayScene extends Scene {
                 if (e) {
                     e._corpse = true;
                     e.alive = false;
+                    // 清移动插值/挂起 move：死了不能再滑步（「死亡怪轻微位移」根因），
+                    // 挂起的 digup/alive 到期计时也随之作废。
+                    this._clearMoveInterpolation(e);
                     // 原版 Actor.pas:1430-1434 的 SM_DEATH 把 StartFrame 直接
                     // 定格到 ActDie 末帧，**怪物不播倒地动画**（只有玩家自己
                     // SM_NOWDEATH 播完整 ActDie，见 :1436-1441；特殊类
@@ -2801,8 +2930,11 @@ export class PlayScene extends Scene {
                     // 自身特效（抗拒火环/地狱雷光）：在施法者位置播放
                     this._spawnFx({ kind: 'hit', fx: vfx.self, x: c.x, y: c.y });
                 } else if (vfx && vfx.hit && !vfx.fly) {
-                    // 定点命中（爆裂/冰咆哮/圣言/治愈等）：直接在目标点播放
-                    this._spawnFx({ kind: 'hit', fx: vfx.hit, x: tx, y: ty });
+                    // 定点命中（爆裂/冰咆哮/圣言/治愈等）：直接在目标点播放。
+                    // 带上 magicId/targetId：诱惑之光（原版 PlayScn.pas:1459-1466
+                    // 特效绑 TargetActor）渲染时按目标当前位置画，其余技能忽略。
+                    this._spawnFx({ kind: 'hit', fx: vfx.hit, x: tx, y: ty,
+                                    magicId: msg.magicId, targetId: msg.targetId });
                 }
                 break;
             }
@@ -3652,6 +3784,31 @@ export class PlayScene extends Scene {
     }
 
     /**
+     * 清掉实体的移动插值与挂起动作状态。死亡（death / entityAdd corpse）时
+     * 必须调用：move 写下的 _fromX/_moveAt 若不清，渲染会继续对尸体应用
+     * 「旧格滑向新格」偏移——怪死在中途就滑着躺下（用户反馈「死亡怪轻微位移」）。
+     * 复活（alive）/出土（digUp）重置视觉状态时也走这里。
+     */
+    _clearMoveInterpolation(e) {
+        e._moveAt = null;
+        e._fromX = null;
+        e._fromY = null;
+        e._stepDur = null;
+        e._pendingMove = null;   // digup/alive 期间缓存的待衔接 move（单槽）
+        e._actionUntil = 0;      // digup/alive 动作完成时刻
+    }
+
+    /**
+     * digup/alive 动作时长：death 段正向播的帧数×ftime（ActorSprite MON_SEG
+     * 把 digup/alive 都映射到 death 段，这里取同一份段表，不硬编码帧数）。
+     */
+    _deathSegMs(e) {
+        const segs = e.type === 'npc' ? A.npcAction(e.appr) : A.raceByPM(e.raceImg);
+        const seg = segs && (segs.death || segs.die);
+        return seg && seg.ftime > 0 ? seg.frame * seg.ftime : 0;
+    }
+
+    /**
      * 播放一个原地动作 / 转向：act = { action?, dir?, fns?: [() => void] }。
      * 原版客户端每个 actor 有消息队列，ProcMsg 只在当前动作（含走一步）播完、
      * IsIdle 时才取下一条——走路中收到的 SM_HIT / SM_SITDOWN / SM_TURN 不会
@@ -3724,16 +3881,12 @@ export class PlayScene extends Scene {
             cur._action = 'struck'; cur._actionAt = Date.now();
         }
         this._spawnDamageNumber(cur.x, cur.y, msg.damage, msg.magicId);
-        // 魔法命中特效（攻击类技能在目标位置爆炸/雷击）。
-        // 带弹道的技能（vfx.fly：火球/大火球/灵魂火符系）不在这里爆——本服施法
-        // 即时结算（无原版 RM_DELAYMAGIC 飞行队列，§232 留案①），attack 消息与
-        // magicFire 同刻到达；若这里再放一次 boomSoulfu，就是用户反馈的
-        // 「起手怪身先炸一次、符落地又炸第二次」。爆炸归弹道落地一路
-        // （_tickFx fly 分支 :6527，含命中音效），这里只负责受击与飘字。
-        const vfxHit = msg.magicId ? MAGIC_VFX[msg.magicId] : null;
-        if (vfxHit && vfxHit.hit && !vfxHit.fly) {
-            this._spawnFx({ kind: 'hit', fx: vfxHit.hit, x: cur.x, y: cur.y });
-        }
+        // 魔法命中特效统一只由 magicFire 一路创建：带弹道的技能（vfx.fly：
+        // 火球/大火球/灵魂火符系）由弹道落地爆炸（_tickFx fly 分支）；非 fly
+        // 定点技能（雷电/爆裂/冰咆哮/圣言等）由 magicFire 直达分支在目标点
+        // 播放。历史上这里对非 fly 也补一次 _spawnFx，与 magicFire 同位双 spawn
+        // （相差约 200ms 叠成「画面劈两次」，§233 遗留③）。这里只负责受击
+        // 动作与伤害飘字。
     }
 
     // ---- 大地图普通点击自动导航（GM Ctrl+点击传送走另一条链路）---------------
@@ -6170,6 +6323,24 @@ export class PlayScene extends Scene {
             }
             // 挂起的原地动作/转向：画面站定（或超时）后补播（§126，含 §114 施法排队）
             if (e._pendingAct) this._flushPendingAction(e, now);
+            // digup/alive 动作到期：归位 stand，并按现有 move 路径衔接缓存的
+            // 最新一条（原版 Actor.pas:1622 动作结束后才消费下一条消息）
+            if (e._actionUntil && now >= e._actionUntil) {
+                e._actionUntil = 0;
+                if (e._action === 'digup' || e._action === 'alive') {
+                    e._action = 'stand';
+                    e._actionAt = now;
+                }
+                const pm = e._pendingMove;
+                if (pm) {
+                    e._pendingMove = null;
+                    const m = { type: 'move', id: e.id, x: pm.x, y: pm.y };
+                    if (pm.dir != null) m.dir = pm.dir;
+                    if (pm.run) m.run = true;
+                    if (pm.rush) m.rush = true;
+                    this.onMessage('move', m);
+                }
+            }
             // 攻击/施法/受击/挖肉动作播放完回站立（动作完成，解除 _isIdle 锁定，可进行下一次攻击/施法）
             const animMs = e._action === 'sitdown' ? SITDOWN_ANIM_MS
                 : (e._action === 'spell' ? SPELL_ANIM_MS
@@ -6187,8 +6358,10 @@ export class PlayScene extends Scene {
                 // self 走动画偏移：从逻辑格滑向过渡位置 _viewX（地图反向偏移共用 _viewX）
                 ox = (this._viewX - e.x) * 48;
                 oy = (this._viewY - e.y) * 32;
-            } else if (e._moveAt != null && e._fromX != null) {
-                // 怪物/NPC 移动过渡：从旧格滑到新格（时长对齐 walk 动画周期）
+            } else if (e._moveAt != null && e._fromX != null
+                    && !e._corpse && e.alive !== false) {
+                // 怪物/NPC 移动过渡：从旧格滑到新格（时长对齐 walk 动画周期）。
+                // 尸体强制零偏移（death 已清插值字段，这里是兜底）
                 const t = (now - e._moveAt) / (e._stepDur || MONSTER_MOVE_DUR);
                 if (t < 1) {
                     ox = (e._fromX - e.x) * 48 * (1 - t);
@@ -6713,7 +6886,29 @@ export class PlayScene extends Scene {
                 const def = FX_FRAMES[fx.fx];
                 const frame = Math.floor(elapsed / (def.ft || 80));
                 if (frame >= def.frames) continue;   // 播放完移除
-                this._drawFx(ctx, def, frame, fx.x, fx.y);
+                // 诱惑之光跟随目标（原版 magiceff.pas:803-815 每帧读
+                // TargetActor.m_nRx/m_nRy + m_nShiftX/m_nShiftY 含行走亚格偏移；
+                // PlayScn.pas:1459-1466 magnumb=18(诱惑) 绑 TargetActor）。
+                // 仅 magicId===20 跟随；目标不存在/已删则回退创建时固定点。
+                let fxOx = 0, fxOy = 0;
+                const tgt = (fx.magicId === 20 && fx.targetId != null)
+                    ? this.entities.get(fx.targetId) : null;
+                if (tgt) {
+                    fx.x = tgt.x; fx.y = tgt.y;
+                    if (tgt._corpse || tgt.alive === false) {
+                        fxOx = 0; fxOy = 0;   // 尸体零偏移
+                    } else if (tgt.id === this.self?.id) {
+                        fxOx = (this._viewX - tgt.x) * 48;
+                        fxOy = (this._viewY - tgt.y) * 32;
+                    } else if (tgt._moveAt != null && tgt._fromX != null) {
+                        const t = (now - tgt._moveAt) / (tgt._stepDur || MONSTER_MOVE_DUR);
+                        if (t < 1) {
+                            fxOx = (tgt._fromX - tgt.x) * 48 * (1 - t);
+                            fxOy = (tgt._fromY - tgt.y) * 32 * (1 - t);
+                        }
+                    }
+                }
+                this._drawFx(ctx, def, frame, fx.x, fx.y, fxOx, fxOy);
                 survivors.push(fx);
             }
         }

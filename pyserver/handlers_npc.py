@@ -218,8 +218,9 @@ class NpcHandlers:
           时卖最贵，偏低打折，超过 DuraMax 反而暴跌（原版 else 分支就是减价，
           照抄）。
         - StdMode 43 矿：UserDuraMax 强制 ≥10000，纯度同上逻辑（超上限按 1.3 倍）。
-        - 其余 StdMode > 4（武器装备）：升级点数 btValue[0..7] 加价（本项目无
-          升级系统 → n14=0 跳过）→ 按 DuraMax 比例折算 → 磨损折旧。
+        - 其余 StdMode > 4（武器装备）：升级点数 btValue[0..7] 加价（本项目
+          btValue 载体是怪物普通极品的 add* 字段，白板恒 0 跳过）→ 按
+          DuraMax 比例折算 → 磨损折旧。
         肉/矿走完自身分支后还会再走一遍装备折旧段（原版三个 if 顺序执行），
         属原版行为，照抄。
         """
@@ -245,8 +246,26 @@ class NpcHandlers:
                 else:
                     n10 += delphi_round(n10 / dumax * 1.3 * (dumax - dura))
             if t.stdMode > 4:                         # 装备折旧段（:1880-1915）
-                # n14 = sum(btValue[0..7])：升级属性点，本项目无升级 → 恒 0，
-                # ``n10 div 5 * n14`` 加价段跳过。
+                # n14 = 升级/极品属性点 btValue[0..7]（原版 :1882-1907）：
+                # 实例的 add* 字段即 btValue 的解码形态（怪物普通极品，
+                # world_extra.monster_drop_instance）。武器 5/6：btValue[6]
+                # （攻速侧 addMacMax）>10 计 (值-10)*2、≤10 计 0，其余求和
+                # （原版 if (nC<>4) or (nC<>9) 恒真，b0..b7 全走，照抄）；
+                # 非装备：b0..b7 直接求和。命中后 ``n10 := n10 div 5 * n14``
+                # 是**替换**（每点 20%），不是加法——原版 :1908-1911。
+                if t.stdMode in (5, 6):
+                    speed_add = int(it.get("addMacMax", 0) or 0)
+                    n14 = sum(int(it.get(k, 0) or 0) for k in
+                              ("addDcMax", "addMcMax", "addScMax", "addAcMax",
+                               "addAcMin", "addMacMin", "addSource"))
+                    if speed_add > 10:
+                        n14 += (speed_add - 10) * 2
+                else:
+                    n14 = sum(int(it.get(k, 0) or 0) for k in
+                              ("addAcMax", "addMacMax", "addDcMax", "addMcMax",
+                               "addScMax", "addAcMin", "addMacMin", "addSource"))
+                if n14 > 0:
+                    n10 = n10 // 5 * n14
                 n10 = delphi_round(n10 / t.duraMax * dumax)
                 n20 = n10 / 2.0 / dumax * (dumax - dura)
                 n10 = max(2, delphi_round(n10 - n20))

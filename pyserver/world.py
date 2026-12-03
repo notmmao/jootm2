@@ -820,6 +820,16 @@ class Player(Actor):
             if t is None:
                 continue
             mode = t.stdMode
+            # 怪物掉落普通极品（RandomUpgradeItem）的 add* 加值：只加**上限**
+            # 侧（ItmUnit.pas GetItemAddValue :117-157 并入 HiByte），与武器
+            # 升级 upDc/upMc/upSc（GetUpgradeStdItem 链路）完全分离。
+            add_dc = int(it.get("addDcMax", 0) or 0)
+            add_mc = int(it.get("addMcMax", 0) or 0)
+            add_sc = int(it.get("addScMax", 0) or 0)
+            add_ac = int(it.get("addAcMax", 0) or 0)
+            add_mac = int(it.get("addMacMax", 0) or 0)
+            add_ac_lo = int(it.get("addAcMin", 0) or 0)   # 武器 btValue[3] 幸运侧
+            add_mac_lo = int(it.get("addMacMin", 0) or 0)  # 武器 btValue[4] 诅咒侧
             # 原版 itmunit.GetUpgradeStdItem（:543-549）：Desc[0..2] 加到
             # DC/MC/SC 的**上限**（HiByte）；武器升级成功后首次命中才写入。
             if slot == U_WEAPON:
@@ -827,40 +837,44 @@ class Player(Actor):
                 c["mcMax"] += int(it.get("upMc", 0) or 0)
                 c["scMax"] += int(it.get("upSc", 0) or 0)
             if mode in (5, 6):                       # 武器：AC=准确/幸运，MAC=攻速/诅咒
-                c["hit"] += t.acMax
-                c["luck"] += t.acMin
-                c["unluck"] += t.macMin
+                c["hit"] += t.acMax + add_ac         # btValue[5] 准确侧
+                c["luck"] += t.acMin + add_ac_lo     # btValue[3] 幸运侧
+                c["unluck"] += t.macMin + add_mac_lo
                 c["hitSpeed"] += t.macMax - 10 if t.macMax > 10 else -t.macMax
+                # 攻速加值（btValue[6]）按同款 macMax>10 规则折算：
+                # >10（原版 1/3 写 nIncp+10）→ 命中加速；≤10 → 反向（减速）
+                if add_mac:
+                    c["hitSpeed"] += add_mac - 10 if add_mac > 10 else -add_mac
             elif mode == 19:                         # 项链：魔躲 / 幸运
-                c["antiMagic"] += t.acMax
-                c["unluck"] += t.macMin
-                c["luck"] += t.macMax
+                c["antiMagic"] += t.acMax + add_ac
+                c["unluck"] += t.macMin + add_mac_lo
+                c["luck"] += t.macMax + add_mac
             elif mode in (20, 24):                   # 项链 / 手镯：准确 / 敏捷
-                c["hit"] += t.acMax
-                c["speed"] += t.macMax
+                c["hit"] += t.acMax + add_ac
+                c["speed"] += t.macMax + add_mac
             elif mode == 21:                         # 回血 / 回蓝 / 攻速
-                c["healthRecover"] += t.acMax
-                c["spellRecover"] += t.macMax
-                c["hitSpeed"] += t.acMin - t.macMin
+                c["healthRecover"] += t.acMax + add_ac
+                c["spellRecover"] += t.macMax + add_mac
+                c["hitSpeed"] += (t.acMin + add_ac_lo) - (t.macMin + add_mac_lo)
             elif mode == 23:                         # 毒抗 / 解毒 / 攻速
-                c["antiPoison"] += t.acMax
-                c["poisonRecover"] += t.macMax
-                c["hitSpeed"] += t.acMin - t.macMin
+                c["antiPoison"] += t.acMax + add_ac
+                c["poisonRecover"] += t.macMax + add_mac
+                c["hitSpeed"] += (t.acMin + add_ac_lo) - (t.macMin + add_mac_lo)
             elif mode == 53:                         # 宝石：HP/MP 加成
                 hp_add += t.hpAdd
                 mp_add += t.mpAdd
             else:                                    # 其余类型 AC/MAC 即防御
                 c["acMin"] += t.acMin
-                c["acMax"] += t.acMax
+                c["acMax"] += t.acMax + add_ac
                 c["macMin"] += t.macMin
-                c["macMax"] += t.macMax
-            # DC/MC/SC 对所有 StdMode 统一累加
+                c["macMax"] += t.macMax + add_mac
+            # DC/MC/SC 对所有 StdMode 统一累加（极品加值同并入上限）
             c["dcMin"] += t.dcMin
-            c["dcMax"] += t.dcMax
+            c["dcMax"] += t.dcMax + add_dc
             c["mcMin"] += t.mcMin
-            c["mcMax"] += t.mcMax
+            c["mcMax"] += t.mcMax + add_mc
             c["scMin"] += t.scMin
-            c["scMax"] += t.scMax
+            c["scMax"] += t.scMax + add_sc
 
             shape = t.shape
             if shape == SHAPE_PARALYSIS_WEAPON:
@@ -1017,6 +1031,23 @@ class Player(Actor):
             # 里是 327xx 高位（GM 标记之类），**与幸运无关**——旧口径作废。
             # 本项目油值存实例 lucky（可负=诅咒，合并显示）。
             base_luck = t.acMin if t.stdMode in (5, 6) else 0
+            # 普通极品 add*（RandomUpgradeItem）：下发合并后的实际值，
+            # tooltip 与 recompute 战斗属性一致。武器 ac/mac 低字侧并入
+            # 幸运/诅咒显示位，高字侧并入准确/攻速。
+            add_dc = int(it.get("addDcMax", 0) or 0)
+            add_mc = int(it.get("addMcMax", 0) or 0)
+            add_sc = int(it.get("addScMax", 0) or 0)
+            add_ac = int(it.get("addAcMax", 0) or 0)
+            add_mac = int(it.get("addMacMax", 0) or 0)
+            add_ac_lo = int(it.get("addAcMin", 0) or 0)
+            add_mac_lo = int(it.get("addMacMin", 0) or 0)
+            if t.stdMode in (5, 6):
+                base_luck += add_ac_lo
+                ac, ac_max = t.acMin + add_ac_lo, t.acMax + add_ac
+                mac, mac_max = t.macMin + add_mac_lo, t.macMax + add_mac
+            else:
+                ac, ac_max = t.acMin, t.acMax + add_ac
+                mac, mac_max = t.macMin, t.macMax + add_mac
             o["lucky"] = base_luck + int(it.get("lucky", 0))
             # 客户端属性框拿的是 GetUpgradeStdItem 处理后的 std（ObjBase.pas:
             # 10481），升级加点必须体现在 dcMax/mcMax/scMax 上，否则武器
@@ -1025,11 +1056,11 @@ class Player(Actor):
             up_mc = int(it.get("upMc", 0) or 0)
             up_sc = int(it.get("upSc", 0) or 0)
             o.update(stdMode=t.stdMode, shape=t.shape, weight=t.weight,
-                     dc=t.dcMin, dcMax=t.dcMax + up_dc,
-                     mc=t.mcMin, mcMax=t.mcMax + up_mc,
-                     sc=t.scMin, scMax=t.scMax + up_sc,
-                     ac=t.acMin, acMax=t.acMax,
-                     mac=t.macMin, macMax=t.macMax, need=t.need,
+                     dc=t.dcMin, dcMax=t.dcMax + up_dc + add_dc,
+                     mc=t.mcMin, mcMax=t.mcMax + up_mc + add_mc,
+                     sc=t.scMin, scMax=t.scMax + up_sc + add_sc,
+                     ac=ac, acMax=ac_max,
+                     mac=mac, macMax=mac_max, need=t.need,
                      needLevel=self._book_need_level(world, t))
         return o
 

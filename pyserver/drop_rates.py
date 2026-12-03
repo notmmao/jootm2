@@ -22,6 +22,12 @@
 
 概率封顶 100%；经验倍率 0 也能生效（该怪物不给经验）。
 ``magicTrain`` 0 = 技能不再升级；原始需求见 ``mud2/DB/Magic.csv`` 的 L1/L2/L3Train。
+
+``local`` 是局部规则：只对「指定怪物 × 指定 StdMode」的条目再乘一档倍率
+（在全局/物品/怪物倍率之后、活动 boost 之前相乘），用于怪名+物品类别的
+精细调节（如僵尸系技能书）。规则重叠（同一怪物同一 StdMode 命中两条）、
+monsters 非法或 rate 非法时整份配置拒绝、按全 1.0 运行。
+
 文件缺失或字段非法时全部按 1.0 处理，不影响启动。
 旧文件名 ``config/drop_rates.json`` 仍可读取（兼容用，新配置请用 game_rates.json）。
 """
@@ -45,6 +51,16 @@ def _rate(value: Any, default: float = 1.0) -> float:
 
 
 @dataclass(frozen=True, slots=True)
+class LocalRule:
+    """局部规则：``monster ∈ monsters 且 std_mode ∈ std_modes`` 时概率乘 ``rate``。"""
+
+    name: str
+    monsters: tuple[str, ...]
+    std_modes: tuple[int, ...]
+    rate: float
+
+
+@dataclass(frozen=True, slots=True)
 class DropRates:
     """一组掉落倍率。默认 1.0 等价于「完全按原版 MonItems」。"""
 
@@ -55,11 +71,15 @@ class DropRates:
     magic_train: float = 1.0
     monsters: dict[str, dict[str, float]] = field(default_factory=dict)
     items: dict[str, float] = field(default_factory=dict)
+    local: tuple[LocalRule, ...] = ()
 
-    def probability(self, monster: str, item_name: str, boost: float = 1.0) -> float:
+    def probability(self, monster: str, item_name: str, boost: float = 1.0,
+                    std_mode: int | None = None) -> float:
         """返回该怪物掉该物品的概率倍率（1.0 = 原版）。
 
-        ``boost`` 用于活动期额外相乘（周末双倍），不写回配置表。
+        ``boost`` 用于活动期额外相乘（周末双倍），不写回配置表；
+        ``std_mode`` 供 local 规则匹配（金币条目无模板，传 None 永不命中）。
+        顺序：全局 → 物品 → 怪物 → local → boost。
         """
         is_gold = item_name == GOLD_ITEM
         rate = self.gold if is_gold else self.item
@@ -67,6 +87,9 @@ class DropRates:
         per = self.monsters.get(monster)
         if per:
             rate *= per.get("gold" if is_gold else "item", 1.0)
+        for rule in self.local:
+            if monster in rule.monsters and std_mode in rule.std_modes:
+                rate *= rule.rate
         return max(0.0, rate * boost)
 
     def amount(self, monster: str) -> float:
@@ -94,11 +117,12 @@ class DropRates:
         return max(1, int(round(raw / rate)))
 
     def hit(self, monster: str, item_name: str, num: int, den: int,
-            boost: float = 1.0) -> bool:
+            boost: float = 1.0, std_mode: int | None = None) -> bool:
         """按原版 ``num/den`` 概率掷点，再乘倍率与活动加成（封顶 100%）。"""
         if den <= 0:
             return False
-        p = self.probability(monster, item_name, boost) * num / den
+        p = self.probability(monster, item_name, boost,
+                             std_mode=std_mode) * num / den
         if p <= 0:
             return False
         return p >= 1 or random.random() < p
@@ -112,6 +136,40 @@ def _parse_floats(raw: Any) -> dict[str, float]:
                 continue
             out[str(k)] = _rate(v)
     return out
+
+
+def _parse_local(raw: Any) -> tuple[LocalRule, ...]:
+    """解析 local 规则；任何非法（重叠/字段错误）抛 ValueError，由调用方
+    拒绝**整份配置**回退全 1.0——不静默半生效。"""
+    if raw is None:
+        return ()
+    if not isinstance(raw, list):
+        raise ValueError("local 必须是规则数组")
+    seen: set[tuple[str, int]] = set()
+    rules: list[LocalRule] = []
+    for i, r in enumerate(raw):
+        if not isinstance(r, dict):
+            raise ValueError(f"local[{i}] 必须是对象")
+        name = str(r.get("name", f"规则{i}"))
+        monsters = r.get("monsters")
+        if (not isinstance(monsters, list) or not monsters
+                or not all(isinstance(m, str) and m for m in monsters)):
+            raise ValueError(f"{name}: monsters 必须是非空字符串列表")
+        std_modes = r.get("stdModes")
+        if not isinstance(std_modes, list) or not std_modes or not all(
+                isinstance(s, int) and not isinstance(s, bool) for s in std_modes):
+            raise ValueError(f"{name}: stdModes 必须是非空整数列表")
+        rate = r.get("rate", 1.0)
+        if isinstance(rate, bool) or not isinstance(rate, (int, float)) or rate < 0:
+            raise ValueError(f"{name}: rate 必须是非负数字")
+        for m in monsters:
+            for s in std_modes:
+                key = (m, int(s))
+                if key in seen:
+                    raise ValueError(f"{name}: 与已有规则重叠于 ({m}, StdMode {s})")
+                seen.add(key)
+        rules.append(LocalRule(name, tuple(monsters), tuple(std_modes), float(rate)))
+    return tuple(rules)
 
 
 def load_drop_rates(path: Path | str | None) -> DropRates:
@@ -137,6 +195,12 @@ def load_drop_rates(path: Path | str | None) -> DropRates:
                 cleaned = {k: _rate(v) for k, v in rule.items() if k != "_comment"}
                 monsters[str(name)] = cleaned
 
+    try:
+        local = _parse_local(data.get("local"))
+    except ValueError as exc:
+        print(f"[drop] local 规则错误，整份配置按原版倍率（全 1.0）运行：{exc}")
+        return DropRates()
+
     return DropRates(
         gold=_rate(data.get("gold", 1.0)),
         item=_rate(data.get("item", 1.0)),
@@ -145,4 +209,5 @@ def load_drop_rates(path: Path | str | None) -> DropRates:
         magic_train=_rate(data.get("magicTrain", 1.0)),
         monsters=monsters,
         items=_parse_floats(data.get("items")),
+        local=local,
     )
