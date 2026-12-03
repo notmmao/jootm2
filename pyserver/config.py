@@ -38,6 +38,9 @@ DEFAULTS: dict[str, str] = {
     # 按地图覆盖刷怪倍率（JSON 对象，键为 MapInfo id，缺省 1；例 {"D022":3}）。
     # 只作用在 MonGen 记录的数量栏，不改 gamedata，重启服务端生效。
     "world.spawnRates": "{}",
+    # 按地图覆盖刷怪速度倍率（JSON 对象，键为 MapInfo id，缺省 1；例 {"D022":2}）。
+    # 只作用于 MonGen 的 ZenTime（死亡重生间隔）；>1 刷得更快（间隔÷倍率）。
+    "world.spawnSpeedRates": "{}",
     # ---- 离线修炼（docs/OFFLINE-AFK-PLAN.md §3.3/§3.6，全部可配）----
     # 测试期默认值调低方便体验；正式服建议 minLevel>=30、excludedMaps 加长。
     "afk.minLevel": "15",              # 开启离线修炼的等级门槛
@@ -140,6 +143,8 @@ class ServerConfig:
     player_spawn_y: int = 100
     # 地图 id（不区分大小写）→ 刷怪数量倍率。空字典 = 全部按 MonGen 原值。
     world_spawn_rates: dict[str, float] = field(default_factory=dict)
+    # 地图 id（不区分大小写）→ 刷怪速度倍率。>1 更快（间隔÷倍率）；空字典 = 全部 1 倍。
+    world_spawn_speed_rates: dict[str, float] = field(default_factory=dict)
     backlog: int = 256
     # ---- 离线修炼 ----
     afk_min_level: int = 15
@@ -322,12 +327,9 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
             return {}
         return data if isinstance(data, dict) else {}
 
-    def _spawn_rates() -> dict[str, float]:
-        """world.spawnRates：JSON 对象，如 ``{"D022": 3}``。
-
-        坏配置只忽略对应项，不让服务端启动失败；倍率上限 20 防误配把双核机器打爆。
-        """
-        raw = val("world.spawnRates", None, None, "{}").strip()
+    def _json_rates(prop: str, minimum: float) -> dict[str, float]:
+        """按地图 JSON 倍率的公共解析：坏项忽略，上限 20 防误配把双核机器打爆。"""
+        raw = val(prop, None, None, "{}").strip()
         if not raw:
             return {}
         try:
@@ -345,9 +347,17 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
                 r = float(rate)
             except (TypeError, ValueError):
                 continue
-            if 0 <= r <= 20:
+            if minimum <= r <= 20:
                 out[key] = r
         return out
+
+    def _spawn_rates() -> dict[str, float]:
+        """world.spawnRates：数量倍率，如 ``{"D022": 3}``。"""
+        return _json_rates("world.spawnRates", 0)
+
+    def _spawn_speed_rates() -> dict[str, float]:
+        """world.spawnSpeedRates：速度倍率，>1 刷得更快（间隔÷倍率）。"""
+        return _json_rates("world.spawnSpeedRates", 0.01)
 
     def _weekday_tuple(prop: str, default: str) -> tuple[int, ...]:
         out: list[int] = []
@@ -382,6 +392,7 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         player_spawn_x=as_int("world.playerSpawnX", None, None, 100),
         player_spawn_y=as_int("world.playerSpawnY", None, None, 100),
         world_spawn_rates=_spawn_rates(),
+        world_spawn_speed_rates=_spawn_speed_rates(),
         backlog=as_int("server.backlog", None, None, 256),
         afk_min_level=as_int("afk.minLevel", None, None, 15),
         afk_excluded_maps=_maps("afk.excludedMaps", "0"),

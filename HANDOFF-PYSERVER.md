@@ -646,3 +646,20 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 
 - **改动文件**：`frontend/input/TouchControls.mjs`、`frontend/scene/PlayScene.mjs`、`pyserver/handlers_combat.py`、`scripts/test_touch_controls.py`、`scripts/test_touch_rails.py`、`scripts/test_touch_smart_target.py`、`scripts/test_spell_fx.py`。
 - **回归**：`test_touch_controls` 38/0（新增摇杆按偏无反向）、`test_touch_rails` 49/49、`test_touch_smart_target` 37/37（新增守卫排除 + 瞬移自施落点）、`test_spell_fx` 25/0（新增守卫服务端作废 + 瞬移失败不吞 CD）、`test_pyserver` 149/0、`test_tick_systems` 190/1（既有尾随空格坑 §23）。`test_all_messages` 既有 3 FAIL + 消息未覆盖四类型（§549 基线确认与本轮无关）；另「施毒术毒怪不回归」用例原靶怪恰是弓箭护卫 race112，被守卫过滤误伤，已把该用例靶怪临时改 race83 稻草人（保持 PvE 毒链路验证意图）。守卫 AI 与 Bot 还手项偶现，重跑确认属随机抖动。`node --check` 两文件通过。临时 CD 探针已删。
+
+## §249 提交与部署：§245–§248 上线（2026-12-04）
+
+- **提交**：`e9335b9 [修复] 召唤兽复活升级、wiki刷怪时间、组队邀请与触屏五项`，18 文件 / +454 -70；§245–§248 一并入库。`mods/mods.json`（启用 `chenchen` / `chenchen5`）按用户指示**保留本地未提交**。
+- **部署**：部署前本地 Docker daemon 未运行，启动 Docker Desktop 后执行 `scripts/deploy_image.sh`；短 hash + `latest` 双标签推 ACR，阿里云 pull/tag/compose up -d 成功。
+- **验证**：线上 `GET /api/version` 的 version=`e9335b9`（builtAt `2026-12-04T02:48:23`），`GET /api/status` 返回 200；按约定未做全量深度回归。
+- **注意**：本节在提交完成后追加且未再提交，以保持 HEAD 与线上 version 一致。
+
+## §250 尸王经验上线、0 系精英 ZenTime 还原、按图刷新速度倍率（2026-12-04）
+
+- **尸王经验（已提交+部署）**：`gamedata/mud2/DB/Monster.csv` 两行 Exp 补齐少写的 0（尸王 240→2400、尸王1 300→3000），提交 `baaca9b [调整] 尸王经验值补齐缺失的 0`，线上 `/api/version`=baaca9b、`/api/status` 200。
+- **wiki 发布（已完成）**：`mir2-wiki/` 四次更新——`3e8698c`（HTML/资源批次1，180 文件）、`9b128de`/`5fc1c30`（地图 PNG 各约 150 文件，因脚本 60MB 上限拆两批，每批带一份 index.html 满足「产物须含 HTML」的校验）、`7b4c920`（ZenTime 还原后 26 个页面补发）。四次 commit 全部只改 `mir2-wiki/`，其他同级目录零改动；线上逐页 200，D001 显示「刷新 60 分钟」、D401 显示「刷新 80 分钟」。
+- **0 系精英 ZenTime 还原（未提交）**：`gamedata/Mir200/Envir/MonGen.txt` 62 行从 120 分钟还原到历史原值——`cc4c70b`（59 行）与 `ce60adc`（3 行）的 git 历史逐行取证，原值 5/10 提到 60，60/80/100 保持，最终分布 60×35 / 80×4 / 100×23。一次性脚本已删除；CRLF/UTF-8 格式保留，`git diff` 仅 62 增 62 删。`docs/RARE_MOB_SYSTEM.md` 两处过时描述同步（爆率×10 烘焙不变）。
+- **新增按图刷怪速度倍率（未提交）**：`config/server.properties` 新键 `world.spawnSpeedRates`（JSON 对象，默认 `{}`=全部 1 倍；键不区分大小写，上限 20、坏项忽略，0/负拒绝）。用户拍板 **>1 = 刷得更快**（ZenTime÷倍率，换算后下限 1 秒），且与既有 `world.spawnRates`（数量/密度）互不影响。`pyserver/config.py` 把 JSON 倍率解析抽成公共 `_json_rates(prop, minimum)`，`_spawn_rates()` 与 `_spawn_speed_rates()` 共用；`pyserver/world.py:1655-1711` 在 `spawn_monsters` 的 `iv = entry.interval_min * 60_000` 处单点注入，`speed==1` 时不进入任何分支、old 表达式逐字等价，`interval<=0` 的 0 哨兵不参与运算。因 `_respawn_dead`（`:2964`）继承 `respawn_interval_ms`，一处覆盖首刷、死后补怪、休眠图重进；没有加在 `world_extra.py:995` 或 `_spawn_monster`，避免波及 GM/脚本怪的 15 秒兜底与 -1 哨兵。
+- **原版依据**：火炬 `LocalDB.pas:329` ZenTime×60×1000、`UsrEngn.pas:2233-2278` 补怪只认 `GetZenTime`，本服「刷新速度」唯一落点即 `respawn_interval_ms`。原版只有全局在线加速 `Config.ini Server/ZenFastStep`（`svMain.pas:483-484`，>30 分钟间隔不加速），**没有**按地图速度倍率——本键是本服自定义运维项，不宣称保真。
+- **回归**：`test_spawn_rate` 22/0（新增 9 项：默认空字典、JSON 解析/小写/坏值、倍率 2 间隔减半、0.5 放慢、0 哨兵不被改写、其他图完全不变）、`test_pyserver` 149/0、`test_woma_floor1` 51/0、`test_rare_mob` 27/0、`test_tick_systems` 190/1（唯一失败仍是既有 MonItems 尾随空格坑 §23）。
+- **注意**：本轮 4 个新改动文件（MonGen.txt、docs/RARE_MOB_SYSTEM.md、config/server.properties、pyserver/config.py、pyserver/world.py、scripts/test_spawn_rate.py）**未提交、未部署**，等用户确认后再走提交+部署。

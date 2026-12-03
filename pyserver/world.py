@@ -1659,6 +1659,11 @@ class GameWorld(WorldExtra):
         # 配置解析已转小写；这里再归一化一次，兼容测试/脚本直接替换 config 的注入方式。
         rates = {str(k).lower(): v for k, v in raw_rates.items()}
         spawn_rate = max(0.0, float(rates.get(game_map.name.lower(), 1.0)))
+        # 刷怪速度倍率（world.spawnSpeedRates）：>1 刷得更快 = ZenTime÷倍率。
+        # 未配置即 1，下面 interval 运算完全不进入，行为与原来逐字一致。
+        raw_speed = getattr(self.config, "world_spawn_speed_rates", None) or {}
+        speeds = {str(k).lower(): v for k, v in raw_speed.items()}
+        spawn_speed = max(0.01, float(speeds.get(game_map.name.lower(), 1.0)))
         base_total = sum(max(e.count, 0) for e in self.mon_gen_entries
                          if e.map_id == game_map.name)
         spawned = 0
@@ -1698,15 +1703,21 @@ class GameWorld(WorldExtra):
                 pos = self._mon_gen_pos(game_map, entry, area, cluster_at)
                 if pos is None:
                     continue
-                self._spawn_monster(game_map, t, pos[0], pos[1],
-                                    entry.interval_min * 60_000 if entry.interval_min > 0 else 0,
+                iv = entry.interval_min * 60_000 if entry.interval_min > 0 else 0
+                if iv > 0 and spawn_speed != 1.0:
+                    # >1 刷得更快（间隔÷倍率）；下限 1 秒防误配把双核机器刷爆。
+                    # _respawn_dead 会继承 respawn_interval_ms，一处覆盖首刷与死后补怪。
+                    iv = max(1000, int(round(iv / spawn_speed)))
+                self._spawn_monster(game_map, t, pos[0], pos[1], iv,
                                     spawn_area=entry.range_)
                 spawned += 1
         if spawned:
             print(f"[world] map={game_map.name} {game_map.width}x{game_map.height}, "
                   f"spawned monsters={spawned}"
                   + (f" (spawnRate x{spawn_rate:g}: MonGen {base_total} -> {spawned})"
-                     if spawn_rate != 1.0 else ""))
+                     if spawn_rate != 1.0 else "")
+                  + (f" (spawnSpeed x{spawn_speed:g}: ZenTime÷倍率)"
+                     if spawn_speed != 1.0 else ""))
         game_map.mon_spawned = True
         return spawned
 

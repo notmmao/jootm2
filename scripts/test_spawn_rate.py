@@ -134,5 +134,60 @@ check("0.25 倍仍刷出沃玛教主（count=1 保底不归零）", boss_count >
 check("0.25 倍大殿密度明显低于原值", 20 <= len(alive) <= 60,
       f"{len(alive)} vs MonGen 162")
 
+# ---- 5) 按地图刷怪速度倍率（world.spawnSpeedRates）--------------------
+print("[speed]")
+check("速度倍率默认空字典（=全部 1 倍）",
+      load(empty_cfg, root=PROJECT_ROOT).world_spawn_speed_rates == {})
+
+tmp.write_text(
+    'world.spawnSpeedRates={"D022":2,"d405":0.5,"BAD":-1,"BAD2":"x","BAD3":99,"ZERO":0}\n',
+    encoding="utf-8",
+)
+speed_cfg = load(tmp, root=PROJECT_ROOT)
+check("速度倍率 JSON 解析 + 地图 id 转小写",
+      speed_cfg.world_spawn_speed_rates == {"d022": 2.0, "d405": 0.5},
+      str(speed_cfg.world_spawn_speed_rates))
+check("速度倍率 0/负/非数字/超上限被忽略",
+      not any(k in speed_cfg.world_spawn_speed_rates
+              for k in ("bad", "bad2", "bad3", "zero")),
+      str(speed_cfg.world_spawn_speed_rates))
+tmp.write_text("world.spawnSpeedRates={not json}\n", encoding="utf-8")
+check("速度倍率坏 JSON 不拖垮启动",
+      load(tmp, root=PROJECT_ROOT).world_spawn_speed_rates == {})
+
+
+def intervals_with_speed(rates, map_id="D022"):
+    """取该图所有存活怪的 respawn_interval_ms 集合（含 0 哨兵）。"""
+    random.seed(42)
+    cfg, db, _db_path, srv = make_service()
+    w = srv.world
+    w.config = replace(cfg, world_spawn_speed_rates=rates)
+    gm = w.get_or_load_map(map_id)
+    assert gm is not None, f"{map_id}.map 未加载"
+    vals = {a.respawn_interval_ms for a in gm.actors.values()
+            if isinstance(a, Monster) and a.alive}
+    db.close()
+    return vals
+
+
+iv1 = intervals_with_speed({})
+iv2 = intervals_with_speed({"D022": 2})
+iv_slow = intervals_with_speed({"D022": 0.5})
+nonzero1 = {v for v in iv1 if v > 0}
+check("未配置时逐字沿用 MonGen ZenTime", len(nonzero1) > 0, str(sorted(iv1)))
+check("倍率 2 = 间隔减半（刷得更快）",
+      {v for v in iv2 if v > 0} == {max(1000, int(round(v / 2))) for v in nonzero1},
+      f"1x={sorted(iv1)} 2x={sorted(iv2)}")
+check("倍率 <1 = 间隔放慢",
+      {v for v in iv_slow if v > 0} == {int(round(v / 0.5)) for v in nonzero1},
+      f"1x={sorted(iv1)} 0.5x={sorted(iv_slow)}")
+check("ZenTime<=0 的 0 值不被倍率改写", (0 in iv1) == (0 in iv2),
+      f"1x 有0={0 in iv1}, 2x 有0={0 in iv2}")
+
+d23_1 = intervals_with_speed({}, "D023")
+d23_2 = intervals_with_speed({"D022": 2}, "D023")
+check("只配 D022 时 D023 间隔完全不变", d23_1 == d23_2,
+      f"{sorted(d23_1)} vs {sorted(d23_2)}")
+
 print(f"\n结果: {PASS} PASS / {FAIL} FAIL")
 sys.exit(1 if FAIL else 0)
