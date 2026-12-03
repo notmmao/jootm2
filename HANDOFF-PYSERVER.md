@@ -545,3 +545,11 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **离线总回归**：`test_pyserver.py` 149 PASS / 0 FAIL；`test_tick_systems.py` 189 PASS / 1 FAIL（「MonItems 尾随空格」基线既有）。**活服 8094/8095**：`test_pyserver.py --live` 156/0、`smoke_ws` 协议层全通、`test_all_messages.py --live` 115 PASS / 3 FAIL + 未覆盖 afk/onlineList/queryUserState/tokenLogin——均为 §3/§6 记录的基线既有。
 - **已知非本轮问题**：`test_death_drop.py` 20/9 FAIL 为既有测试与实现口径不一致（测试仍按 GameOfMir `nGold>=m_nGold` 拒绝，实现自 2026-11-26 起按火炬口径允许全丢，见 `world_extra.drop_gold` 注释），本轮未触碰 `drop_gold`，未改该测试。`test_skill_books.py` 的 `KeyError: '书'` 属 balance 分析数据环境问题，非本轮改动导致。
 - **未部署**；工作树含本轮全部改动与用户本地 `mods/mods.json`（未提交），提交需按 A/B/C/D 文件范围拆分并等用户确认（掉落恢复/极品属数值玩法变更）。
+
+## §240 运维日志补全：AFK 买药明细 + 掉落极品字段（2026-12-03，用户要求；另查证原版极品面板标识）
+
+- **AFK 买药日志**：此前 `data/afk-logs` 只有 `supply_begin/end/fail`、`scroll_buy`、`junk_drop`、`repair` 等，买的是什么药无从回溯。`afk.py _supply_buy_once` 实际下单处新增 `potion_buy`：`item/index/n/price/cost/goldBefore/gold/recover/resource(hp|mp)/npc`。回城卷仍走 `scroll_buy`；护身符未单独加事件。
+- **掉落极品日志**：`world_extra.drop_loot` 与 `roll_butch_loot` 共用 `_precious_log_fields`，极品实例在既有 `drop`/`butch` JSONL 上追加 `precious:true`、`add:{addDcMax,...}`、`dura`/`duraMax`；白板不写这些字段，旧日志结构不变。真实 `OpsLog` 落盘验证：`{"kind":"drop","item":"裁决之杖","precious":true,"add":{"addDcMax":13,...}}`。
+- **原版极品面板标识（只查证，未改实现）**：原版 `Client/FState.pas GetMouseItemInfo` 物品名 = 标准名 + 空格，无「极品」后缀；名字颜色正常 `clWhite`、耐久=0 时 `clRed`（:3449-3452）。属性由 `Item.GetItemAddValue`（`ItmUnit.pas:117-157`）并入 AC/MAC/DC/MC/SC 上限后显示，极品只表现为数值更高。`(*)` 前缀仅 `StdItem.Reserved & 1`（btValue[10]≠0 的未鉴定系统 `RandomUpgradeUnknownItem`，:4039-4040），普通 1/10 极品不触发。武器正 Source（btValue[7]）面板不显示（只显示负 Source 的强度/神圣）。本服 `_itemDesc` 同口径，无「极品」标识。
+- **验证**：`test_afk_supply` 92/0、`test_drop_extras` 73/0、`test_ops_log` 25/0、`test_afk_log` 50/0、`test_afk_offline` 57/0、`test_pyserver` 149/0；掉落相邻 `test_death_drop` 32/0、`test_elite_monster` 40/0、`test_weekend_boost` 31/0、`test_rare_mob` 27/0、`test_repair` 46/0。
+- **部署状态**：代码提交 `baadf2c` 未部署；线上运行版本仍为 `8ba41a4`。
