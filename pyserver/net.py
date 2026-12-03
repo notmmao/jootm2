@@ -425,6 +425,7 @@ class Server:
         self._tasks: list[asyncio.Task] = []
         self._gzip = GzipCache()
         self._asset_ver: tuple[str, float] = ("", 0.0)
+        self._manifest_ver: tuple[str, float] = ("", 0.0)
 
     # ---- HTTP 路由 ------------------------------------------------------
 
@@ -460,6 +461,25 @@ class Server:
                 continue
         ver = h.hexdigest()[:16]
         self._asset_ver = (ver, time.monotonic())
+        return ver
+
+    def manifest_version(self) -> str:
+        """resources.json 内容指纹：前端用它给清单 URL 加 ``?v=`` 绕开 CDN 缓存。
+
+        与 asset_version() 刻意分开：后者是 IndexedDB 素材命名空间，若因 mod
+        配置变动就变化，会清空玩家全部已缓存纹理；本指纹只在清单内容真正
+        变化（启用/停用 mod、换图集、加 NPC）时更新。按内容而非 mtime 计算，
+        服务重启但清单未变时保持原值，仍可吃 CDN 缓存。结果缓存 60 秒。
+        """
+        ver, at = self._manifest_ver
+        if ver and time.monotonic() - at < 60:
+            return ver
+        try:
+            data = (self.config.resources_root / "resources.json").read_bytes()
+            ver = hashlib.sha1(data).hexdigest()[:16]
+        except OSError:
+            ver = "default"
+        self._manifest_ver = (ver, time.monotonic())
         return ver
 
     def _serve_file(self, req: Request, path: str, root: Path,
@@ -565,7 +585,9 @@ class Server:
                          "miniMapIndex": w.map_mini_index.get(name, -1)}
             except (AttributeError, TypeError):
                 pass
-            body = encode({"version": self.asset_version(), "start": start}).encode("utf-8")
+            body = encode({"version": self.asset_version(),
+                           "manifestVersion": self.manifest_version(),
+                           "start": start}).encode("utf-8")
             return Response(200, {
                 "Content-Type": "application/json; charset=utf-8",
                 "Content-Length": str(len(body)),

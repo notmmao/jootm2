@@ -684,4 +684,25 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **GM 命令**：`@攻城 start | stop | status | reload`（GM 权限由核心入口保证；reload 热读 TXT）；stop 置 `suppress` 防同窗口内被 tick 重新开启。
 - **回归**：新增 `scripts/test_mod_siege.py` 45/0（加载器异常隔离/路径越界、配置解析与坏值容错、周末/跨午夜窗口、批次与上限、守卫锁定与死亡清 target、清场、GM 全命令、真实 mod 端到端）；`test_pyserver` 149/0、`test_tick_systems` 190/1（既有坑）、`test_all_messages` 115/3 既有基线 + 魔法 PvP 40/0 + Bot 10/0 + 守卫 8/0；`git diff --check` 通过。
 - **起服冒烟**：本地 3.10 用 `--mods <临时根>` 启用攻城 mod 启动成功，日志见 `[mods] monster-siege: logic 已加载`、`[siege] 配置已读取`；**本地 mods.json 未改**（chenchen/chenchen5 保留本地），临时根已删。
-- **状态（2026-12-04 更新）**：用户点头「其他改动提交」——除 `mods/mods.json` 保留本地外，其余改动已提交；部署方式改为上述 scp + compose 挂载，mod 不进镜像。本节在提交后追加细节时不再重复提交，以保持 HEAD 与线上 version 一致。
+- **状态（2026-12-04 最终）**：`dc0e171 [模组]` 提交核心改造与 mod 内容，随后 `5685a9f [构建]` 提交服务器启用清单（chenchen + monster-siege，chenchen5 不开）与按清单 scp 的部署脚本；`scripts/deploy_image.sh` 已执行部署。复核：线上 `/api/version`=`5685a9f`、`/api/status` 200；宿主 `/root/jootm2/mods/mods.json` 与容器内 `/app/mods/mods.json` 一致（只含 chenchen、monster-siege，无 chenchen5），日志 `[mods] enabled: chenchen, monster-siege`、`[siege] 配置已读取`、`logic 已加载`。本地 `mods/mods.json` 仍保留未提交。本节在部署后追加，不再提交，以保持 HEAD 与线上 version 一致。
+
+## §253 CDN 缓存导致新增 NPC「只有名字」——清单 URL 版本化根治
+
+- **现象**：琛琛 mod 新增 NPC 后，服务器只有名字、人物不绘制；本地正常。
+- **取证**：服务端与 mod 文件、图集、HTTP 全正常；干净浏览器直连 IP 与域名入口均正常绘制。把浏览器资源索引换成旧版后精确复现「只剩名字」「精灵层 -1」。根因：源站 `resources.json` 是 `max-age=300`，但 CF Cache Rule 把 `/resources/*` 缓存成 `max-age=2678400`（30 天）、`cf-cache-status: HIT`；缓存过旧清单的客户端拿不到新增的 `looks` 表。APK WebView 加载远程前端（`mir2.notmmao.com`），清缓存不方便。
+- **方案**：新增独立「清单内容指纹」，前端拉清单时带 `?v=`，URL 变化即绕开 CDN 缓存；与素材版本分离，不误清 IndexedDB。
+  - `pyserver/net.py:428` 加 `_manifest_ver`；新增 `manifest_version()`（读 `resources.json` 字节算 sha1[:16]，缓存 60 秒，按内容不按 mtime，读不到回落 `default`）；`/api/asset-version` 响应加 `manifestVersion` 字段（该接口本就 `no-store`）。
+  - `frontend/core/boot.mjs`：`bootInfo` 加 `manifestVersion`，`fetchAssetVersion()` 解析；`frontend/gfx/resource.mjs`：`loadResources(manifestPromise=null)` 等待指纹后请求 `/resources/resources.json?v=<指纹>`，传 null 时与旧行为一致；`frontend/main.mjs:135`：版本与清单请求同时发出，清单等版本回来后再带 `?v=` 发出（不增加启动串行等待）。
+- **为何不动 asset_version()**：它决定 IndexedDB 素材命名空间，若把 mod 配置纳入，改一次攻城 TXT 就会清空玩家全部已缓存纹理，与「带宽窄」原则冲突。
+- **CF 实测**：无参数清单 `REVALIDATED`（旧缓存）；随机 `?v=` → `MISS`（回源）；同一 `?v=` 二次 → `HIT`。证明缓存键含 query，版本变化绕缓存、版本不变仍省带宽。
+- **验证**：`test_pyserver` 152/0（新增清单指纹随内容变化、按内容不按 mtime、接口字段断言）；`test_mod_siege` 45/0、`test_tick_systems` 190/1（既有坑）；`node --check` 三个 mjs 通过；本地起服 `/api/asset-version` 返回 `manifestVersion=44669e38934afdd3`，浏览器实测请求 `resources.json?v=44669e38934afdd3`。
+- **生效方式**：前端 mjs 经 CF 是 `DYNAMIC` + `max-age=300`，部署后 APK/Web 用户最迟约 5 分钟自动拿到新前端与带指纹的清单 URL，**无需清缓存**。
+
+## §254 琛琛 NPC 对话丰富（纯对话，用户为小儿子定制）
+
+- **需求**：琛琛（chenchen mod，appr=210，比奇城 290,616）对话太简单（原只有一句话）。角色：6 岁学前儿童、穿越来自知度为零、爱运动、妈妈让他下楼跳绳他就来了；说话天真、不合逻辑。玩家可提问：问爸爸→服务器机主、每两周回家一次；问在干什么→「我在这里跳绳，但是我哥哥不下来跟我一起跳」。非功能性 NPC，仅对话。
+- **改动**：`mods/chenchen/gamedata/Mir200/Envir/Market_Def/chen_show-0.txt` 重写为 7 段对话树：`@main` 给 7 个提问按钮（在干什么/爸爸/名字/从哪来/几岁/喜欢什么/离开），各回答段自带 `<再问问/@main>` + `<离 开/@exit>`。台词按 6 岁口吻：自我纠正（六岁→快六岁）、数乱重来、语气词、穿越不自知（「好亮好亮的小格子」「有人头上顶着刀」）。去掉原 `%100`/`+30` 商品头 → 确认无 goods/能力/功能命令（give/map/goto），纯聊天。
+- **TXT 可维护**：文件头写了改对话方法（加段+加按钮、`\` 换行、按钮格式别动），方便用户后续手动调。
+- **入库**：`.gitignore` 给 chenchen 加精确白名单——只放行 `Market_Def/*.txt` 对话配置（纯文本需追踪），`Data/` 图集与 `art/` 出图（含人物照片衍生物）仍按约定不入库；部署脚本 scp 从本地目录上传，不依赖入库。
+- **验证**：新增 `scripts/test_chenchen_dialog.py` **41/0**（纯对话结构、7 按钮、各段返回按钮、按钮跳转台词命中、6 岁口吻特征）；真实起服探针确认服务端从 mod 加载该脚本（7 段齐全、主界面 7 按钮、爸爸段台词命中）。
+- **状态**：与 §253 一并提交部署。

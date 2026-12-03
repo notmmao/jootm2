@@ -370,6 +370,20 @@ def test_http_ws_helpers() -> None:
         check("素材版本为 16 位 hex 且随资源变化", len(ver1) == 16
               and ver1 != ver2 and Server.asset_version(stub) == ver2)
 
+        # 清单指纹：只随 resources.json 内容变；重启/改 mtime 不变，避免误清 IndexedDB
+        stub._manifest_ver = ("", 0.0)
+        (root / "resources.json").write_text('{"images":{}}', encoding="utf-8")
+        mv1 = Server.manifest_version(stub)
+        stub._manifest_ver = ("", 0.0)
+        (root / "resources.json").write_text(
+            '{"images":{},"looks":{"npcs":{}}}', encoding="utf-8")
+        mv2 = Server.manifest_version(stub)
+        check("清单版本为 16 位 hex 且随内容变化", len(mv1) == 16 and mv1 != mv2)
+        (root / "resources.json").write_text(
+            '{"images":{},"looks":{"npcs":{}}}', encoding="utf-8")
+        stub._manifest_ver = ("", 0.0)
+        check("清单版本按内容不按 mtime", Server.manifest_version(stub) == mv2)
+
         # /api/asset-version 附带默认出生点，供客户端在 Loading 阶段预载首屏纹理
         world = type("W", (), {
             "default_map": type("M", (), {"name": "0"})(),
@@ -377,8 +391,12 @@ def test_http_ws_helpers() -> None:
         })()
         stub.service = type("Svc", (), {"world": world})()
         stub.asset_version = lambda: "0123456789abcdef"
+        stub.manifest_version = lambda: "fedcba9876543210"
         api = Server.handle_http(stub, Request("GET", "/api/asset-version", {}, {}, b""))
         data = json.loads(api.body.decode("utf-8"))
+        check("asset-version 附带清单指纹",
+              data.get("manifestVersion") == "fedcba9876543210",
+              str(data.get("manifestVersion")))
         check("asset-version 附带默认出生点",
               data.get("start") == {"map": "0", "x": 289, "y": 618, "miniMapIndex": 101},
               str(data.get("start")))

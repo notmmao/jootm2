@@ -130,9 +130,15 @@ function watchDisconnect(c, sm) {
 
 async function init() {
     boot.begin();
-    // 1) 资源清单 + 素材版本指纹并行取；版本决定 IndexedDB 缓存命名空间
+    // 1) 素材版本与资源清单并行取：版本接口先发出，清单等版本回来后再带
+    //    ?v=manifestVersion 取（绕开 CDN 对 resources.json 的 30 天缓存）。
+    //    version 决定 IndexedDB 缓存命名空间，manifestVersion 只决定清单 URL。
     boot.step('正在读取资源清单…');
-    const [version] = await Promise.all([fetchAssetVersion(), loadResources()]);
+    const versionPromise = fetchAssetVersion();
+    const [version] = await Promise.all([
+        versionPromise,
+        loadResources(versionPromise.then(() => getBootInfo().manifestVersion)),
+    ]);
 
     // 2) 打开持久缓存（版本变化时自动清空旧素材）。
     // OPFS 整文件缓存与 IndexedDB 分片缓存并行开；OPFS 限 1 秒，卡住不拖启动。

@@ -211,8 +211,8 @@ export function sceneGate(label, opts = {}) {
     };
 }
 
-/** 服务端素材指纹 + 默认出生点；Java 版或接口不可用时退回固定命名空间。 */
-export const bootInfo = { version: 'default', start: null };
+/** 服务端素材指纹 + 清单内容指纹 + 默认出生点；Java 版或接口不可用时退回固定命名空间。 */
+export const bootInfo = { version: 'default', manifestVersion: 'default', start: null };
 
 export function getBootInfo() { return bootInfo; }
 
@@ -222,6 +222,9 @@ export async function fetchAssetVersion() {
         if (!resp.ok) return 'default';
         const data = await resp.json();
         bootInfo.version = data && data.version ? String(data.version) : 'default';
+        // 清单指纹单独存：resources.json 经 CDN 缓存 30 天，前端拿它当 ?v= 换 URL。
+        bootInfo.manifestVersion = data && data.manifestVersion
+            ? String(data.manifestVersion) : 'default';
         if (data && data.start && data.start.map != null) bootInfo.start = data.start;
         return bootInfo.version;
     } catch {

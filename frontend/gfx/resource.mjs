@@ -7,8 +7,18 @@ let _wavs = null;     // { soundId: wav路径 }
 let _mapsLower = null;  // 小写 key 索引（服务端 _base() 把 D401.map 归一成 d401）
 let _looks = null;      // mod 外观表 { monsters: {appr: {lib, offset}}, npcs: {...} }
 
-export async function loadResources() {
-    const resp = await fetch('/resources/resources.json');
+/**
+ * @param {Promise<string>|null} manifestPromise 清单内容指纹（来自 /api/asset-version）。
+ *   resources.json 经 CF 缓存 30 天，带 ?v= 换 URL 才能让新增 mod/NPC 立即可见；
+ *   传 null（旧调用方/Java 版）时行为与原来一致。
+ */
+export async function loadResources(manifestPromise = null) {
+    let query = '';
+    if (manifestPromise) {
+        const v = await manifestPromise;
+        if (v && v !== 'default') query = `?v=${encodeURIComponent(v)}`;
+    }
+    const resp = await fetch(`/resources/resources.json${query}`);
     if (!resp.ok) throw new Error('加载 resources.json 失败');
     const data = await resp.json();
     _images = data.images || {};
