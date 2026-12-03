@@ -278,6 +278,15 @@ def main() -> int:
         check("背包已填到触发线", len(p2.bag) >= BAG_SIZE - 4,
               f"bag={len(p2.bag)}")
         pilot = make_offline(srv, p2, minutes=60)
+        # 捕获 AFK 事件，验证买药明细落日志（2026-12-03 用户要求）
+        afk_events = []
+        _orig_log_event = pilot.manager._log_event
+
+        def _cap_log_event(pl, pp, kind, **fields):
+            afk_events.append((kind, fields))
+            return _orig_log_event(pl, pp, kind, **fields)
+
+        pilot.manager._log_event = _cap_log_event
         supply_started = [False]
 
         def supply_round_done():
@@ -312,6 +321,16 @@ def main() -> int:
               and max(abs(p2.x - pilot.anchor_x), abs(p2.y - pilot.anchor_y)) <= 1,
               f"pos=({p2.x},{p2.y}) anchor=({pilot.anchor_x},{pilot.anchor_y})")
         check("无补给失败计数", pilot.supply_fails == 0)
+        pb = [(k, f) for k, f in afk_events if k == "potion_buy"]
+        check("补给日志记录买药明细（potion_buy：药名/数量/单价/恢复量）",
+              any(f.get("item") == "强效金创药" and int(f.get("n", 0)) > 0
+                  and int(f.get("price", 0)) > 0 and int(f.get("recover", 0)) == 90
+                  and f.get("resource") == "hp" for k, f in pb),
+              str([(f.get("item"), f.get("n"), f.get("price")) for k, f in pb][:3]))
+        check("买药日志记录金币扣减前后",
+              any(int(f.get("goldBefore", 0)) > int(f.get("gold", 0)) for k, f in pb),
+              str([(f.get("goldBefore"), f.get("gold")) for k, f in pb][:3]))
+        pilot.manager._log_event = _orig_log_event
 
         print("\n=== 5. 真实过门：锚点跨到肉店房间(0102)再回比奇 ===")
         # 用同一代理直接驱动 GOTO_ANCHOR：锚点设为 0102 房间内

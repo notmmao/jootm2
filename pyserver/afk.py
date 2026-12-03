@@ -2081,8 +2081,21 @@ class OfflinePilot(AutoPilot):
                                   f"金币不足无法补给（需 {g['price']} 金币/瓶，"
                                   f"持有 {p.gold}）")
             return True
+        gold_before = p.gold
         srv._buy_item(p.session, {"type": "buyItem", "npcId": npc.id,
                                   "index": int(g["index"]), "count": n})
+        # 运维日志（2026-12-03 用户要求）：把「回程补给了什么药」落成事件，
+        # 便于事后分析选档是否合理、药费占比、职业消耗。amount 取该药单回量
+        # （红 acMin / 蓝 macMin），双回药已被选档排除，不会走到这里。
+        self.manager._log_event(
+            self, p, "potion_buy",
+            item=t.name, index=int(g["index"]), n=n,
+            price=int(g["price"]), cost=n * int(g["price"]),
+            goldBefore=gold_before, gold=p.gold,
+            recover=int(t.acMin if t.acMin > 0 else t.macMin),
+            resource=("hp" if t.acMin > 0 else "mp"),
+            npc=npc.name,
+        )
         return True
 
     # ---- 补给收尾 / 失败 -------------------------------------------------

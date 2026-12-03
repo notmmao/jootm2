@@ -605,6 +605,18 @@ class WorldExtra:
                     add_dura(6, 12, 1000)
         return it
 
+    @staticmethod
+    def _precious_log_fields(inst) -> dict:
+        """掉落运维日志的极品字段：有 ``add*`` 时附带加点与耐久，便于事后
+        统计极品产出率/属性分布；白板返回空 dict，不改变既有日志结构。"""
+        if not isinstance(inst, dict):
+            return {}
+        add = {k: v for k, v in inst.items() if k.startswith("add")}
+        if not add:
+            return {}
+        return {"precious": True, "add": add,
+                "dura": inst.get("durability"), "duraMax": inst.get("durabilityMax")}
+
     def count_item(self, p, name: str) -> int:
         if name == "金币":
             return min(p.gold, 2_147_483_647)
@@ -835,6 +847,7 @@ class WorldExtra:
             pos = self.scatter_pos(m.map, m.x, m.y)
             if pos is None:
                 continue
+            inst = None
             if e.item_name == "金币":
                 gold = java_div(e.count, 2) + int(random.random() * e.count)
                 gold = max(1, int(gold * rates.amount(mon)))
@@ -843,7 +856,8 @@ class WorldExtra:
             else:
                 if t is None:
                     continue
-                gi = GroundItem(self.new_id(), self.monster_drop_instance(t), 0,
+                inst = self.monster_drop_instance(t)
+                gi = GroundItem(self.new_id(), inst, 0,
                                 pos[0], pos[1], now_ms(), m.map, owner_id)
             placed = self.add_ground_item(gi)
             # 运维日志（2026-11-29）：每次实际落地一条，便于事后统计爆率、
@@ -861,7 +875,8 @@ class WorldExtra:
                           groundId=gi.id, ownerId=owner_id,
                           owner=(killer.name if killer is not None else ""),
                           chance=f"{e.sel_point + 1}/{e.max_point}",
-                          boost=boost, placed=bool(placed))
+                          boost=boost, placed=bool(placed),
+                          **self._precious_log_fields(inst))
 
     def roll_butch_loot(self, m, p) -> list[dict]:
         """挖肉产出：原版 ``TPlayObject.ClientGetButchItem``（ObjBase.pas:17491）
@@ -902,12 +917,14 @@ class WorldExtra:
                 continue
             if t is None:
                 continue
-            out.append(self.monster_drop_instance(t))
+            inst = self.monster_drop_instance(t)
+            out.append(inst)
             if log is not None:
                 log.event("butch", monster=mon, map=m.map.name if m.map else "",
                           x=m.x, y=m.y, item=e.item_name, gold=0,
                           chance=f"{e.sel_point + 1}/{e.max_point}",
-                          boost=boost, by=p.name)
+                          boost=boost, by=p.name,
+                          **self._precious_log_fields(inst))
         return out
 
     def ground_items_json(self, p) -> list[dict]:

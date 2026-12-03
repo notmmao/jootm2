@@ -266,6 +266,16 @@ class RecordingRates:
         return 1.0
 
 
+class _DropLog:
+    """捕获 OpsLog 掉落事件（world_extra 用 getattr(self,'drop_log')）。"""
+
+    def __init__(self):
+        self.events = []
+
+    def event(self, kind, **fields):
+        self.events.append((kind, fields))
+
+
 def make_loot_world(rates):
     fw = SimpleNamespace(
         drop_tables={"僵尸1": [SimpleNamespace(item_name="裁决之杖", sel_point=0,
@@ -275,6 +285,7 @@ def make_loot_world(rates):
         drop_rates=rates, config=SimpleNamespace(weekend_enabled=0),
         dropped=[], butch=[], _make_seq=iter(range(1, 10**6)),
         templates={5: make_template(name="裁决之杖", std_mode=5, dura_max=1000)},
+        drop_log=_DropLog(),
     )
     fw.new_id = lambda: next(iter([1]))
     fw.next_item_make_index = lambda: next(fw._make_seq)
@@ -286,6 +297,7 @@ def make_loot_world(rates):
     fw.monster_drop_instance = lambda t: \
         world_mod.GameWorld.monster_drop_instance(fw, t)
     fw.send_stats = lambda p, extras=None: None
+    fw._precious_log_fields = world_extra.WorldExtra._precious_log_fields
     fw.roll_butch_loot = world_mod.GameWorld.roll_butch_loot
     fw.drop_loot = world_mod.GameWorld.drop_loot
     return fw
@@ -306,16 +318,38 @@ check("drop_loot 产出极品实例（add* 在地面物上）",
       and any(gi.item is not None and gi.item.get("addDcMax") == 13
               for gi in fw.dropped))
 check("drop_loot 产出金币", any(gi.item is None for gi in fw.dropped))
+check("drop_loot 日志记录极品（precious+add）",
+      any(k == "drop" and f.get("precious") is True
+          and (f.get("add") or {}).get("addDcMax") == 13
+          and f.get("item") == "裁决之杖"
+          for k, f in fw.drop_log.events),
+      str([(k, f.get("item"), f.get("precious")) for k, f in fw.drop_log.events]))
+check("drop_loot 金币条目日志无极品字段",
+      all("precious" not in f for k, f in fw.drop_log.events if f.get("item") == "金币"))
 
 rates = RecordingRates()
 fw = make_loot_world(rates)
 world_extra.random = FakeRandom(random_value=0.5)
-pl = SimpleNamespace(gold=0)
+pl = SimpleNamespace(gold=0, name="挖尸者")
 out = fw.roll_butch_loot(fw, m, pl)
 check("roll_butch_loot 物品条目传 stdMode=5",
       ("僵尸1", "裁决之杖", 5) in rates.seen)
 check("roll_butch_loot 产出极品实例",
       len(out) == 1 and out[0].get("addDcMax") == 13)
+check("roll_butch_loot 日志记录极品（precious+add）",
+      any(k == "butch" and f.get("precious") is True
+          and (f.get("add") or {}).get("addDcMax") == 13
+          for k, f in fw.drop_log.events),
+      str([(k, f.get("item"), f.get("precious")) for k, f in fw.drop_log.events]))
+
+# 白板（入口 1/10 未命中）不应带 precious 字段
+rates = RecordingRates()
+fw = make_loot_world(rates)
+world_extra.random = FakeRandom(fallback=1)     # randrange 恒 1 → 极品掷点不中
+fw.drop_loot(fw, m, None)
+check("白板掉落日志无 precious 字段",
+      not any(f.get("precious") for k, f in fw.drop_log.events),
+      str([(k, f.get("item"), f.get("precious")) for k, f in fw.drop_log.events]))
 world_extra.random = old_random
 
 # 通用 new_item_instance 恒白板（商店/GM/任务路径）
