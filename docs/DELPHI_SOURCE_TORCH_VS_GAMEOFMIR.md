@@ -74,10 +74,10 @@
 
 两版都有「脚本头 `%rate`、goods 行 = `物品名 库存 刷新小时`」：
 
-- 火炬：`LocalDB.pas:1715-1721` 解析 `%` 行写入 `TMerchant.PriceRate`（`>=55` 才生效）；`:1889-1904` 解析 goods 三列 → `pp.Count = Str_ToInt(scount,1)`、`pp.ZenHour`、`pp.ZenTime`；`ObjNpc.pas:1941` `Result := Round(price/100*PriceRate)`，`:1938` 卖出价 `max(60, PriceRate*0.8)`。
+- 火炬：`LocalDB.pas:1715-1721` 解析 `%` 行写入 `TMerchant.PriceRate`（`>=55` 才生效）；`:1889-1904` 解析 goods 三列 → `pp.Count = Str_ToInt(scount,1)`、`pp.ZenHour`、`pp.ZenTime`。`ObjNpc.pas:1931-1944` 的 `GetSellPrice` 是**商人卖给玩家**：普通买入 `Round(price/100*PriceRate)`；城堡管理商人卖给本行会成员时先取 `prate=max(60,Round(PriceRate*0.8))`，再计算 `Round(price/100*prate)`。`max(60,…)` 是**折扣费率下限**，不是玩家卖价。玩家卖物的通用入口是 `ObjNpc.pas:1946-1949 GetBuyPrice = Round(price/2)`，后续再按物品类型/耐久调整。
 - 火炬额外有**动态价格文件**：`Market_Prices\*.prc`（`LocalDB.pas:18/2005-2050` 的 `TPricesInfo`），以及 `Market_Saved\*.sav` 库存快照。这部分 GameOfMir 没有同名机制。
 - GameOfMir：`ObjNpc.pas:821` `AddItemPrice(nIndex, Round(StdItem.Price*1.1))`，并新增 `CheckItemPrice` / `GetUserPrice`（`:319/1385/1446/1968/2067/2397/2445`），带会员、信誉度等折扣口径。
-- 行动：本项目「售价 = StdItems Price × 脚本头 rate%」的口径**火炬直接支持**；GameOfMir 的会员价/1.1 系数属旁支特性，不要混进来实现。
+- 行动：原版规格按火炬分别记录普通买入、城堡行会折扣与玩家卖物；GameOfMir 的会员价/1.1 系数属旁支特性。当前实现差异与是否调整由 `HANDOFF-PYSERVER.md` 记录，不能用本服公式反推原版。
 
 ### 3.4 只在新版出现的系统（不要误当「原版就有」）
 

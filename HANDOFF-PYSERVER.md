@@ -437,7 +437,9 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **收尾统一全量回归（8090 临时服，测毕已杀进程删库）**：test_pyserver 132/0；test_all_messages --live 113/3+Bot 10/0+守卫召唤物 8/0（3 FAIL 即预存 trio）；smoke_ws 全通；test_tick_systems 189/1；test_autopilot 66/0、test_autopilot_unbind 23/0、test_hosted_fixes 14/0、test_slave_protection 22/0、test_mage_kite 5/0、test_mage_flee 8/0、test_stick_monster_pet 4/0、test_pet_drop_pickup 8/0、test_elite_monster 40/0、test_bots 29/0；离线六件套 test_afk_maintain 53/0、supply 74/0、offline 57/0、stall_recovery 18/18、dashboard 24/0、log 50/0；test_rare_mob 27/0、test_content_filter 45/0；node --check 三个改动 .mjs 全过、test_audio.mjs 19/19。
 - **状态**（12-01 收尾）：十二组已按标签拆提交——#1 [音频] 894ce14、#2 [机器人] 9546b8f、#4 [前端] 17410ee、#5 [保真] 616cc31、#6 [保真] c0fb2ea（含 #4 孤儿 storage_json 删除）、#7 [网络] 888141f、#8 [托管] a013832、#9 [保真] e0bc740、#10 [逻辑] adc7778、#11 [托管] bba3796、#12 [托管] 3c7a5dd、#13 [保真] 8faa213；#3 掉率÷3 的 11 个 gamedata 文件经用户 12-01「僵尸修改提交吧」指令后以 [调整] e2df41e 提交。**未部署**——上线走 deploy_image.sh 即可（gamedata 随镜像走），wiki 掉落页另 rsync data/website。
 
-## §230 奴隶池还原原版共用单池（2026-12-01，用户拍板「两项都还原原版」第一批；魔法 PvP 还原见后续小节）
+## §230 奴隶池还原原版共用单池（2026-12-01，用户拍板「两项都还原原版」第一批；魔法 PvP 还原见后续小节；蓝本勘误见 §242）
+
+> **2026-12-03 勘误**：本节“诱惑固定 5”的直接行号来自 GameOfMir 旁支；火炬 `Magic.pas:109` 是 `2+shocklevel`。共池结论在两版成立；本服继续固定 5 是用户已拍板的当前实现，不再称“火炬原版固定 5”。
 - **背景**：§229 #10 修复时本服保留了两处定制——骷髅/神兽/诱惑「各算各的名额」与诱惑容量 lv+2。用户 12-01 对开放问题「奴隶池严格度」拍板**还原原版**：m_SlaveList 单一共享池。
 - **Delphi 取证（Agent 逐行复核）**：MakeSlave 入口 `m_SlaveList.Count < nMaxMob`（ObjBase.pas:7159/:7165），成功才 Add（:7181）；诱惑成功同池 Add（Magic.pas:853）→ 池里有任何存活奴隶就召不出骷髅/神兽，反之亦然。nMaxMob：骷髅 nSkeletonCount=1（M2Share.pas:2062）、神兽 nDragonCount=1（:2066）；诱惑容量实名 **nMagTammingCount=5 固定**（M2Share.pas:2084；判定原文 Magic.pas:812 `Count < g_Config.nMagTammingCount{(nMagicLevel+2)}`——行尾括号只是旧版注释，代码读固定配置，本服 lv+2 定制即误读此注释而来）。剔池三条件 m_boDeath/m_boGhost/m_Master<>Self（ObjBase.pas:4011-4018）。失败分支差异：骷髅失败什么都不做（Magic.pas:1411-1412）；神兽失败走 RecallSlave（:1381→ObjBase.pas:21940-21965，nFlag=1 从列表尾部找「神兽/神兽1」SpaceMove 召到面前；池满是别的奴隶时召回无对象、仅失败）。
 - **改动**：handlers_combat.py 召唤分支 `if any(同类名)`→`if live:`（共池判满）；_tamming 剪枝补 `master_id == p.id`（易主条件）、容量 `lv+2`→固定 5；world.py summon_ids 字段/属性注释同步（纯注释）；test_all_messages 第 24 轮重写共池断言（骷髅占池召不出神兽 / 清池后可召 / **lv=0 池 4 只仍放行第 5 诱惑 = 固定 5 而非 lv+2 的判别式断言** / 满 5 拒绝 / 诱惑占池召不出骷髅），段末沿用套件既有 seed(20261113) 重播种——共池改动改变了本段全局随机流消费数，不重播则后续分段确定性挂（两变体交叉+4 组种子扫描证实）；test_skill_official_values [6] 段标题行、gen_website 诱惑公式页一行（wiki 文案与实现同步，A 类文档随行为变更更新）。托管/Bot 零改动：autopilot._taoist_support 与 arena.py 早已按「任意存活奴隶占池则跳过召唤」写，共池语义天然不空转。
@@ -456,7 +458,9 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **状态**：与 §230 合为一个 [保真] 提交；CLAUDE.md 已知边界「攻击魔法对玩家 0 伤害」一条同提交撤除。部署授权：用户 12-01「改完后自动提交+部署」「全部验完一起部署」——本批提交后走 gen_version → deploy_image.sh → 阿里云 /api/version+/api/status 验证 → rsync data/website（含 §229 #3 掉率页与 §230 诱惑公式页两处 wiki 更新）。
 - **部署状态（12-01 06:15）**：已部署 31a94ad（§229 十五提交 + §230 + §231 整包）——线上 `/api/version`=31a94ad、`/api/status` 200、容器 Up (healthy)、启动后零 Traceback；deploy_image.sh 末尾状态 curl 偶发退出码 23 属瞬时写失败，我侧独立复验通过。wiki（含 #3 掉率页与 §230 诱惑公式页，尸王页 1/240 复核在案）已 rsync 至 /root/jootm2/data/website。
 
-## §232 PvE 魔法伤害还原原版 ÷1.2 + Agent soul 固化（2026-12-01，用户两项拍板）
+## §232 PvE 魔法伤害采用 ÷1.2 + Agent soul 固化（2026-12-01，用户两项拍板；蓝本勘误见 §242）
+
+> **2026-12-03 勘误**：本节当时把 GameOfMir `ObjBase.pas:4577-4578` 当成了权威蓝本；火炬 `ObjBase.pas:7403-7405` 实为 `Round(magpwr*1.2)`。因此当前 ÷1.2 保留为用户拍板的 `[实现: 本服定制]`，不是火炬原版还原；本轮不改伤害代码。
 - **用户拍板**：①诱惑之光本服就是法师技能，Magic.csv Job 不改（已在 §230 注记，防后续保真巡检误改）；②「PvE 魔法确实太强了，按照原版修改」——即 §231 遗留④的 ×1.2 系数疑点，按原版改回 ÷1.2。
 - **整链取证（不止系数）**：RC_ANIMAL=50（Grobal2.pas:1100-1106），本服 Monster.csv 除卫士系(race=11)外全部怪 race≥51 → ÷1.2 一侧≈全部怪+宝宝，玩家(0)/卫士(11)不受影响。RM_DELAYMAGIC 结算 ObjBase.pas:4565-4581 门槛 :4573、`Round(nPower/1.2)` :4577-4578、坐标±复核 :4579；延迟魔法发送端威力公式（Magic.pas:285/410-413/441/650-654/1077-1082）与本服 magic_power/taoist_power 逐式一致无自加放大；RM_MAGSTRUCK 主结算 :4500-4526 无 race 系数；直发/AoE（MagBigExplosion :1170-1189、MagElecBlizzard :1204-1206 div 10、火墙 Event.pas:239-264、穿透 :2536-2569）均无动物系数——全库仅两处 ×1.2（_delayed_magic、_resolve_boss_magic），一并修正；旧注释引用的 ObjBase.pas:7393-7410 实为 SETPASSWORD 代码（假行号，已纠）。红毒 ×1.2（StruckDamage :22472-22475）是另一机制，未动。
 - **定量对照（data/magic_pve_probe.py，MC 钉死、MAC=0 目标）**：逐发伤害比值 雷电 0.686 / 火球 0.696 / 大火球 0.695，直发冰咆哮对照组逐发完全相同(1.0)；击杀 3000 血假怪雷电 33→47 发、火球 73→100+ 发；_delayed_magic 直测 72/144/288→50/100/200 与 Round(pwr/1.2) 逐点吻合；活服 8094 复验 lv1 法师追鹿伤害 [4,4,2,5,5] 落新口径区间（旧口径 4..8）。
@@ -466,7 +470,7 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **状态**：[保真]+[文档] 提交后整包重新部署（沿用 12-01「改完后自动提交+部署」授权）；wiki 需再重建 rsync（÷1.2 数值表行）。
 - **部署状态（12-01 晚，更正上文「状态」行）**：已上线 0736f25——线上 `/api/version`=0736f25、`/api/status` 200、容器 Up 2min (healthy)。插曲：首次 deploy 死在本地 Docker Desktop 掉线（engine 管道不存在），拉起引擎（15s 就绪）后重跑即过。wiki 两处更新（÷1.2 数值表、共池诱惑文案）已重建并 rsync，服务器 index.html grep 复核在案。线上 7 在线（4 Bot+3 挂机）世界已重载。
 
-## §233 玩家魔法飞行队列 + 灵魂火符双爆炸 + 首进 loading（2026-12-01，用户拍板「232 按原版还原；先修改，不部署」）
+## §233 玩家魔法飞行队列 + 灵魂火符双爆炸 + 首进 loading（2026-12-01，用户拍板「232 按原版还原；先修改，不部署」；其中 ÷1.2 的蓝本勘误见 §242）
 - **派单形态**：两个 jootm2-fix 并行（A=服务端 8095，B=前端 8096），各 131/134 轮交付。B 的终态复跑已叠加 A 改动实测，两项天然兼容。
 - **A｜飞行队列（§232 留案①，handlers_combat.py:1307-1420、service.py:1298-1304、world.py:3268-3270 注记）**：`_delayed_magic` 改为只入队 `combat_state["pending_player_magic"]`，`GameService.tick` 在 world.tick 后调 `_tick_pending_player_magic`（与 Boss 侧同构；挂 service 是因结算依赖 `_grant_exp/_kill_if_dead`，world 反向持 service 会成环）。延迟取 SendDelayMsg 实参：火球/大火球/雷电 600ms、灵魂火符 1200ms（Magic.pas:292/414/443 实锤，非估计值）。结算体 `_resolve_player_magic` 顺序照 ObjBase.pas:4565-4581：门槛(:4573)→**记仇(:4576，MISS 也记仇**——宿主简报「打空不记仇」有误，按源码行序实现并以断言固化)→÷1.2(:4577-4578)→逐轴 ±2 复核(:4579，跑出即 MISS 不广播)→伤害。作废：caster 下线/死亡/切图、目标死亡/换图。有意偏差一处：消费端补 `_magic_can_struck` 复核（原版持裸指针不复核，防飞行途中开和平的悬挂语义，docstring 注明）。
 - **A 实测（活服 8095，探针 data/_flightqueue_probe.py + 进程内 _flightqueue_assert.py 18/18）**：施法→受击广播 0ms→**687ms**（PvP）/**672ms**（PvE）；逃跑 6 格改前命中→改后 MISS；÷1.2 系数不变（伤害比 0.69-0.70）。消息序 spellCast→magicFire(0ms)→attack(600/1200ms)。
@@ -563,3 +567,14 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **测试**：`test_afk_supply` 新增 3c/3d 与第 4 节改写，101 PASS / 0 FAIL（包优先、缺口 1 买散药、负重 19 回退散药/20 优先包/0 报负重、只带包不误触发、缺散蓝自动拆包 +6）；相邻 `test_afk_maintain` 53/0、`test_autopilot` 66/0、`test_autopilot_taoist` 28/0、`test_autopilot_maint` 78/0、`test_afk_offline` 57/0、`test_afk_log` 50/0、`test_bag_capacity` 8/0、`test_pyserver` 149/0。
 - **已知差距**：服务端 `_buy_item` 仍未按 `IsAddWeightAvailable` 拦截超重购买（手动购买可超重）；本轮只让 AFK 自限，未改通用购买逻辑。
 - **未提交、未部署**。
+
+## §242 GAME 原版规格评审与文档职责分离（2026-12-03，用户拍板）
+
+- **职责边界**：`GAME.md` 只维护稳定的原版行为、蓝本差异与证据，取得新原版证据时阶段性更新；`HANDOFF-PYSERVER.md` 维护当前实现、用户拍板、已知差异、每轮修改与验证数字。测试 PASS/FAIL、提交 hash、当前失败清单、消息/条目数量和修复进度不得写进 GAME。`CLAUDE.md` 已把该边界写成可执行规则。
+- **蓝本纪律**：火炬 `Source/` 是本服原版对齐权威，GameOfMir 仅旁证；两套 `.pas` 行号不可混用。评审实测火炬 `ObjBase.pas` 14677 行、`M2Share.pas` 691 行，旧 GAME 大量 `ObjBase:20000+`/`M2Share:2000+` 实为 GameOfMir 行号。GAME 的 L1 表、正文引用与公式表已按“火炬/GameOfMir”拆分，未核火炬的条目明确保留待核，不再统称原版共同行为。
+- **本轮直接源码纠正**：火炬走 1 格/跑 2 格（`ObjBase.pas:6202-6244/:6270-6345`），不是走跑均 1 格；魔法对动物 ×1.2（`:7403-7405`）；诱惑上限 `2+shocklevel`（`Magic.pas:109`）；耐久归零保留装备，删装备代码被注释（`ObjBase.pas:3492-3511/:3533-3555`）；安全区是 `Lawfull` + 红名点/StartPoints ±10 写死（`:3818-3839`）；小地图 249 与 252 分属 ActorList/ViewList 绘制路径（`Client/PlayScn.pas:668-703`），252 不能写成自家宝宝蓝点；`FilterShowName` 火炬零命中。完整稳定规则见 GAME，本节不复制公式表。
+- **当前实现不变**：本轮是文档评审与修订，未改玩法代码。§230 的诱惑固定 5、§232 的魔法对动物 ÷1.2 均保留用户已拍板的 `[实现: 本服定制]`，但不再称为火炬原版；是否按火炬改跑步、耐久、宝宝小地图等需另立任务并做活服验证。
+- **商店价格勘误**：火炬 `ObjNpc.pas:1931-1949` 实读确认，普通买入 `Round(Price/100*PriceRate)`；城堡管理商人卖给本行会成员时 `max(60,Round(PriceRate*0.8))` 是折扣费率下限，不是玩家卖价；玩家卖物通用入口为 `Round(Price/2)`。GAME 与 `docs/DELPHI_SOURCE_TORCH_VS_GAMEOFMIR.md` §3.3 已同步修正；本轮未改本服商店代码。
+- **易变状态归位**：GAME 已删除 `test_death_drop` 当时失败数、46 类消息、提交级修复进度、当前 elite/周末数值及 `[实现:…]` 跟踪。评审时当前状态仅在此留档：`test_death_drop` 复跑 **32 PASS/0 FAIL**，`test_pyserver` **149 PASS/0 FAIL**，`MIGRATED_TYPES` 为 **63 类**；这些数字后续变化时只更新 HANDOFF，不回写 GAME。
+- **验证边界**：本轮关键结论均由 GB18030 解码后的火炬 `.pas` 直接复核，GameOfMir 只作冲突旁证；没有运行原版实机，`VERIFIED=0` 不变。未核完的命中/幸运、魔法盾、升级回复、火炬极品与部分 tick/回复公式已列入 GAME `UNKNOWN`，不能因本轮未报错而视为通过。
+- **未提交、未部署**；用户本地 `mods/mods.json` 改动未触碰、未夹带。
