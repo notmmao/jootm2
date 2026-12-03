@@ -86,7 +86,7 @@ export function touchInsets() {
     if (vh >= vw * 1.15) {
         const sa = safeArea();
         const tb = Math.round(clamp(vh * 0.08, 48, 72));
-        const bb = Math.round(clamp(vh * 0.2, 160, 190));
+        const bb = Math.round(clamp(vh * 0.2, 160, 190) * 1.18);   // 下栏加高容纳功能键行
         return { l: 0, r: 0, t: tb + Math.round(sa.t), b: bb + Math.round(sa.b) };
     }
     const rail = Math.round(clamp(vh * 0.18, RAIL_MIN, RAIL_MAX));
@@ -127,7 +127,10 @@ const STYLE = `
   font-size:calc(var(--rail)*.125);border-radius:12px;}
 .tr-btn.tr-fn::after{border-radius:8px;}
 .tr-btn.tr-pick{width:calc(var(--rail)*.54);height:calc(var(--rail)*.54);}
-.tr-btn.tr-potion{width:calc(var(--rail)*.62);height:calc(var(--rail)*.62);}
+/* 快捷栏 1-6：横屏左栏 2×3 网格、竖屏顶栏 1×6，占满对应栏位 */
+.tr-btn.tr-quick{width:calc(var(--rail)*.40);height:calc(var(--rail)*.40);
+  font-size:calc(var(--rail)*.16);border-radius:10px;}
+.tr-btn.tr-quick::after{border-radius:7px;}
 .tr-btn.tr-more{width:calc(var(--rail)*.38);height:calc(var(--rail)*.30);
   border-radius:12px;font-size:calc(var(--rail)*.11);}
 .tr-btn.tr-more::after{border-radius:8px;}
@@ -146,6 +149,15 @@ const STYLE = `
 .tr-skillgrid{display:flex;flex-direction:column;align-items:center;gap:8px;}
 #touch-ui.expanded .tr-skillgrid{display:grid;grid-template-columns:repeat(2,auto);
   gap:6px;justify-items:center;}
+/* 快捷栏 1-6：横屏左栏两列三行，竖屏顶栏一行六个 */
+.tr-quickgrid{display:grid;grid-template-columns:repeat(2,auto);gap:6px;justify-items:center;}
+#touch-ui.portrait .tr-quickgrid{display:flex;flex-direction:row;gap:5px;}
+#touch-ui.portrait #touch-bar-top .tr-btn.tr-quick{
+  width:min(46px,calc((100vw - 24px)/6));height:min(46px,calc((100vw - 24px)/6));
+  font-size:15px;border-radius:10px;}
+#touch-ui.portrait .tr-btn.tr-fn{
+  width:min(36px,calc(var(--rail)*.34));height:min(36px,calc(var(--rail)*.34));
+  font-size:12px;border-radius:9px;}
 #touch-ui.portrait.expanded #touch-skills-row{flex-wrap:wrap;max-width:62vw;
   justify-content:flex-end;}
 /* 竖屏上栏：六个按钮尽量保持 44px 触控尺寸，窄屏按可用宽度均分 */
@@ -180,7 +192,7 @@ const STYLE = `
 
 /**
  * @param {HTMLElement} stage 游戏舞台（只用于读取矩形；控件挂 body）
- * @param {Object} handlers onAttack/onSkill(n)/onPotion/onPick/onBag/onMap/onMenu/onLongPress(p)
+ * @param {Object} handlers onAttack/onSkill(n)/onQuickSlot(slot)/onPick/onBag/onMap/onMenu/onLongPress(p)
  */
 export class TouchControls {
     constructor(stage, handlers = {}) {
@@ -240,7 +252,11 @@ export class TouchControls {
         root.append(this.railL, this.railR, this.barT, this.barB);
 
         this.pick = this._btn('tc-pick', '拾', 'tr-pick');
-        this.potion = this._btn('tc-potion', '药', 'tr-potion');
+        // 快捷栏 1-6 取代原单「药」按钮：分别触发数字键 1-6（useQuickSlot 0-5）。
+        this.quick = [];
+        for (let i = 1; i <= 6; i++) {
+            this.quick.push(this._btn('tc-q' + i, String(i), 'tr-quick'));
+        }
         this.attack = this._btn('tc-attack', '攻', 'tr-attack');
         this.s1 = this._btn('tc-s1', '技1', 'tr-skill');
         this.s2 = this._btn('tc-s2', '技2', 'tr-skill');
@@ -256,7 +272,10 @@ export class TouchControls {
 
         this.gLeftTop = document.createElement('div');
         this.gLeftTop.className = 'tr-group';
-        this.gLeftTop.append(this.pick, this.potion);
+        this.gLeftTop.append(this.pick);
+        this.gQuick = document.createElement('div');
+        this.gQuick.className = 'tr-quickgrid';
+        this.gQuick.append(...this.quick);
         this.gFuncs = document.createElement('div');
         this.gFuncs.className = 'tr-grid';
         this.gFuncs.append(this.bag, this.map, this.menu, this.chat);
@@ -326,7 +345,10 @@ export class TouchControls {
         };
         bind(this.attack, () => this.handlers.onAttack && this.handlers.onAttack());
         bind(this.pick, () => this.handlers.onPick && this.handlers.onPick());
-        bind(this.potion, () => this.handlers.onPotion && this.handlers.onPotion());
+        for (let i = 0; i < 6; i++) {
+            const slot = i;
+            bind(this.quick[i], () => this.handlers.onQuickSlot && this.handlers.onQuickSlot(slot));
+        }
         bind(this.bag, () => this.handlers.onBag && this.handlers.onBag());
         bind(this.map, () => this.handlers.onMap && this.handlers.onMap());
         bind(this.menu, () => this.handlers.onMenu && this.handlers.onMenu());
@@ -341,12 +363,16 @@ export class TouchControls {
             this.pointerId = e.pointerId;
             try { zone.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
             const r = this.stick.getBoundingClientRect();
-            this.baseX = r.left + r.width / 2;
-            this.baseY = r.top + r.height / 2;
             this._stickR = Math.max(24, r.width / 2);
+            // 浮动原点：以手指落点为方向基准，按下瞬间方向为 0。
+            // 旧实现用底座几何中心算落点偏移，手指按偏了就会先向反方向动一下
+            // （例如想往上推、手指落在中心下方，第一帧被判为「下」）。
+            this.baseX = e.clientX;
+            this.baseY = e.clientY;
+            this.dx = 0; this.dy = 0;
+            this.knob.style.transform = 'translate(0,0)';
             this.active = true;
             this.stick.classList.add('active');
-            this._updateAxis(e.clientX, e.clientY);
             e.preventDefault();
         });
         zone.addEventListener('pointermove', (e) => {
@@ -389,7 +415,8 @@ export class TouchControls {
 
         if (!portrait) {
             // 从竖屏切回：按钮原先直接挂在上栏/技能行里，先收回各自分组
-            this.gLeftTop.append(this.pick, this.potion);
+            this.gLeftTop.append(this.pick);
+            this.gQuick.append(...this.quick);
             this.gFuncs.append(this.bag, this.map, this.menu, this.chat);
             this.gSkillGrid.append(this.s1, this.s2, this.s3, this.s4, this.s5, this.s6);
             const leftX = Math.max(0, r.left - railW);
@@ -406,11 +433,11 @@ export class TouchControls {
 
             if (compact) {
                 this.gLeftTop.classList.add('row');
-                this.railL.append(this.gLeftTop, this.gFuncs, this.moveZone);
+                this.railL.append(this.gLeftTop, this.gQuick, this.gFuncs, this.moveZone);
                 this.railR.append(this.gSkills, this.attack);
             } else {
                 this.gLeftTop.classList.remove('row');
-                this.railL.append(this.gLeftTop, this.moveZone);
+                this.railL.append(this.gLeftTop, this.gQuick, this.moveZone);
                 this.railR.append(this.gFuncs, this.gSkills, this.attack);
             }
             this.gSkills.append(this.gSkillGrid, this.more);
@@ -419,16 +446,27 @@ export class TouchControls {
             const st = Math.round(sa.t);
             const sb = Math.round(sa.b);
             const tb = Math.round(clamp(vh * 0.08, 48, 72));
-            // 下栏最小 160：展开技能 4-6 后两行技能 + 攻击仍放得下（小屏竖屏不裁切）。
-            const bb = Math.round(clamp(vh * 0.2, 160, 190));
+            // 下栏最小 160 基础上 ×1.18 容纳功能键行，与 touchInsets 一致。
+            const bb = Math.round(clamp(vh * 0.2, 160, 190) * 1.18);
+            // 顶栏单行：快捷栏 1-6（用户要求固定放在左侧/顶部一排）。
             this.barT.style.cssText =
-                `display:flex;left:0;top:0;width:${vw}px;height:${tb + st}px;padding:${st}px 10px 0;`;
+                `display:flex;flex-direction:row;align-items:center;justify-content:center;`
+                + `gap:6px;left:0;top:0;width:${vw}px;height:${tb + st}px;padding:${st}px 8px 0;`;
             this.barB.style.cssText =
-                `display:flex;left:0;bottom:0;width:${vw}px;height:${bb + sb}px;padding:0 12px ${sb}px;`;
+                `display:flex;flex-direction:column;align-items:center;justify-content:flex-start;`
+                + `gap:4px;left:0;bottom:0;width:${vw}px;height:${bb + sb}px;padding:6px 12px ${sb}px;`;
             this.moveZone.style.cssText =
-                `position:relative;width:calc(var(--rail)*1.08);height:100%;flex:none;`;
+                `position:relative;width:calc(var(--rail)*1.08);height:calc(var(--rail)*1.05);flex:none;`;
 
-            this.barT.append(this.potion, this.pick, this.bag, this.map, this.menu, this.chat);
+            this.gFuncsRow = this.gFuncsRow || document.createElement('div');
+            this.gFuncsRow.className = 'tr-group row';
+            this.gFuncsRow.style.gap = '6px';
+            this.gFuncsRow.append(this.pick, this.bag, this.map, this.menu, this.chat);
+            this.skillsRow.append(this.s1, this.s2, this.s3, this.s4, this.s5, this.s6, this.more);
+            this.attackRow.append(this.attack);
+            this.cluster.append(this.skillsRow, this.attackRow);
+            this.barT.append(this.gQuick);
+            this.barB.append(this.gFuncsRow, this.moveZone, this.cluster);
             this.skillsRow.append(this.s1, this.s2, this.s3, this.s4, this.s5, this.s6, this.more);
             this.attackRow.append(this.attack);
             this.barB.append(this.moveZone, this.cluster);

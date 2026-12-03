@@ -241,8 +241,9 @@ def main() -> int:
             g = geometry(page)
             ids = [r["id"] for r in g["rects"]]
             check("切回横屏无控件压画面", not g["inter"], str(g["inter"])[:200])
-            check("左栏恢复拾取/药/摇杆",
-                  any("tc-pick" in i for i in ids) and any("tc-potion" in i for i in ids)
+            check("左栏恢复拾取/快捷栏/摇杆",
+                  any("tc-pick" in i for i in ids)
+                  and all(any("tc-q%d" % n in i for i in ids) for n in range(1, 7))
                   and any("touch-stick" in i for i in ids), str(ids))
             check("右栏恢复技能/攻击",
                   any("tc-s1" in i for i in ids) and any("tc-attack" in i for i in ids), str(ids))
@@ -287,7 +288,7 @@ def main() -> int:
                   and page.locator("#tc-s3").is_visible())
 
             print("\n[3] 按钮上拖动不触发黑边手势")
-            pot = page.locator("#tc-potion").bounding_box()
+            pot = page.locator("#tc-q1").bounding_box()
             px, py = pot["x"] + pot["width"] / 2, pot["y"] + pot["height"] / 2
             before = page.evaluate("() => ({v: window.__sound.status().volume, "
                                    "b: window.__sound.status().bgmVolume})")
@@ -298,8 +299,8 @@ def main() -> int:
             page.evaluate(TOUCH_END, [px, py - 140, 11])
             after = page.evaluate("() => ({v: window.__sound.status().volume, "
                                   "b: window.__sound.status().bgmVolume})")
-            check("药键拖动不启动黑边手势", mid["active"] is False, str(mid))
-            check("音量/BGM 未被药键拖动改变",
+            check("快捷栏键拖动不启动黑边手势", mid["active"] is False, str(mid))
+            check("音量/BGM 未被快捷栏键拖动改变",
                   before["v"] == after["v"] and before["b"] == after["b"],
                   f"{before} -> {after}")
 

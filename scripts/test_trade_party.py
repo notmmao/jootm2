@@ -268,6 +268,42 @@ def main() -> None:
     check("第 11 件起进不了交易栏", len(t.a_items) == 10, f"items={len(t.a_items)}")
     h["tradeCancel"](s1, {"type": "tradeCancel"})
 
+    print("\n[15] 只有队长能拉人（ObjBase.pas:13847-13850）")
+    h["partyInvite"](s1, {"type": "partyInvite", "name": q.name})
+    h["partyAccept"](s2, {"type": "partyAccept"})
+    r, s3 = make_player(service, "c")
+    s2.drain(); s3.drain()
+    h["partyInvite"](s2, {"type": "partyInvite", "name": r.name})
+    check("队员邀请被拒（服务端）",
+          any("只有队长" in m.get("text", "") for m in s2.messages),
+          str([m.get("text") for m in s2.messages]))
+    check("被邀请人没收到邀请", not s3.has("partyInvite"))
+    check("第三人未入队", w.party_of(r.id) is None)
+
+    print("\n[16] 已在队伍的目标不能再被邀请（ObjBase.pas:13882-13885）")
+    s1.drain(); s2.drain()
+    h["partyInvite"](s1, {"type": "partyInvite", "name": q.name})
+    check("提示对方已在队伍",
+          any("已在队伍" in m.get("text", "") for m in s1.messages))
+    check("目标未收到重复邀请", not s2.has("partyInvite"))
+
+    print("\n[17] 接受人已入队：不得覆盖队伍索引（幽灵队员）")
+    t, s4 = make_player(service, "d")
+    w.party_invites[t.id] = p.id          # 先建 p 队
+    h["partyAccept"](s4, {"type": "partyAccept"})
+    old_party = w.party_of(p.id)
+    check("t 加入 p 的队伍", w.party_of(t.id) is old_party)
+    check("create_party 对已入队者拒绝建队",
+          w.create_party(p.id, t.id) is None)
+    w.party_invites[t.id] = r.id          # 残留的旧邀请
+    s4.drain()
+    h["partyAccept"](s4, {"type": "partyAccept"})
+    check("已入队再接受被拒",
+          any("已在队伍" in m.get("text", "") for m in s4.messages),
+          str([m.get("text") for m in s4.messages]))
+    check("队伍索引未被覆盖", w.party_of(t.id) is old_party
+          and w.party_of(r.id) is None)
+
     print(f"\n结果：{PASS} passed, {FAIL} failed")
     return 1 if FAIL else 0
 

@@ -158,6 +158,13 @@ const SMART_ATTACK_MAGICS = new Set([1, 5, 6, 11, 13, 20, 32]);
 // 友方单体：治愈术 2（只治自己/其他玩家/自己宝宝，不搜最近友方）。
 const SMART_ALLY_MAGICS = new Set([2]);
 
+// 守卫系（对齐 pyserver/util.py GUARD_RACES）：原版 race112 弓箭护卫/恶魔弓箭手、
+// race11/12/20 卫士。用户 2026-12-03 要求「火球不要攻击弓箭手」——这些守卫
+// HP2000/MAC20+，低级火球伤害被 MAC 扣成 0，看着在打却不掉血。选敌阶段就排除，
+// 与服务端权威兜底一致；正常怪（含祖玛弓箭手 race104）与 PvP 不受影响。
+// 注：这是用户体验定制，非原版保真（原版 FocusCret/IsProperTarget 仍可选守卫）。
+const GUARD_RACES = new Set([11, 12, 20, 112]);
+
 // ---- 技能特效帧（magic/magic2 库，对齐原版 EffectBase + EXPLOSIONBASE 简化映射）----
 // 每项 = 起始帧 + 连续帧数，动画帧间隔约 80ms（原版 NextFrameTime）。
 // 帧号对齐原版 EffectBase[Effect-1] 表：命中爆炸 = EffectBase + EXPLOSIONBASE(170)，
@@ -408,7 +415,8 @@ export class PlayScene extends Scene {
         this.touch = new TouchControls(document.getElementById('stage'), {
             onAttack: () => this._touchAttack(),
             onPick: () => this._touchPick(),
-            onPotion: () => { this._takeOverAuto(); this._useQuickSlot(0); },
+            // 快捷栏 1-6（触屏左栏/顶栏）：分别使用对应数字键快捷栏物品。
+            onQuickSlot: (slot) => { this._takeOverAuto(); this._useQuickSlot(slot); },
             onSkill: (n) => { this._takeOverAuto(); this._castFromSlot(n, true); },
             // 触屏技能键文字：按 self.skills 的 key 找绑定技能（F1-F6）。
             skillAt: (n) => {
@@ -1637,8 +1645,14 @@ export class PlayScene extends Scene {
             this.conn.send('castMagic', { magicId, targetX: this.self.dir, targetY: 0, targetId: 0 });
             return;
         }
-        // 法师/道士技能：朝鼠标位置释放（原版 UseMagic：MagicTarget=FocusCret，无则取鼠标格子坐标）
-        const { tx, ty } = this._gridFromXY(this._lastMouse.mx, this._lastMouse.my);
+        // 自身/群体技能（隐身/召唤/瞬移/群疗/魔法盾）：落点用自己脚下。
+        // 触屏从没悬停过鼠标，_lastMouse=(0,0) → _gridFromXY 会算出离角色十几格的
+        // 坐标，超出服务端 8 格半径（Magic.pas:266）导致白扣蓝 + spellFail，
+        // 表现就是「点了没反应」；原版这些技能本就不需要目标坐标。
+        const selfCast = SELF_MAGICS.has(magicId);
+        const { tx, ty } = selfCast
+            ? { tx: this.self.x, ty: this.self.y }
+            : this._gridFromXY(this._lastMouse.mx, this._lastMouse.my);
         let targetId = 0, targX = tx, targY = ty;
         if (smartTarget) {
             // 智能目标直接以实体坐标为落点。治愈默认自己时也取自己脚下，不能
@@ -1654,10 +1668,12 @@ export class PlayScene extends Scene {
         // 触屏没有 hover，magicTarget 永远为 null；若不回退 castTarget，
         // targetId=0 → 服务端 CastTarget=nil → 诱惑之光/施毒等目标技能全部失效。
         let t = explicitTarget || this.magicTarget;
+        if (t && GUARD_RACES.has(t.race)) t = null;   // 守卫不作法术目标
         if ((!t || t.id === this.self.id || t.hp <= 0 || t.dead)
                 && this.touch && this.touch.enabled && this.castTarget != null) {
             const locked = this.entities.get(this.castTarget);
-            if (locked && locked.id !== this.self.id && locked.hp > 0 && !locked.dead) t = locked;
+            if (locked && locked.id !== this.self.id && locked.hp > 0 && !locked.dead
+                    && !GUARD_RACES.has(locked.race)) t = locked;
         }
         if (t && t.id !== this.self.id && t.hp > 0 && !t.dead) {
             targetId = t.id;       // 以目标为落点
@@ -1677,6 +1693,7 @@ export class PlayScene extends Scene {
         if (e.dead || e._corpse || e.alive === false) return false;
         if (e.hp == null || e.hp <= 0) return false;
         if (this._isOwnSlave(e)) return false;
+        if (GUARD_RACES.has(e.race)) return false;   // 守卫不作法术目标（用户定制）
         // 服务端施法半径 8 格（Magic.pas:266、handlers_combat.py 先扣 MP 再判
         // |dx|/|dy|>8 放弃）：镜头横向可见约 ±11 格，9~11 格的目标会被选中后
         // 白扣蓝 spellFail。智能选敌必须同时满足 ≤8 格，否则视为无目标。
@@ -2301,7 +2318,8 @@ export class PlayScene extends Scene {
         // 悬停目标追踪（怪物优先，其次玩家）
         const mon = this._actorAtScreen(mx, my, 'monster');
         const pl = this._actorAtScreen(mx, my, 'player');
-        this.magicTarget = (mon && mon.hp > 0) ? mon : (pl && pl.id !== this.self.id ? pl : null);
+        const monOk = mon && mon.hp > 0 && !GUARD_RACES.has(mon.race) ? mon : null;
+        this.magicTarget = monOk || (pl && pl.id !== this.self.id ? pl : null);
         if (this._dirAttackHolding) {
             // 方向攻击持续中：实时更新朝向
             const dir = this._dirFromMouse(e);

@@ -162,10 +162,14 @@ class Data:
         self.mon_spawn = collections.defaultdict(list)
         self.mon_map_total = collections.defaultdict(lambda: collections.defaultdict(int))
         self.map_spawn = collections.defaultdict(lambda: collections.defaultdict(int))
-        for mid, mon, cnt, x, y in self.spawns:
+        self.map_spawn_iv = collections.defaultdict(
+            lambda: collections.defaultdict(set))
+        for mid, mon, cnt, x, y, iv in self.spawns:
             self.mon_spawn[mon].append((mid, x, y, cnt))
             self.mon_map_total[mon][mid] += cnt
             self.map_spawn[mid][mon] += cnt
+            if iv > 0:
+                self.map_spawn_iv[mid][mon].add(iv)
 
         # 掉落：先去被剥离怪，再按黑名单换基线表，最后过滤条目里的私服物品
         self.drops = {m: es for m, es in self.drops.items() if not p.drop_monster(m)}
@@ -232,21 +236,27 @@ class Data:
                         self.map_size[mid] = (w, h)
 
     def _load_gen(self) -> None:
-        self.spawns: list[tuple[str, str, int, int, int]] = []   # map 怪 数量 x y
+        # 第 6 位 = MonGen 第 7 列 ZenTime（分钟），Wiki 地图页/标注要显示刷新时间
+        self.spawns: list[tuple[str, str, int, int, int, int]] = []  # 图 怪 数量 x y 分钟
         for ln in decode(self.envir / 'MonGen.txt').splitlines():
             p = ln.split()
             if len(p) >= 6 and not ln.lstrip().startswith(';'):
-                self.spawns.append((p[0], p[3], i(p[5]), i(p[1]), i(p[2])))
+                self.spawns.append((p[0], p[3], i(p[5]), i(p[1]), i(p[2]),
+                                    i(p[6]) if len(p) > 6 else 0))
         self.mon_spawn: dict[str, list[tuple[str, int, int, int]]] = \
             collections.defaultdict(list)
         self.mon_map_total: dict[str, dict[str, int]] = collections.defaultdict(
             lambda: collections.defaultdict(int))
         self.map_spawn: dict[str, dict[str, int]] = collections.defaultdict(
             lambda: collections.defaultdict(int))
-        for mid, mon, cnt, x, y in self.spawns:
+        self.map_spawn_iv: dict[str, dict[str, set[int]]] = collections.defaultdict(
+            lambda: collections.defaultdict(set))
+        for mid, mon, cnt, x, y, iv in self.spawns:
             self.mon_spawn[mon].append((mid, x, y, cnt))
             self.mon_map_total[mon][mid] += cnt
             self.map_spawn[mid][mon] += cnt
+            if iv > 0:
+                self.map_spawn_iv[mid][mon].add(iv)
 
     def _load_drops(self) -> None:
         self.drops: dict[str, list[tuple[str, str, int]]] = {}
@@ -1138,13 +1148,13 @@ def _map_overlay(d: Data, mid: str) -> str:
     # 其余全盖住，看起来像"只标了一种怪"。按坐标分组后做环形展开：每条记录仍保留
     # 自己的图标与 tooltip，但都能露出来（偏移仅用于显示，tooltip 里仍是真实坐标）。
     groups: dict[tuple[int, int], list[str]] = collections.defaultdict(list)
-    for m, mon, cnt, x, y in d.spawns:
+    for m, mon, cnt, x, y, iv in d.spawns:
         if m != mid:
             continue
         if _is_guard_mon(d, mon):
             n_guard += 1
             continue
-        tip = f'{mon} ×{cnt}\n{x},{y}'
+        tip = f'{mon} ×{cnt}\n{x},{y}' + (f'\n刷新 {iv} 分钟' if iv > 0 else '')
         mr = d.mon_by_name.get(mon)
         ap = i(mr['Appr']) if mr else 0
         icon = rel('assets/icons/mobs/' + str(ap) + '.png', 1) if ap in d.icons['mobs'] else None
@@ -1222,11 +1232,14 @@ def map_detail(d: Data, mid: str) -> str:
         ap = i(m['Appr']) if m else 0
         icon = rel('assets/icons/mobs/' + str(ap) + '.png', 1) if ap in d.icons['mobs'] else None
         lv = str(i(m['Level'])) if m else '—'
+        ivs = sorted(v for v in d.map_spawn_iv.get(mid, {}).get(mon, ()) if v > 0)
+        iv_text = '/'.join(str(v) for v in ivs) if ivs else '—'
         sp_rows.append(
             '<tr data-row data-cat="all" data-search="' + E(mon.lower()) + '">'
             + '<td>' + ic_img(icon, 'icon sm') + '</td>'
             + '<td>' + mon_link(d, mon, '../mon/') + '</td>'
-            + '<td class="num">' + lv + '</td><td class="num">' + str(cnt) + '</td></tr>')
+            + '<td class="num">' + lv + '</td><td class="num">' + str(cnt) + '</td>'
+            + '<td class="num">' + E(iv_text) + '</td></tr>')
     npc_rows = ''.join(
         '<tr data-row data-cat="all" data-search="' + E(nm.lower()) + '">'
         + '<td>' + ('<a href="../npc/' + safe_name(nm) + '.html">' + E(nm) + '</a>'
@@ -1257,7 +1270,7 @@ def map_detail(d: Data, mid: str) -> str:
    '鼠标悬停标记看详情（点击标记打开原图）。</p>')
      if mid in d.maps_rendered else '<div class="empty">缺少 .map 文件，无法渲染</div>'}
 <h2>刷怪分布</h2>
-{toolbar('搜索怪物…') + table(['', '怪物', '等级', '数量'], sp_rows) if sp_rows else '<div class="empty">本图无刷怪配置</div>'}
+{toolbar('搜索怪物…') + table(['', '怪物', '等级', '数量', '刷新(分)'], sp_rows) if sp_rows else '<div class="empty">本图无刷怪配置</div>'}
 <h2>NPC</h2>
 {table(['名称', 'X', 'Y'], [npc_rows]) if npc_rows else '<div class="empty">无</div>'}
 <h2>出入口</h2>
@@ -1273,6 +1286,9 @@ def page_maps(d: Data, out: Path) -> None:
         spawn = d.map_spawn.get(mid, {})
         cat = 'spawn' if spawn else 'nospawn'
         n_spawn += bool(spawn)
+        ivs = sorted({v for vals in d.map_spawn_iv.get(mid, {}).values()
+                      for v in vals if v > 0})
+        iv_text = '/'.join(str(v) for v in ivs) if ivs else '—'
         thumb = rel('assets/maps/' + safe_name(mid) + '.png', 0)
         rows.append(
             '<tr data-row data-cat="' + cat + '" data-search="'
@@ -1285,18 +1301,19 @@ def page_maps(d: Data, out: Path) -> None:
             + '</td>'
             + '<td class="num">' + str(len(spawn)) + '</td>'
             + '<td class="num">' + str(sum(spawn.values())) + '</td>'
+            + '<td class="num">' + E(iv_text) + '</td>'
             + '<td class="num">' + str(len(d.map_npcs.get(mid, []))) + '</td>'
             + '<td class="num">' + str(len(d.gates_from.get(mid, []))) + '</td></tr>')
     missing = sum(1 for mid in d.map_title if mid not in d.map_size)
     body = f"""
 <h1>地图 <span class="sub">{len(d.map_title)} 张</span></h1>
 <p class="sub">尺寸读自 .map 文件头；点名称进入详情（渲染图 / 刷怪分布 / NPC / 出入口）。
-其中 {missing} 张只有 MapInfo 登记、客户端资源里没有 .map 文件（标「缺 .map」），
+刷新(分)取 MonGen 第 7 列 ZenTime（同一图多档以 / 分隔）；其中 {missing} 张只有 MapInfo 登记、客户端资源里没有 .map 文件（标「缺 .map」），
 是数据包本身缺文件，不是站点引用错误。</p>
 {toolbar('搜索地图名 / 图号 / 怪物名…',
          [('all', '全部'), ('spawn', '有怪物刷新 ' + str(n_spawn)),
           ('nospawn', '无怪物刷新 ' + str(len(d.map_title) - n_spawn))])}
-{table(['', '名称', '图号', '尺寸', '怪物种类', '刷怪总数', 'NPC', '出口'], rows)}
+{table(['', '名称', '图号', '尺寸', '怪物种类', '刷怪总数', '刷新(分)', 'NPC', '出口'], rows)}
 """
     (out / 'maps.html').write_text(A.page('地图', body, 'maps.html'), encoding='utf-8')
     md = out / 'maps'

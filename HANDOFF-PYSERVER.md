@@ -601,3 +601,48 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **测试**：`test_touch_rails` 增至 **49/49**（新增技能短名映射 `['火球','雷电','治愈','魔盾','技5','技6']`、真实 `stats` 消息触发刷新、展开态 844×390/390×844/320×568 六键无交叠与截图 `data/touch-rails-expanded-*.png`）；`test_touch_controls` **37/37**（断言改为 1-3 常显、4-6+说默认收起）、`test_touch_spell_menu` **20/20**、`test_touch_smart_target` **32/32**；`node --check` 通过。
 - **已知边界**：竖屏 390×844 展开态两行技能 + 攻击刚好压进下栏（166/169），刘海与地址栏伸缩仍需真机确认。
 - **未部署**。
+
+## §245 召唤兽死亡不再变无主野怪刷回比奇城（2026-12-03，用户五项反馈只修第五项）
+
+- **查证结论（另四项不动）**：比奇矿区 MonGen 与火炬原版逐条一致（唯一偏差是 22 条 0 系精英 ZenTime 被拉长到 120 分钟）；一层东传送员是原版付费 NPC（D402，20 万金币 + 东矿区凭证 → T215）；组队经验共享 12 格切比雪夫与原版 `ObjBase.pas:3640/3651` 一致；刺杀剑术是开关类不耗蓝（`ObjBase.pas:9408-9421`），本服早已对齐。
+- **根因**：`spawn_summon()`（`world_extra.py:1292-1312`）造宝宝时既不设 `no_respawn` 也不设 `spawn_map`。召唤兽战斗死亡走 `kill_monster()`（`:991-992`）按野怪排 15 秒重生，`_respawn_dead()`（`world.py:2927-2968`）新建 **master_id=-1** 的无主同名怪，`home = spawn_map or default_map` 回落到默认图比奇省，且可无限循环。进程内探针复现：连杀 3 轮刷出 3 只无主变异骷髅，在 D515 召唤杀死后复活体仍落 map 0。
+- **修复四处**：① `spawn_summon` 构造传 `no_respawn=True, spawn_map=owner.map`（并注释原版 MakeSlave/SlaveList 语义）；② `kill_monster` 的重生条件加 `m.master_id < 0`；③ `_respawn_dead` 对 `master_id >= 0` 兜底跳过；④ 诱惑兽路径 `handlers_combat.py:1923` 同步置 `no_respawn=True` 与 `spawn_map=target.map`。
+- **原版依据**：`Magic.pas:916` MakeSlave 上限 1；`ObjBase.pas:7693-7696` 死亡出 SlaveList、`:7588-7591` 死尸 MakeGhost、`:6005-6013` 登出 ClearAllSlaves——召唤兽死亡不生成无主同名野怪。托管道士 10 秒重召（`autopilot.py:135`）是有意设计，未改。
+- **回归**：`test_slave_protection` **27/27**（新增 [10] 召唤兽死后 15 秒无无主同名怪、[11] 普通野怪仍正常补刷）、`test_pyserver` 149/0、`test_all_messages` 全过、`test_autopilot_taoist` 28/0、`test_pet_drop_pickup` 8/0、`test_stick_monster_pet` 4/0。`test_tick_systems` 189/1，唯一失败是既有坑 §23 的「MonItems 文件名尾随空格（洞蛆1 .txt）」匹配，与本修复无关。
+- **运维**：修复上线后比奇城已刷出的存量无主骷髅不会新增强，现存活体需 GM 定向清场（非代码问题）。
+- **未部署、未提交**。
+
+## §246 Wiki 地图刷新时间 + 组队邀请同队/队员拉人修复（2026-12-03，用户第 6/7 项）
+
+- **第 6 项 wiki 刷新时间**：`scripts/gen_website.py` 的 `spawns` 元组第 6 位存 MonGen 第 7 列 ZenTime（分钟），新增 `map_spawn_iv[mid][mon]` 索引；`_apply_policy` 剥离后同步重建。地图列表 `maps.html` 加「刷新(分)」列（同图多档以 `/` 分隔），地图详情页刷怪表加同名列，地图覆盖层刷新点 tooltip 加「刷新 N 分钟」。已用 `gen_website.py --skip-existing-maps` 重建 `data/website`（766 页），核对 `maps.html` 与 `maps/D401.html` 均出现该列/提示。**未发布 list2**（用户未要求）。
+- **第 7 项组队邀请**：查证确认主路径 `handlers_social.py:163` 已拒「目标已在队」、`join_party` 有幂等，用户观感来自 UI 无队伍状态 + 三处真实缺口：
+  1. `_party_invite` 不查邀请人身份 → 队员也能拉人（原版 `ObjBase.pas:13847-13850` 仅队长可加人，GROUPMAX=11）。已补队长校验与人数上限。
+  2. `_party_accept` 接受人已入队时走 `create_party` 直接覆盖 `parties` 索引 → 一人同属两队。已补「你已在队伍中，请先退队。」（`ObjBase.pas:13882-13885` -3）。
+  3. `world_extra.create_party` 加幂等防御，任一方已在队返回 None；`service.on_disconnect` 清掉本人发出的未处理邀请。
+  UI：`_online_list` 载荷带 `inParty`，`TradePartyUI._renderOnlineList` 对已入队者显示灰「队伍中」而非邀请按钮。
+- **回归**：`test_trade_party` **48/0**（新增 [15] 队员邀请被拒、[16] 目标已在队、[17] 接受人已在队不覆盖索引）、`test_pyserver` 149/0、`test_all_messages` 全过、`test_multiplayer_features` 43/0、`test_trade_party_ui` 24/24（Playwright 3.9）、`node --check` 通过。`test_multiplayer_ui` 19/22，3 项失败在未改动的装备窗/Ctrl+右键路径（13 槽 tooltip、DUserState1 布局、queryUserState 合成命中），与本轮改动无关。
+- **未部署、未提交**。
+
+## §247 召唤兽升级：颜色即时刷新 + 白骷髅 race 映射修正（2026-12-03，用户第 8 项）
+
+- **查证结论**：召唤兽与诱惑怪**都会升级**，本服链路完整——`world.py:4002-4011` 宝宝击杀后主人得经验、`_gain_slave_exp` 同时给宝宝 slave exp；上限 `slave_make_level*2+1`（原版 `ObjBase.pas:3681-3688`）。用户「体感不升级」来自两处对齐缺口，已修：
+  1. **升级颜色不即时下发**：原版 `GainSlaveExp` 升级即 `ChangeNameColor → SM_CHANGENAMECOLOR` 广播（`ObjBase.pas:3687/3873-3875/12755-12760`）；本服 `_apply_slave_level` 原来只 `send_stats`，而 stats 怪物分支不含 nameColor，brief_json 的 nameColor 只在 entityAdd 时发 → 要等宝宝出视野再进才变色。`world.py:4103` 改为 `send_stats(slave, {"nameColor": SLAVE_COLORS[lv]})`（extras 通道 `:2198-2199` 已支持，前端零改动）。
+  2. **白骷髅走错升级公式**：`_apply_slave_level` 原条件 `race in (86,113)`，86 是 RC_SKELETON（普通野怪骷髅），真正召唤的变异骷髅是 race=100=RC_WHITESKELETON（`Monster.csv:43`、`Grobal2.pas:1282`）→ 一直拿通用公式 `DC+=2*lv`。改为 `race in (100,113,114)`，并按原版 `:3705/:3709` 修正取整时点 `Round(base*(0.3+lv*0.1))*lv`。DC/HP 成长随之提高（道士战力增强，属对齐原版，不是拍脑袋调数值）。
+- **保留未改的两处数值差异（需用户拍板）**：升级阈值 `NextExp` 原版用宝宝自身 `Abil.Level`（`ObjBase.pas:3676`），本服用被杀怪 `level`（`world.py:4084`）；原版 `MakeSlave` 初值 `SlaveExpLevel=slevel`（技能等级，`ObjBase.pas:5991-5992`），本服从 0 起步。两者都影响升级速度/初始战力，未获明确授权不动。
+- **回归**：`test_tick_systems` **190 PASS / 1 FAIL**（新增断言「升级 stats 即时下发新名字颜色」通过；唯一失败仍是既有 MonItems 尾随空格坑 §23）、`test_slave_protection` 27/0、`test_autopilot_taoist` 28/0、`test_pyserver` 149/0、`test_all_messages` 全过。
+- **未部署、未提交**。
+
+## §248 触屏五项：摇杆反向 / 快捷键1-6 / 技能CD验证 / 瞬息移动 / 火球不打守卫（2026-12-03）
+
+**用户报告五项，以下逐项结论与处理。未部署、未提交。**
+
+1. **摇杆起步反向**（真 bug）：`TouchControls.mjs` 固定底座在 `pointerdown` 用落点相对几何中心的偏移立即算方向，手指按偏就先反向动一下。改为浮动原点——落点即基准、按下瞬间 dx=dy=0、knob 归位，`pointermove` 才按相对位移算方向。`test_touch_controls` 新增「按偏时按下瞬间无反向移动」断言。
+2. **单药按钮 → 快捷栏 1-6**：移除 `tc-potion`（原只调 `useQuickSlot(0)`），新增 `tc-q1..tc-q6` 对应 `onQuickSlot(0..5)`，横屏挂左栏两列网格、竖屏顶栏一行六个；竖屏原功能键（拾/包/图/单/说）移到底栏独立行，底栏高度 ×1.18 并同步 `touchInsets()`。先试两行顶栏在 320×568 压画面（47/49），改单行顶栏+加高底栏后 49/49。
+3. **技能 CD——用户要求验证，验证结论「CD 存在但未暴露」**：进程内实测火球 Delay=600ms、瞬移 500ms，同 tick 连发第二次零广播（CD 生效）；但 ① CD 内**静默丢弃**无提示、② 无原版全局跨技能 `LatestSpellTime`（火炬 `ObjBase.pas:9389-9406`，DelayTime+800ms）——火球后立刻雷电两发都出去。故「按多快放多快」的体感来自缺少全局节流与反馈，不是没有 CD。**本轮按用户「验证」要求未改施法节奏**；要补全局节流需同步放宽托管 `_spell_ready`（坑 §36/§43），另行拍板。
+4. **法师瞬息移动放不出来**（两个叠加根因，已修）：
+   - 自施技能却走鼠标落点：触屏 `_lastMouse=(0,0)` → `_gridFromXY` 算出十几格外，服务端 8 格半径（Magic.pas:266）拒收、白扣蓝。虽有 `SELF_MAGICS` 集合含 21，`_castMagic` 却没用它；现自施落点一律取自己脚下。
+   - 随机传送失败（原版 `Random(11)<4+slevel*2`，lv0 失败率 36%）时 CD 已在掷骰前写入且静默吞；现失败撤销 CD 并广播 `spellFail`，`_finish_cast` 加 `keep_cd` 参数防止末尾重写。
+5. **火球攻击弓箭手但不掉血**（用户定制，非原版保真）：弓箭护卫/弓箭手 race=112、MAC20/30，低级火球伤害被扣成 0；原版 `IsProperTarget` 对 race112 返回 TRUE，本服选敌链路一致。按用户要求改为不选守卫：前端 `GUARD_RACES={11,12,20,112}` 三处过滤（悬停 `_onMouseMove`、智能选敌 `_smartAttackValid`、显式/锁定目标），服务端 `handlers_combat.py` 权威兜底作废守卫 targetId（治疗系豁免）。正常怪（祖玛弓箭手 race104）与 PvP 不受影响。
+
+- **改动文件**：`frontend/input/TouchControls.mjs`、`frontend/scene/PlayScene.mjs`、`pyserver/handlers_combat.py`、`scripts/test_touch_controls.py`、`scripts/test_touch_rails.py`、`scripts/test_touch_smart_target.py`、`scripts/test_spell_fx.py`。
+- **回归**：`test_touch_controls` 38/0（新增摇杆按偏无反向）、`test_touch_rails` 49/49、`test_touch_smart_target` 37/37（新增守卫排除 + 瞬移自施落点）、`test_spell_fx` 25/0（新增守卫服务端作废 + 瞬移失败不吞 CD）、`test_pyserver` 149/0、`test_tick_systems` 190/1（既有尾随空格坑 §23）。`test_all_messages` 既有 3 FAIL + 消息未覆盖四类型（§549 基线确认与本轮无关）；另「施毒术毒怪不回归」用例原靶怪恰是弓箭护卫 race112，被守卫过滤误伤，已把该用例靶怪临时改 race83 稻草人（保持 PvE 毒链路验证意图）。守卫 AI 与 Bot 还手项偶现，重跑确认属随机抖动。`node --check` 两文件通过。临时 CD 探针已删。

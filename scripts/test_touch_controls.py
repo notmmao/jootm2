@@ -139,8 +139,10 @@ def main() -> int:
             check("移动端生成 #touch-ui", r["ui"] is True)
             check("移动端 body.touch", r["body"] is True)
             check("摇杆常显（固定底座）", r["stick"] != "none", r["stick"])
-            for sel in ("#tc-attack", "#tc-pick", "#tc-potion", "#tc-s1", "#tc-bag", "#tc-map", "#tc-menu"):
+            for sel in ("#tc-attack", "#tc-pick", "#tc-s1", "#tc-bag", "#tc-map", "#tc-menu"):
                 check("按钮可见 " + sel, p.locator(sel).is_visible())
+            check("快捷栏 1-6 六键均可见",
+                  all(p.locator("#tc-q%d" % i).is_visible() for i in range(1, 7)))
 
             # 手机横屏 scale≈0.65：触点必须经 toLocal 换算，否则方向会偏
             p.evaluate("""() => {
@@ -166,6 +168,28 @@ def main() -> int:
             check("手机缩放下摇杆方向正确",
                   mres["dir"] == 2 and any(x["t"] == "move" and x["m"]["dir"] == 2
                                            for x in mres["sent"]), str(mres))
+            # 手指按偏（不在底座正中心）时，按下瞬间不得产生方向/发包，
+            # 否则会先向反方向动一下（用户 2026-12-03 报告）。
+            press = p.evaluate("""() => {
+                const t = window.__touchControls;
+                const sc = window.__sceneManager.current;
+                window.__sent.length = 0; sc._lastMoveAt = 0;
+                t.reset();
+                const z = document.getElementById('touch-move-zone');
+                const r = z.getBoundingClientRect();
+                const offX = r.left + r.width * 0.5, offY = r.top + r.height * 0.78;
+                z.dispatchEvent(new PointerEvent('pointerdown', {pointerId:31,
+                    pointerType:'touch', isPrimary:true, clientX:offX, clientY:offY, bubbles:true}));
+                const dir = t.direction();
+                sc._tickTouchMove(performance.now());
+                return {dir, sent: window.__sent.slice(), mag: t.getAxis().mag};
+            }""")
+            check("按偏时按下瞬间无反向移动",
+                  press["dir"] == -1 and press["mag"] == 0
+                  and not any(x["t"] == "move" for x in press["sent"]), str(press))
+            p.evaluate("""() => window.__touchControls.dispatchEvent &&
+                document.getElementById('touch-move-zone').dispatchEvent(
+                new PointerEvent('pointerup', {pointerId:31, pointerType:'touch', bubbles:true}))""")
             p.close()
 
             p = mobile.new_page()
@@ -287,12 +311,13 @@ def main() -> int:
                   and p.locator("#tc-chat").is_visible())
             for i in (1, 2, 3):
                 p.locator("#tc-s%d" % i).click()
-            p.locator("#tc-potion").click()
+            for i in range(1, 7):
+                p.locator("#tc-q%d" % i).click()
             for sel in ("#tc-bag", "#tc-map", "#tc-menu"):
                 p.locator(sel).click()
             r = p.evaluate("""() => ({ casts: window.__casts, belts: window.__belts, ui: window.__ui })""")
             check("技能键 F1~F3 接线", r["casts"] == [1, 2, 3], str(r["casts"]))
-            check("药水键接快捷栏 1", r["belts"] == [0], str(r["belts"]))
+            check("快捷栏六键接数字键 1-6", r["belts"] == [0, 1, 2, 3, 4, 5], str(r["belts"]))
             check("背包/地图/菜单键接线", r["ui"] == ["bag", "map", "menu"], str(r["ui"]))
             p.locator("#tc-more").click()
             check("再点「更多」收回 4-6，1-3 仍显示",

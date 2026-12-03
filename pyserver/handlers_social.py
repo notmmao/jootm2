@@ -160,6 +160,16 @@ class SocialHandlers:
         if target.id == p.id:
             w.send_system(p, "不能邀请自己。")
             return
+        # 原版只有队长能加人（ObjBase.pas:13847-13850 GroupOwner<>self → -1）；
+        # 本服虽是「邀请+确认」流程，仍按同一身份闸门，避免队员拉人导致
+        # 接受人进到与邀请人不同的队伍。GROUPMAX=11（ObjBase.pas:44/13851）。
+        own_party = w.party_of(p.id)
+        if own_party is not None and own_party.leader_id() != p.id:
+            w.send_system(p, "只有队长可以邀请队员。")
+            return
+        if own_party is not None and len(own_party.member_ids) >= 11:
+            w.send_system(p, "队伍成员已满。")
+            return
         if w.party_of(target.id) is not None:
             w.send_system(p, f"{target.name} 已在队伍中。")
             return
@@ -179,6 +189,13 @@ class SocialHandlers:
         if inviter_id is None:
             w.send_system(p, "没有待接受的组队邀请。")
             return
+        # 原版 ServerGetAddGroupMember 对「目标已在任意队伍」回 -3
+        #（ObjBase.pas:13882-13885）。这里必须拦在创建新队之前，否则
+        # create_party 会直接覆盖 parties[p.id]，旧队 member_ids 仍留着 p，
+        # 一人同时属于两队（多邀请竞态是真实触发路径）。
+        if w.party_of(p.id) is not None:
+            w.send_system(p, "你已在队伍中，请先退队。")
+            return
         inviter = w.actor(inviter_id)
         if not isinstance(inviter, Player) or not inviter.alive:
             w.send_system(p, "邀请人已不在线。")
@@ -186,6 +203,9 @@ class SocialHandlers:
         party = w.party_of(inviter_id)
         if party is None:
             party = w.create_party(inviter_id, p.id)
+            if party is None:
+                w.send_system(p, "加入队伍失败。")
+                return
         elif not w.join_party(p.id, inviter_id):
             w.send_system(p, "加入队伍失败。")
             return
@@ -622,6 +642,9 @@ class SocialHandlers:
                 "map": mname,
                 # MapInfo.txt 的中文名（如 0→比奇省），取不到回落编号
                 "mapTitle": w.map_titles.get(mname, mname) if mname else "",
+                # 前端在线列表据此置灰邀请按钮（原版对已在队者回
+                # SM_GROUPADDMEM_FAIL -3「已经加入编组。」）。
+                "inParty": w.party_of(other.id) is not None,
             })
         players.sort(key=lambda e: (-e["level"], e["name"]))
         p.session.send_json({"type": "onlineList", "players": players})

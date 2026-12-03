@@ -630,22 +630,35 @@ export class TradePartyUI {
             // 邀请组队：复用编组窗的 partyInvite 协议，对方确认后才真正入队
             //（handlers_social.py:_party_invite）。自己那行不放按钮，免得必被拒。
             if (pl.name && pl.name !== selfName) {
-                const btn = document.createElement('div');
-                btn.style.cssText = `position:absolute;right:4px;top:${TP ? 3 : 1}px;`
-                    + `width:48px;height:${TP ? 24 : 20}px;line-height:${TP ? 24 : 20}px;`
-                    + 'text-align:center;font-size:11px;cursor:pointer;box-sizing:border-box;'
-                    + 'background:#4a3d24;border:1px solid #8a7343;color:#ffe9a8;';
-                btn.textContent = '邀请';
-                btn.title = `邀请 ${pl.name} 加入队伍`;
-                btn.onclick = (e) => {
-                    e.stopPropagation();
-                    if (btn.dataset.sent === '1') return;   // 防连点刷系统提示
-                    this.inviteParty(pl.name);
-                    btn.dataset.sent = '1';
-                    btn.textContent = '已邀请';
-                    btn.style.color = '#9fb08a';
-                };
-                row.appendChild(btn);
+                if (pl.inParty) {
+                    // 原版对已在编组者回 -3「已经加入编组。」——这里直接
+                    // 不给邀请按钮，避免点了才被服务端拒绝。
+                    const tag = document.createElement('div');
+                    tag.style.cssText = `position:absolute;right:4px;top:${TP ? 3 : 1}px;`
+                        + `width:48px;height:${TP ? 24 : 20}px;line-height:${TP ? 24 : 20}px;`
+                        + 'text-align:center;font-size:11px;box-sizing:border-box;'
+                        + 'border:1px solid #4a4436;color:#9fb08a;';
+                    tag.textContent = '队伍中';
+                    tag.title = `${pl.name} 已在队伍中`;
+                    row.appendChild(tag);
+                } else {
+                    const btn = document.createElement('div');
+                    btn.style.cssText = `position:absolute;right:4px;top:${TP ? 3 : 1}px;`
+                        + `width:48px;height:${TP ? 24 : 20}px;line-height:${TP ? 24 : 20}px;`
+                        + 'text-align:center;font-size:11px;cursor:pointer;box-sizing:border-box;'
+                        + 'background:#4a3d24;border:1px solid #8a7343;color:#ffe9a8;';
+                    btn.textContent = '邀请';
+                    btn.title = `邀请 ${pl.name} 加入队伍`;
+                    btn.onclick = (e) => {
+                        e.stopPropagation();
+                        if (btn.dataset.sent === '1') return;   // 防连点刷系统提示
+                        this.inviteParty(pl.name);
+                        btn.dataset.sent = '1';
+                        btn.textContent = '已邀请';
+                        btn.style.color = '#9fb08a';
+                    };
+                    row.appendChild(btn);
+                }
             }
             list.appendChild(row);
         }

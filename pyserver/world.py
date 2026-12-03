@@ -2932,7 +2932,9 @@ class GameWorld(WorldExtra):
         """
         for a in list(self.actors.values()):
             if not isinstance(a, Monster) or not a.pending_respawn \
-                    or now < a.respawn_at:
+                    or a.master_id >= 0 or now < a.respawn_at:
+                # 兜底：任何带主人的怪都不许被野怪化重生（原版 SlaveList
+                # 死亡出池，MakeGhost；重生体 master_id=-1 是本服曾有的 bug）。
                 continue
             a.pending_respawn = False
             a.respawn_at = 0
@@ -4090,15 +4092,27 @@ class GameWorld(WorldExtra):
     def _apply_slave_level(self, slave: Monster) -> None:
         lv = slave.slave_exp_level
         base_hp = slave.template.hp if slave.template else slave.max_hp
-        if slave.race in (86, 113):       # 骷髅 / 神兽
+        # 原版 ApplySlaveLevelAbilitys 特殊分支是 RC_WHITESKELETON(100) /
+        # RC_ELFMON(113) / RC_ELFWARRIORMON(114)（ObjBase.pas:3699-3702，
+        # Grobal2.pas:1282/1294/1295）。本服召唤骷髅正是 race=100；原先写成
+        # (86,113) 把 86=RC_SKELETON（普通野怪骷髅）当成召唤兽，真正的白骷髅
+        # 反而落进通用公式，DC/HP 成长偏低。
+        if slave.race in (100, 113, 114):
             slave.slave_dc_bonus = java_round(3 * (0.3 + lv * 0.1) * lv)
-            slave.max_hp = base_hp + java_round(base_hp * (0.3 + lv * 0.1) * lv)
+            # 原版取整时点：Round(base*(0.3+lv*0.1)) 后再乘 lv（:3705/:3709）。
+            slave.max_hp = base_hp + java_round(base_hp * (0.3 + lv * 0.1)) * lv
         else:
             slave.slave_dc_bonus = 2 * lv
             slave.max_hp = min(base_hp + 60 * lv,
                                base_hp + java_round(base_hp * 0.15) * lv)
         slave.hp = min(slave.hp, slave.max_hp)
-        self.send_stats(slave)
+        # 原版 GainSlaveExp 升级即 ChangeNameColor → SM_CHANGENAMECOLOR 即时广播
+        #（ObjBase.pas:3687/3873-3875/12755-12760）。brief_json 的 nameColor
+        # 只在 entityAdd 时下发，stats 不带就得到下次出视野再进才变色——
+        # 玩家体感就是「宝宝不升级」。extras 已在 send_stats 支持（:2198-2199）。
+        color = (SLAVE_COLORS[lv] if 0 <= lv < len(SLAVE_COLORS)
+                 else NAME_COLOR_DEFAULT)
+        self.send_stats(slave, {"nameColor": color})
 
     def _acquire_target(self, m: Monster, now: int) -> Actor | None:
         """目标获取（带全图扫描节流），管理 ``m.target_id`` 并返回当前目标。

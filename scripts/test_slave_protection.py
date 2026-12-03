@@ -28,7 +28,7 @@ from dataclasses import replace  # noqa: E402
 from pyserver.config import load  # noqa: E402
 from pyserver.db import Database  # noqa: E402
 from pyserver.service import GameService  # noqa: E402
-from pyserver.util import U_ARMRINGL  # noqa: E402
+from pyserver.util import U_ARMRINGL, now_ms  # noqa: E402
 from pyserver import gamedata  # noqa: E402
 from pyserver.world import Monster  # noqa: E402
 
@@ -238,6 +238,30 @@ def main() -> None:
     check("神兽被召回主人身边（面前格/近旁兜底）",
           max(abs(dog.x - p.x), abs(dog.y - p.y)) <= 2,
           f"dog=({dog.x},{dog.y}) p=({p.x},{p.y})")
+
+    print("\n[10] 召唤兽战斗死亡不按野怪重生（ObjBase.pas:7693-7696 / :7588-7591）")
+    pet = w.spawn_summon(p, "变异骷髅")
+    check("召唤兽带 no_respawn 与 spawn_map",
+          pet is not None and pet.no_respawn and pet.spawn_map is p.map,
+          f"pet={pet.name if pet else None}")
+    now = now_ms()
+    w.kill_monster(pet, now)
+    check("召唤兽死亡不排 MonGen 重生", not pet.pending_respawn)
+    w._respawn_dead(now + 16_000)
+    ghosts = [a for a in w.actors.values()
+              if isinstance(a, Monster) and a.name == "变异骷髅"
+              and a.alive and a.master_id < 0]
+    check("15 秒后不冒出无主变异骷髅", not ghosts, f"count={len(ghosts)}")
+
+    print("\n[11] 普通野怪仍按 MonGen 补刷（防止修复误伤正常重生）")
+    wild2 = spawn(srv, p, 3, 0, name="多钩猫")
+    w.kill_monster(wild2, now)
+    check("野怪死亡排重生", wild2.pending_respawn)
+    w._respawn_dead(now + 16_000)
+    respawned = [a for a in w.actors.values()
+                 if isinstance(a, Monster) and a.name == "多钩猫"
+                 and a.alive and a.id != wild2.id]
+    check("野怪 15 秒后补刷新怪", bool(respawned), f"count={len(respawned)}")
 
     print(f"\n===== PASS {PASS} / FAIL {FAIL} =====")
     sys.exit(1 if FAIL else 0)

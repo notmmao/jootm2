@@ -24,7 +24,7 @@ from pyserver.config import load  # noqa: E402
 from pyserver.db import Database  # noqa: E402
 from pyserver.gamedata import MapQuest, parse_map_quest  # noqa: E402
 from pyserver.service import GameService  # noqa: E402
-from pyserver.util import delphi_round  # noqa: E402
+from pyserver.util import SLAVE_COLORS, delphi_round  # noqa: E402
 from pyserver.world import (  # noqa: E402
     Monster, Player, direction_delta, mag_struck_damage, now_ms,
 )
@@ -548,9 +548,17 @@ def test_summon(w, p, sess):
     pet.slave_exp = 10000
     pet.slave_exp_level = 0
     before_hp = pet.max_hp
+    sess.drain()
     w._gain_slave_exp(pet, pet)
     check("宠物获得经验后升级", pet.slave_exp_level == 1,
           f"lv={pet.slave_exp_level}")
+    # 原版升级即 ChangeNameColor 即时广播（ObjBase.pas:3687/3873-3875）；
+    # 只改 brief_json 要等下次 entityAdd，玩家体感就是"不升级"。
+    lvl_stats = [m for m in sess.messages
+                 if m.get("type") == "stats" and m.get("id") == pet.id]
+    check("升级 stats 即时下发新名字颜色",
+          bool(lvl_stats) and lvl_stats[-1].get("nameColor") == SLAVE_COLORS[1],
+          str(lvl_stats[-1].get("nameColor") if lvl_stats else None))
     check("宠物升级提升 MaxHP", pet.max_hp > before_hp,
           f"{before_hp} -> {pet.max_hp}")
     check("宠物升级提升 DC 加成", pet.slave_dc_bonus > 0)

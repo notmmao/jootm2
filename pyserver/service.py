@@ -272,6 +272,10 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         if self.world.leave_party(p.id) and party is not None:
             self.world.broadcast_party_leave(party, former, p.name)
         self.world.party_invites.pop(p.id, None)
+        # 清掉本人发出但对方还没接受的邀请，避免对方稍后点接受时
+        # 又把已掉线的自己拉进新队。
+        self.world.party_invites = {
+            k: v for k, v in self.world.party_invites.items() if v != p.id}
         self.world.trade_requests.pop(p.id, None)
         trade = self.world.trades.get(p.id)
         if trade is not None:

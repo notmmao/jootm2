@@ -1781,7 +1781,11 @@ def run_magic_pvp() -> int:
             w.leave_party(p.id)
             w.leave_party(mate.id)
             # PvE 不回归：毒怪照旧
+            # 2026-12-03：守卫系(race112)现被前端/服务端排除为法术目标
+            # （用户「不要攻击弓箭手」定制），此靶怪须临时改成非守卫 race，
+            # 否则测的是「守卫能否被毒」，与本用例意图（PvE 毒链路不回归）无关。
             reset()
+            monster.race = 83   # 稻草人 race（非 GUARD_RACES）
             monster.poison_ticks = monster.poison_damage = 0
             monster.x, monster.y = p.x + 1, p.y
             monster.alive = True

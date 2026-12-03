@@ -10,7 +10,7 @@ import random
 from typing import Any
 
 from .util import (
-    BAG_SIZE, SIGHT_RANGE, U_ARMRINGL, U_BUJUK, U_WEAPON, _int,
+    BAG_SIZE, GUARD_RACES, SIGHT_RANGE, U_ARMRINGL, U_BUJUK, U_WEAPON, _int,
     calc_get_exp, delphi_round, direction_delta, direction_toward, java_div,
     java_round, now_ms, random_mine_dura,
 )
@@ -884,10 +884,13 @@ class CombatHandlers:
                 self._train_skill(p, mid, 1)
 
     def _finish_cast(self, p, t, skill: dict, lv: int, now: int,
-                     cost: int, success: bool) -> None:
+                     cost: int, success: bool, keep_cd: bool = False) -> None:
         w = self.world
         p.mp -= cost
-        p.skill_cooldown[t.magId] = now
+        # keep_cd：随机失败类技能（瞬息移动）失败时由调用方撤销 CD，此处不再覆写，
+        # 让玩家能立刻重试（否则 500ms CD 内连点被静默吞，体感「技能放不出来」）。
+        if not keep_cd:
+            p.skill_cooldown[t.magId] = now
         extras = None
         if success and skill.get("level", 0) < MAX_MAGIC_LEVEL:
             # 原版 Magic.pas:722-728：施法成功且 TrainLevel[btLevel] <= 人物等级
@@ -1239,6 +1242,13 @@ class CombatHandlers:
         if (isinstance(target, Monster) and target.master_id == p.id
                 and not is_heal_magic(magic_id)):
             target = None
+        # 守卫系（race 11/12/20/112）不作攻击法术目标（用户 2026-12-03 定制：
+        # 「火球不要攻击弓箭手」）。原版 IsProperTarget 对 race112 返回 TRUE，
+        # 但守卫 MAC20/30 把低级火球伤害扣成 0，只有特效没有掉血，观感很差。
+        # 服务端权威兜底，防旧客户端/协议直发绕过前端过滤；治疗系豁免。
+        if (isinstance(target, Monster) and target.race in GUARD_RACES
+                and not is_heal_magic(magic_id)):
+            target = None
         # 石像态不可选中（IsProperTarget 排除 BoStoneMode，ObjBase.pas:8062）
         if isinstance(target, Monster) and target.stone:
             target = None
@@ -1300,7 +1310,8 @@ class CombatHandlers:
         if blocked:
             fire["blocked"] = True
         w.broadcast_around(p.map, fire, p.x, p.y, SIGHT_RANGE)
-        self._finish_cast(p, t, skill, lv, now, 0, trained)
+        self._finish_cast(p, t, skill, lv, now, 0, trained,
+                          keep_cd=(magic_id == 21 and not trained))
 
     # ------------------------------------------------------------------
     # MagicManager.DoSpell 的分支（Magic.pas:278-713），逐条对照
@@ -1722,7 +1733,14 @@ class CombatHandlers:
         if magic_id == 21:
             ok = self._random_teleport(p, lv)
             if not ok:
+                # 随机传送失败（原版 Random(11)<4+slevel*2，低等级失败率约 36%）
+                # 不消耗本次施法：否则 500ms CD 内连点被静默吞掉，玩家完全看不到
+                # 重试机会，体感就是「绑定了也放不出来」。失败给明确的视觉反馈。
+                if p.skill_cooldown.get(21) == now:
+                    p.skill_cooldown.pop(21, None)
                 w.send_system(p, "瞬息移动失败。")
+                w.broadcast_around(p.map, {"type": "spellFail", "casterId": p.id},
+                                   p.x, p.y, SIGHT_RANGE)
             return ok
 
         # 22 火墙（:501 MagMakeFireCross）：十字 5 格，伤害/持续时间都按公式掷点
@@ -1923,6 +1941,10 @@ class CombatHandlers:
                             target.master_id = p.id
                             target.slave_make_level = lv
                             target.target_id = -1
+                            # 诱惑怪与召唤兽同属 SlaveList：死亡后不按 MonGen
+                            # 补刷无主同名野怪（原版 MakeGhost 出池）。
+                            target.no_respawn = True
+                            target.spawn_map = target.map
                             p.summon_id = target.id
                             # 诱惑 = 原地转有主怪，须补登图级召唤物索引
                             # （怪物索敌候选集走 map.summons，出生时未登记）

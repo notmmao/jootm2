@@ -988,7 +988,10 @@ class WorldExtra:
         # 教主/幻影蜘蛛召唤的随从、GM @刷怪、MonGen 脚本 RegenMonsterByName
         # （原版 UsrEngn.RegenMonsterByName 一次性造怪，不入 MonGen 重生记录）：
         # 死了就没了。no_respawn 或 respawn_interval_ms<0 任一成立即不排重生。
-        m.pending_respawn = not m.no_respawn and (m.respawn_interval_ms or 0) >= 0
+        # 带主人的怪（召唤兽/神兽/诱惑兽）死亡即消失，不走 MonGen 补刷；
+        # 否则会新建 master_id=-1 的同名野怪（详见 spawn_summon 注释）。
+        m.pending_respawn = (not m.no_respawn and m.master_id < 0
+                             and (m.respawn_interval_ms or 0) >= 0)
         m.respawn_at = now + (m.respawn_interval_ms or 15_000)
         m.hp = 0
         m.target_id = -1
@@ -1300,10 +1303,16 @@ class WorldExtra:
         pos = self._front_near(owner.map, owner.x, owner.y, owner.dir)
         if pos is None:
             return None
+        # 原版 MakeSlave 造的宝宝不入 MonGen 重生记录：死亡出 SlaveList 后
+        # MakeGhost，绝不生成无主同名野怪（ObjBase.pas:7693-7696 / :7588-7591）。
+        # 不设 no_respawn 时 kill_monster 会按野怪给召唤兽排 15 秒重生，
+        # _respawn_dead 又新建 master_id=-1 的怪并回落到 default_map（比奇省）。
+        # spawn_map 也显式带上，避免任何重生兜底路径把宝宝刷回主城。
         m = Monster(id=self.new_id(), name=t.name, x=pos[0], y=pos[1], dir=owner.dir,
                     hp=t.hp, max_hp=t.hp, level=t.level, race=t.race,
                     race_img=t.raceImg, appr=t.appr, template=t,
-                    spawn_x=pos[0], spawn_y=pos[1], master_id=owner.id)
+                    spawn_x=pos[0], spawn_y=pos[1], master_id=owner.id,
+                    no_respawn=True, spawn_map=owner.map)
         m.master_name = owner.name
         m.exp = t.exp
         self.add_actor(m, owner.map)
@@ -1528,7 +1537,11 @@ class WorldExtra:
     def party_of(self, player_id: int) -> Party | None:
         return self.parties.get(int(player_id))
 
-    def create_party(self, a_id: int, b_id: int) -> Party:
+    def create_party(self, a_id: int, b_id: int) -> Party | None:
+        # 防御性：任一方已在队就拒绝建队，杜绝覆盖 parties 索引产生
+        # 「旧队 member_ids 还挂着人、但 parties 已指向新队」的幽灵队员。
+        if a_id in self.parties or b_id in self.parties:
+            return None
         party = Party([a_id, b_id])
         self.parties[a_id] = self.parties[b_id] = party
         return party

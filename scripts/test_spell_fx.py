@@ -214,6 +214,44 @@ def main() -> int:
     check("火球命中伤害仍 > 0（targetId 不影响伤害）",
           any(h.get("damage", 0) > 0 for h in hits), f"hits={hits}")
 
+    # 2026-12-03 用户第 5 项：守卫(race112 弓箭手)不作法术目标，服务端权威兜底
+    guard = Monster(id=w.new_id(), name="弓箭护卫", x=p.x + 1, y=p.y,
+                    hp=2000, max_hp=2000, race=112)
+    w.add_actor(guard)
+    p.mp = 500
+    p.skill_cooldown.clear(); sess.drain()
+    service._cast_magic(sess, {"type": "castMagic", "magicId": 1,
+                               "targetX": guard.x, "targetY": guard.y,
+                               "targetId": guard.id})
+    guard_fires = [m for m in sess.messages
+                   if m.get("type") == "magicFire" and m.get("magicId") == 1]
+    check("守卫目标作废：magicFire 不带 targetId",
+          guard_fires and "targetId" not in guard_fires[0], f"{guard_fires}")
+    check("守卫不被写入 p.target_id", p.target_id != guard.id, f"target={p.target_id}")
+
+    # 2026-12-03 用户第 4 项：瞬息移动失败不吞 CD，且给 spellFail 反馈
+    import pyserver.handlers_combat as hc
+    learn(p, 21, 3)
+    orig_rand = hc.random.randrange
+    hc.random.randrange = lambda n: 10 if n == 11 else orig_rand(n)
+    try:
+        p.mp = 500
+        p.skill_cooldown.clear(); sess.drain()
+        service._cast_magic(sess, {"type": "castMagic", "magicId": 21,
+                                   "targetX": p.x, "targetY": p.y, "targetId": -1})
+        fails = [m for m in sess.messages if m.get("type") == "spellFail"]
+        check("瞬移失败广播 spellFail 给施法者", len(fails) >= 1, f"{fails}")
+        check("瞬移失败不吞 CD（可立即重试）", 21 not in p.skill_cooldown,
+              f"cd={p.skill_cooldown.get(21)}")
+        sess.drain()
+        service._cast_magic(sess, {"type": "castMagic", "magicId": 21,
+                                   "targetX": p.x, "targetY": p.y, "targetId": -1})
+        retried = [m for m in sess.messages if m.get("type") == "spellCast"
+                   and m.get("magicId") == 21]
+        check("失败后立刻重试能再次施法", len(retried) == 1, f"{sess.messages}")
+    finally:
+        hc.random.randrange = orig_rand
+
     print(f"\n结果: PASS={PASS} FAIL={FAIL}")
     return 1 if FAIL else 0
 

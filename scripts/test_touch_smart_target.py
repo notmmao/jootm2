@@ -358,6 +358,47 @@ def main() -> int:
                       not (c8[0]["targetX"] == 32 and c8[0]["targetY"] == 30), str(c8[0]))
             p8.close()
 
+            print("\n[9] 守卫 race112 弓箭手/弓箭护卫不作法术目标（用户定制：火球不打弓箭手）")
+            p9 = mobile.new_page()
+            p9.on("pageerror", lambda e: errors.append(str(e)))
+            enter_game(p9, base, user, char, suffix="?touch=1")
+            p9.evaluate(SETUP)
+            p9.evaluate("""() => {
+                const sc = window.__sceneManager.current;
+                const add = (o) => sc.entities.set(o.id, Object.assign(
+                    {type:'monster', name:'怪'+o.id, hp:2000, maxHp:2000, dead:false}, o));
+                add({id:9601, x:31, y:30, race:112});   // 弓箭护卫（比奇城）
+                add({id:9602, x:32, y:30, race:104});   // 祖玛弓箭手（正常怪，不在守卫集合）
+            }""")
+            p9.locator("#tc-s1").click()
+            c9 = casts_of(p9.evaluate("window.__sent.slice()"))
+            check("守卫被排除，选中正常怪 9602",
+                  len(c9) == 1 and c9[0]["targetId"] == 9602, str(c9))
+            check("守卫 9601 从未被选中",
+                  all(c.get("targetId") != 9601 for c in c9), str(c9))
+            p9.close()
+
+            print("\n[10] 瞬息移动21 自施：触屏无鼠标悬停时落点为自己脚下")
+            p10 = mobile.new_page()
+            p10.on("pageerror", lambda e: errors.append(str(e)))
+            enter_game(p10, base, user, char, suffix="?touch=1")
+            p10.evaluate(SETUP)
+            t10 = p10.evaluate("""() => {
+                const sc = window.__sceneManager.current;
+                sc.self.skills[21] = {name:'瞬息移动', level:3, train:0, key:4};
+                sc._lastMouse = {mx:0, my:0};   // 触屏从未悬停鼠标
+                sc._castMagic(21, null, true);   // 走触屏技能键同款 smart 分支
+                return {sent: window.__sent.slice(), x: sc.self.x, y: sc.self.y};
+            }""")
+            c10 = casts_of(t10["sent"])
+            check("瞬移发出 1 个 castMagic", len(c10) == 1, str(t10["sent"]))
+            if c10:
+                check("瞬移 magicId=21", c10[0]["magicId"] == 21, str(c10[0]))
+                check("瞬移落点为自己脚下（非 (0,0) 换算格）",
+                      c10[0]["targetX"] == t10["x"] and c10[0]["targetY"] == t10["y"],
+                      str(c10[0]))
+            p10.close()
+
             check("全程无 JS 异常", not errors, "; ".join(errors[:3]))
             browser.close()
             mobile.close(); desktop.close()
