@@ -9,8 +9,11 @@
   不调用），每槽 ``Random(ran)=0``，``ran = 15 if PKLevel>2 else 30``
   （:2547-2548）——装备加速掉阈值 pk_point>=300 **高于**背包全掉的 200；
   金币玩家死亡分支无 ScatterGolds（仅怪 :2743）不掉。散落半径 dropwide=2（:2397）。
-- ``TPlayObject.ClientDropGold``（ObjBase.pas:16187）：``nGold >= m_nGold``
-  拒绝（至少留 1）；``DropGoldDown``（:2301）半径 3 落地、同格合并。
+- 丢金币取火炬 ``TCreature.UserDropGold``（ObjBase.pas:6794-6804）：
+  ``0 < drop <= Gold`` 即可，**允许全丢**；``DropGoldDown``（:2301）
+  半径 3 落地、同格 <=2000 合并。旁支 GameOfMir ``ClientDropGold``
+  （:16187）的 ``nGold >= m_nGold`` 拒绝口径不采用（用户 2026-11-26
+  报「丢金币无效」时拍板，见 ``world_extra.drop_gold`` 注释）。
 
 用法：
     python scripts/test_death_drop.py
@@ -247,7 +250,7 @@ def test_equip_drop_red_tiers(w, p3, sess, service):
 
 
 def test_drop_gold(w, p, sess, service):
-    print("\n[4] 丢金币：ClientDropGold 语义")
+    print("\n[4] 丢金币：UserDropGold 语义（火炬口径，允许全丢）")
     for msg in ({"type": "logout"}, {"type": "enterGame", "name": p.name},
                 {"type": "noticeOk", "name": p.name}):
         service.on_message(sess, json.dumps(msg, ensure_ascii=False))
@@ -259,20 +262,26 @@ def test_drop_gold(w, p, sess, service):
     p4.gold = 100
     sess.drain()
     check("丢 0 金币拒绝", not w.drop_gold(p4, 0))
-    check("丢 >= 全部拒绝（原版 nGold >= m_nGold Exit）",
-          not w.drop_gold(p4, 100) and not w.drop_gold(p4, 101))
+    check("丢超过持有拒绝（amount > Gold）", not w.drop_gold(p4, 101))
     check("超过持有拒绝后金币不变", p4.gold == 100)
+    # 火炬 TCreature.UserDropGold（ObjBase.pas:6794-6804）：0 < drop <= Gold 即可，
+    # **允许全丢**；旁支 GameOfMir ClientDropGold 的 nGold >= m_nGold 拒绝口径
+    # 不采用（用户 2026-11-26 报「丢金币无效」时拍板，见 world_extra.drop_gold）。
+    check("允许全丢 100（火炬口径）", w.drop_gold(p4, 100))
+    check("金币扣减 100→0", p4.gold == 0, f"gold={p4.gold}")
+    g = ground_gold(w, p4)
+    check("地面出现 100 金币", sum(gi.gold for gi in g) == 100,
+          f"piles={[(gi.gold) for gi in g]}")
+    # 重置金币测部分丢：GetDropPosition 专挑空格 → 通常另起一堆；同格才合并（<=2000）
+    p4.gold = 100
+    sess.drain()
     check("丢 30 成功", w.drop_gold(p4, 30))
     check("金币扣减 100→70", p4.gold == 70, f"gold={p4.gold}")
-    g = ground_gold(w, p4)
-    check("地面出现 30 金币堆", len(g) == 1 and g[0].gold == 30,
-          f"piles={[(gi.gold) for gi in g]}")
-    sess.drain()
-    # 再丢 20：GetDropPosition 专挑空格 → 通常另起一堆；同格才合并（<=2000）
     check("再丢 20 成功", w.drop_gold(p4, 20))
+    check("金币扣减 70→50", p4.gold == 50, f"gold={p4.gold}")
     g = ground_gold(w, p4)
     total = sum(gi.gold for gi in g)
-    check("地面金币总量 50（1~2 堆）", total == 50 and 1 <= len(g) <= 2,
+    check("地面金币总量 150（100+30+20）", total == 150,
           f"piles={[(gi.gold) for gi in g]}")
     check("下发 stats（GoldChanged）", any(m.get("type") == "stats"
                                           for m in sess.messages),
@@ -281,8 +290,8 @@ def test_drop_gold(w, p, sess, service):
     sess.drain()
     service._drop_gold(sess, {"type": "dropGold", "gold": 10})
     g = ground_gold(w, p4)
-    check("dropGold handler 全链路（50→40，地面总 60）",
-          p4.gold == 40 and sum(gi.gold for gi in g) == 60,
+    check("dropGold handler 全链路（50→40，地面总 160）",
+          p4.gold == 40 and sum(gi.gold for gi in g) == 160,
           f"gold={p4.gold}, ground={[(gi.gold) for gi in g]}")
 
 

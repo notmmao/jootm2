@@ -43,7 +43,11 @@ def main():
 
     print("[2] 核心判定")
     by = {b["book"]: b for b in bk}
-    check("识别死书『书』(无掉落无商店)", by["书"]["dead"] and by["书"]["sources"] == 0 and not by["书"]["shop"])
+    # 数据清理 d05e15a 把无获取途径的死书「书」移入 StdItems-NONE.csv（可恢复），
+    # 当前数据集已不含它；改为断言它已移除，且现有技能书都不再是死书。
+    check("数据清理后『书』已移除（移入 StdItems-NONE.csv）", "书" not in by)
+    check("当前所有技能书均可达（无死书）",
+          all((not b["dead"]) and (b["sources"] > 0 or b["shop"]) for b in bk))
     check("低级书火球术有商店", by["火球术"]["shop"] and by["火球术"]["shop_price"] > 0)
     check("火球术掉自 25 级僵尸", by["火球术"]["mon_level_min"] == by["火球术"]["mon_level_max"] == 25)
     check("高级书冰咆哮无商店", not by["冰咆哮"]["shop"])
@@ -61,7 +65,9 @@ def main():
     check("collect findings 含技能书规则", any(f["kind"] == "技能书" for f in payload["findings"]))
     kinds = {f["kind"] for f in payload["findings"]}
     titles = " ".join(f["title"] for f in payload["findings"])
-    check("GM 报出死书", "死书" in titles)
+    # 数据清理 d05e15a 后当前数据集已无死书，GM 不应再报死书（死书规则代码未改，
+    # 由上面 analyzer 的 dead 断言保证「当前均可达」；数据集出现死书时规则会重新触发）。
+    check("GM 不误报死书（当前无死书）", "死书" not in titles)
     check("GM 报出等级错配", "等级错配" in titles)
     check("GM 报出无对应技能", "无同名技能" in titles)
 
