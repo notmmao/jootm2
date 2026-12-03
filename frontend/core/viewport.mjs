@@ -31,6 +31,15 @@ export function toClient(x, y, el) {
  */
 const fitListeners = [];
 let lastFit = null;
+let insetsProvider = null;
+
+/**
+ * 注册舞台四周预留区（触屏控制栏）。返回 {l,r,t,b}（CSS px）。
+ * 只影响舞台可用区与居中，不改变 800×600 逻辑尺寸。
+ */
+export function setInsetsProvider(fn) {
+    insetsProvider = typeof fn === 'function' ? fn : null;
+}
 
 /**
  * 订阅舞台尺寸变化：fn({ k, dpr, devW, devH })，devW/devH 为舞台在屏幕上的物理像素尺寸
@@ -46,9 +55,13 @@ export function fitStage() {
     if (!stage) return 1;
     const dpr = window.devicePixelRatio || 1;
     const saved = Number(localStorage.getItem('jootm2.uiScale'));
-    const auto = Math.min(window.innerWidth / SCREEN_WIDTH,
-        window.innerHeight / SCREEN_HEIGHT);
-    let k = saved > 0 ? saved : Math.max(0.5, Math.min(4, auto));
+    const ins = (insetsProvider && insetsProvider()) || { l: 0, r: 0, t: 0, b: 0 };
+    const availW = Math.max(1, window.innerWidth - ins.l - ins.r);
+    const availH = Math.max(1, window.innerHeight - ins.t - ins.b);
+    const auto = Math.min(availW / SCREEN_WIDTH, availH / SCREEN_HEIGHT);
+    // 触屏控制栏会占掉部分空间：允许更小的下限，保证小屏横屏仍完整可见。
+    const minK = (ins.l || ins.r || ins.t || ins.b) ? 0.35 : 0.5;
+    let k = saved > 0 ? saved : Math.max(minK, Math.min(4, auto));
     // 对齐物理像素（清晰度关键）：
     //  1) 让 800·k·dpr 落在整数上——可见 canvas 位图与屏幕像素 1:1，浏览器不再二次插值；
     //  2) 左上角落在整数物理像素上——旧版 flex 居中 + transform-origin:center 常把
@@ -59,8 +72,9 @@ export function fitStage() {
     const devW = 4 * Math.max(1, saved > 0 ? Math.round(q) : Math.floor(q + 1e-6));
     k = devW / (SCREEN_WIDTH * dpr);
     const devH = Math.round(SCREEN_HEIGHT * k * dpr);
-    const left = Math.round((window.innerWidth * dpr - devW) / 2) / dpr;
-    const top = Math.round((window.innerHeight * dpr - devH) / 2) / dpr;
+    // 在预留区之内居中（触屏时左右/上下控制栏不被舞台覆盖）。
+    const left = Math.round(ins.l * dpr + (availW * dpr - devW) / 2) / dpr;
+    const top = Math.round(ins.t * dpr + (availH * dpr - devH) / 2) / dpr;
     stage.style.position = 'fixed';
     stage.style.left = left + 'px';
     stage.style.top = top + 'px';

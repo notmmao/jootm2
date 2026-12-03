@@ -138,7 +138,7 @@ def main() -> int:
             check("移动设备自动启用", r["enabled"] is True, str(r))
             check("移动端生成 #touch-ui", r["ui"] is True)
             check("移动端 body.touch", r["body"] is True)
-            check("摇杆初始隐藏", r["stick"] == "none", r["stick"])
+            check("摇杆常显（固定底座）", r["stick"] != "none", r["stick"])
             for sel in ("#tc-attack", "#tc-pick", "#tc-potion", "#tc-s1", "#tc-bag", "#tc-map", "#tc-menu"):
                 check("按钮可见 " + sel, p.locator(sel).is_visible())
 

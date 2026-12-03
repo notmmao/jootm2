@@ -1,15 +1,22 @@
-// 移动端触屏控制：浮动虚拟摇杆 + 动作按钮。
+// 移动端触屏控制：画面外左右/上下控制栏 + 虚拟摇杆 + 动作按钮。
 // 设计要点：
 //   1) 只有「移动触屏设备」才创建 UI（桌面端零 DOM、零监听，不干扰键鼠）；
-//   2) 摇杆只采集输入，输出 8 方向 + 走/跑，由 PlayScene 复用既有 move 发送节流；
-//   3) 所有触点坐标经 viewport.toLocal() 换算，兼容 #stage 的 CSS scale。
+//   2) 控件挂在 body 的 fixed 层，由 viewport.fitStage 预留 insets，永不压游戏画面；
+//   3) 摇杆只采集输入，输出 8 方向 + 走/跑，由 PlayScene 复用既有 move 发送节流；
+//   4) 控件坐标直接用 CSS 像素（不再经 #stage 缩放），摇杆向量按 CSS 像素计算。
 // 参考：幸存者分支 frontend/survivors/touch.mjs（同一套 Pointer Events 方案）。
 
-import { toLocal } from '../core/viewport.mjs';
+import { toLocal, onStageFit } from '../core/viewport.mjs';
 
-const STICK_R = 48;        // 摇杆判定半径（800×600 逻辑像素）
+const STICK_R = 48;        // 兜底半径（CSS px）；实际按摇杆元素尺寸计算
 const AXIS_DEAD = 0.24;    // 死区：轻微抖动不算移动
 const RUN_THRESHOLD = 0.72; // 推到 72% 以上自动跑（原版右键跑）
+const RAIL_MIN = 104;      // 侧栏最小宽度（CSS px）
+const RAIL_MAX = 168;
+const LONGPRESS_MS = 550;  // 长按判定：按住不动 550ms（对标原生 contextmenu 习惯）
+const LONGPRESS_SLOP = 10; // 允许的手指抖动容差（逻辑像素）
+
+const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 
 /**
  * 是否移动触屏设备。
@@ -34,86 +41,264 @@ export function isTouchDevice() {
     return false;
 }
 
-const BTN = 'position:absolute;border-radius:50%;background:rgba(18,28,42,.52);'
-    + 'border:2px solid rgba(180,210,235,.55);color:#fff;font-family:SimSun,serif;'
-    + 'text-shadow:0 1px 2px #000;pointer-events:auto;touch-action:manipulation;'
-    + 'user-select:none;-webkit-user-select:none;-webkit-tap-highlight-color:transparent;'
-    + 'box-shadow:0 2px 10px rgba(0,0,0,.45);';
+// iOS 刘海/圆角安全区：env() 只能由 CSS 求值，挂一个零尺寸探针读计算值。
+let _safeProbe = null;
+function safeArea() {
+    if (!_safeProbe) {
+        _safeProbe = document.createElement('div');
+        _safeProbe.style.cssText = 'position:fixed;left:0;top:0;width:0;height:0;visibility:hidden;'
+            + 'padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) '
+            + 'env(safe-area-inset-bottom,0px) env(safe-area-inset-left,0px);';
+        document.body.appendChild(_safeProbe);
+    }
+    const cs = getComputedStyle(_safeProbe);
+    return {
+        t: parseFloat(cs.paddingTop) || 0,
+        r: parseFloat(cs.paddingRight) || 0,
+        b: parseFloat(cs.paddingBottom) || 0,
+        l: parseFloat(cs.paddingLeft) || 0,
+    };
+}
 
-const LONGPRESS_MS = 550;   // 长按判定：按住不动 550ms（对标原生 contextmenu 习惯）
-const LONGPRESS_SLOP = 10;  // 允许的手指抖动容差（逻辑像素）
+/** 横屏为左右侧栏、竖屏为上下栏。返回舞台需要预留的 CSS px。 */
+export function touchInsets() {
+    if (!isTouchDevice()) return { l: 0, r: 0, t: 0, b: 0 };
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    if (vh >= vw * 1.15) {
+        const sa = safeArea();
+        const tb = Math.round(clamp(vh * 0.08, 48, 72));
+        const bb = Math.round(clamp(vh * 0.2, 120, 190));
+        return { l: 0, r: 0, t: tb + Math.round(sa.t), b: bb + Math.round(sa.b) };
+    }
+    const rail = Math.round(clamp(vh * 0.18, RAIL_MIN, RAIL_MAX));
+    return { l: rail, r: rail, t: 0, b: 0 };
+}
 
+const STYLE = `
+#touch-ui{position:fixed;inset:0;pointer-events:none;z-index:60;}
+#touch-ui,#touch-ui *{box-sizing:border-box;}
+#touch-ui .tr-container{position:absolute;display:none;pointer-events:none;
+  background:linear-gradient(180deg,#17120b 0%,#0e0a06 58%,#090604 100%);
+  box-shadow:inset 0 0 0 1px rgba(154,122,63,.16),0 0 30px rgba(0,0,0,.65);}
+#touch-rail-left{flex-direction:column;align-items:center;justify-content:space-between;
+  padding:10px 0;border-right:1px solid #6e5426;}
+#touch-rail-right{flex-direction:column;align-items:center;justify-content:space-between;
+  padding:10px 0;border-left:1px solid #6e5426;}
+#touch-bar-top{flex-direction:row;align-items:center;justify-content:center;gap:9px;
+  padding:0 10px;border-bottom:1px solid #6e5426;}
+#touch-bar-bottom{flex-direction:row;align-items:center;justify-content:space-between;
+  padding:0 12px;border-top:1px solid #6e5426;}
+.tr-group{display:flex;flex-direction:column;align-items:center;gap:8px;}
+.tr-group.row{flex-direction:row;gap:6px;}
+.tr-grid{display:grid;grid-template-columns:repeat(2,auto);gap:7px;}
+.tr-cluster{display:flex;flex-direction:column;align-items:flex-end;gap:8px;}
+.tr-cluster .row{display:flex;align-items:flex-end;gap:8px;}
+.tr-btn{position:relative;border-radius:50%;display:flex;align-items:center;justify-content:center;
+  background:radial-gradient(circle at 34% 28%,#332813 0%,#241b10 46%,#0b0805 100%);
+  border:1px solid #9a7a3f;color:#f0dfae;font-family:SimSun,"宋体",serif;
+  letter-spacing:1px;text-shadow:0 1px 2px #000,0 0 6px rgba(0,0,0,.8);flex:none;
+  box-shadow:inset 0 0 0 2px rgba(0,0,0,.55),inset 0 1px 0 rgba(255,236,180,.14),
+    inset 0 -2px 6px rgba(0,0,0,.7),0 0 0 1px #000,0 3px 10px rgba(0,0,0,.55);
+  pointer-events:auto;touch-action:manipulation;-webkit-tap-highlight-color:transparent;
+  width:calc(var(--rail)*.46);height:calc(var(--rail)*.46);
+  font-size:calc(var(--rail)*.135);padding:0;}
+.tr-btn::after{content:"";position:absolute;inset:6px;border-radius:50%;
+  border:1px solid rgba(216,185,106,.16);pointer-events:none;}
+.tr-btn.tr-fn{width:calc(var(--rail)*.40);height:calc(var(--rail)*.40);
+  font-size:calc(var(--rail)*.125);border-radius:12px;}
+.tr-btn.tr-fn::after{border-radius:8px;}
+.tr-btn.tr-pick{width:calc(var(--rail)*.54);height:calc(var(--rail)*.54);}
+.tr-btn.tr-potion{width:calc(var(--rail)*.62);height:calc(var(--rail)*.62);}
+.tr-btn.tr-more{width:calc(var(--rail)*.38);height:calc(var(--rail)*.30);
+  border-radius:12px;font-size:calc(var(--rail)*.11);}
+.tr-btn.tr-more::after{border-radius:8px;}
+.tr-btn.tr-attack{width:calc(var(--rail)*.66);height:calc(var(--rail)*.66);
+  font-size:calc(var(--rail)*.22);
+  background:radial-gradient(circle at 34% 28%,#57231a 0%,#2a110c 46%,#0b0504 100%);
+  border-color:#b4533c;box-shadow:inset 0 0 0 2px rgba(0,0,0,.55),
+    inset 0 1px 0 rgba(255,180,140,.16),inset 0 -2px 8px rgba(0,0,0,.75),
+    0 0 0 1px #000,0 0 22px rgba(150,50,30,.28),0 3px 10px rgba(0,0,0,.55);}
+.tr-btn.tr-attack::after{border-color:rgba(212,120,90,.24);}
+#touch-ui.compact .tr-btn.tr-pick,#touch-ui.compact .tr-btn.tr-potion{
+  width:calc(var(--rail)*.44);height:calc(var(--rail)*.44);}
+#touch-ui.compact .tr-btn.tr-fn{width:calc(var(--rail)*.38);height:calc(var(--rail)*.38);}
+#touch-ui.compact .tr-btn.tr-attack{width:calc(var(--rail)*.62);height:calc(var(--rail)*.62);}
+/* 竖屏上栏：六个按钮尽量保持 44px 触控尺寸，窄屏按可用宽度均分 */
+#touch-ui.portrait #touch-bar-top .tr-btn{
+  width:min(44px,calc((100vw - 65px)/6));height:min(44px,calc((100vw - 65px)/6));
+  font-size:13px;border-radius:12px;}
+#touch-ui.portrait #touch-bar-top .tr-btn::after{border-radius:8px;}
+#touch-move-zone{pointer-events:auto;touch-action:none;display:flex;
+  align-items:center;justify-content:center;}
+.tr-stick{position:relative;width:calc(var(--rail)*.92);height:calc(var(--rail)*.92);
+  border-radius:50%;display:flex;align-items:center;justify-content:center;flex:none;
+  pointer-events:none;
+  background:radial-gradient(circle at 50% 46%,rgba(58,44,24,.55) 0%,rgba(12,9,5,.9) 66%,rgba(5,4,3,.95) 100%);
+  border:1px solid #6f5730;box-shadow:inset 0 0 18px rgba(0,0,0,.9),
+    inset 0 0 0 3px rgba(0,0,0,.35),0 0 0 1px #000,0 4px 16px rgba(0,0,0,.6);}
+.tr-stick::before{content:"";position:absolute;inset:9px;border-radius:50%;
+  border:1px dashed rgba(154,122,63,.24);}
+.tr-knob{width:calc(var(--rail)*.40);height:calc(var(--rail)*.40);border-radius:50%;
+  background:radial-gradient(circle at 36% 30%,#8d7440 0%,#4a3a1c 45%,#171108 100%);
+  border:1px solid #b6955a;box-shadow:inset 0 1px 1px rgba(255,236,180,.25),
+    inset 0 -3px 7px rgba(0,0,0,.6),0 0 0 1px #000,0 2px 8px rgba(0,0,0,.6);}
+#touch-ui .tr-stick.active{box-shadow:inset 0 0 24px rgba(154,122,63,.32),
+  inset 0 0 0 3px rgba(0,0,0,.35),0 0 0 1px #000,0 0 18px rgba(154,122,63,.18);}
+`;
+
+/**
+ * @param {HTMLElement} stage 游戏舞台（只用于读取矩形；控件挂 body）
+ * @param {Object} handlers onAttack/onSkill(n)/onPotion/onPick/onBag/onMap/onMenu/onLongPress(p)
+ */
 export class TouchControls {
-    /**
-     * @param {HTMLElement} stage 父容器（800×600 逻辑坐标，外层 CSS scale）
-     * @param {Object} handlers onAttack/onSkill(n)/onPotion/onPick/onBag/onMap/onMenu/onLongPress(p)
-     */
     constructor(stage, handlers = {}) {
         this.enabled = isTouchDevice();
         this.handlers = handlers;
         this.active = false;
         this.dx = 0; this.dy = 0;
-        this.baseX = 0; this.baseY = 0;
         this.pointerId = null;
         this.root = null;
+        this.stage = stage;
         if (!this.enabled) return;   // 桌面端：不建 DOM、不装监听
         this._lp = null;             // { timer, x0, y0, pointerId }
-        this._bindLongPress(stage);
-
+        this._stickR = STICK_R;
         document.body.classList.add('touch');
-        this.stage = stage;
+        this._injectStyle();
         this._build();
+        this._bindLongPress(stage);
+        onStageFit(() => { if (this.root) this.layout(); });
+        this.layout();
+    }
+
+    _injectStyle() {
+        if (document.getElementById('touch-ui-style')) return;
+        const s = document.createElement('style');
+        s.id = 'touch-ui-style';
+        s.textContent = STYLE;
+        document.head.appendChild(s);
+    }
+
+    _btn(id, label, cls) {
+        const b = document.createElement('button');
+        b.type = 'button';
+        b.id = id;
+        b.className = 'tr-btn ' + cls;
+        b.textContent = label;
+        return b;
     }
 
     _build() {
         const root = document.createElement('div');
         root.id = 'touch-ui';
-        root.style.cssText = 'position:absolute;inset:0;pointer-events:none;z-index:6;';
-        root.innerHTML = `
-          <div id="touch-move-zone" style="position:absolute;left:8px;top:370px;width:224px;height:214px;
-               pointer-events:auto;touch-action:none"></div>
-          <div id="touch-stick" style="position:absolute;left:48px;top:426px;width:112px;height:112px;
-               border-radius:50%;background:rgba(20,30,45,.42);border:2px solid rgba(150,200,235,.45);
-               box-shadow:0 2px 12px rgba(0,0,0,.4);display:none">
-            <div id="touch-knob" style="position:absolute;left:26px;top:26px;width:56px;height:56px;
-                 border-radius:50%;background:rgba(150,205,245,.55);border:2px solid rgba(220,240,255,.8);
-                 box-shadow:0 1px 6px rgba(0,0,0,.4)"></div>
-          </div>
-          <button id="tc-attack" style="${BTN}right:24px;top:352px;width:68px;height:68px;font-size:15px">攻击</button>
-          <button id="tc-pick"   style="${BTN}right:104px;bottom:16px;width:50px;height:50px;font-size:13px">拾取</button>
-          <button id="tc-potion" style="${BTN}right:162px;bottom:16px;width:50px;height:50px;font-size:13px">药</button>
-          <button id="tc-s1" style="${BTN}right:220px;bottom:16px;width:50px;height:50px;font-size:13px">技1</button>
-          <button id="tc-more" style="${BTN}right:332px;bottom:16px;width:50px;height:50px;font-size:13px">更多</button>
-          <button id="tc-s2" style="${BTN}right:388px;bottom:16px;width:50px;height:50px;font-size:13px">技2</button>
-          <button id="tc-s3" style="${BTN}right:444px;bottom:16px;width:50px;height:50px;font-size:13px">技3</button>
-          <button id="tc-bag" style="${BTN}right:24px;top:274px;width:46px;height:46px;font-size:12px">包</button>
-          <button id="tc-map" style="${BTN}right:24px;top:222px;width:46px;height:46px;font-size:12px">图</button>
-          <button id="tc-menu" style="${BTN}right:78px;top:274px;width:46px;height:46px;font-size:12px">单</button>
-          <button id="tc-chat" style="${BTN}right:78px;top:222px;width:46px;height:46px;font-size:12px">说</button>`;
-        this.stage.appendChild(root);
         this.root = root;
-        this.zone = root.querySelector('#touch-move-zone');
-        this.stick = root.querySelector('#touch-stick');
-        this.knob = root.querySelector('#touch-knob');
 
-        const zone = this.zone;
+        this.railL = document.createElement('div');
+        this.railL.id = 'touch-rail-left';
+        this.railL.className = 'tr-container';
+        this.railR = document.createElement('div');
+        this.railR.id = 'touch-rail-right';
+        this.railR.className = 'tr-container';
+        this.barT = document.createElement('div');
+        this.barT.id = 'touch-bar-top';
+        this.barT.className = 'tr-container';
+        this.barB = document.createElement('div');
+        this.barB.id = 'touch-bar-bottom';
+        this.barB.className = 'tr-container';
+        root.append(this.railL, this.railR, this.barT, this.barB);
+
+        this.pick = this._btn('tc-pick', '拾', 'tr-pick');
+        this.potion = this._btn('tc-potion', '药', 'tr-potion');
+        this.attack = this._btn('tc-attack', '攻', 'tr-attack');
+        this.s1 = this._btn('tc-s1', '技1', 'tr-skill');
+        this.s2 = this._btn('tc-s2', '技2', 'tr-skill');
+        this.s3 = this._btn('tc-s3', '技3', 'tr-skill');
+        this.more = this._btn('tc-more', '更多', 'tr-more');
+        this.bag = this._btn('tc-bag', '包', 'tr-fn');
+        this.map = this._btn('tc-map', '图', 'tr-fn');
+        this.menu = this._btn('tc-menu', '单', 'tr-fn');
+        this.chat = this._btn('tc-chat', '说', 'tr-fn');
+
+        this.gLeftTop = document.createElement('div');
+        this.gLeftTop.className = 'tr-group';
+        this.gLeftTop.append(this.pick, this.potion);
+        this.gFuncs = document.createElement('div');
+        this.gFuncs.className = 'tr-grid';
+        this.gFuncs.append(this.bag, this.map, this.menu, this.chat);
+        this.gSkills = document.createElement('div');
+        this.gSkills.className = 'tr-group';
+        this.gSkills.append(this.s1, this.s2, this.s3, this.more);
+        this.skillsRow = document.createElement('div');
+        this.skillsRow.className = 'row';
+        this.attackRow = document.createElement('div');
+        this.attackRow.className = 'row';
+        this.cluster = document.createElement('div');
+        this.cluster.className = 'tr-cluster';
+        this.cluster.append(this.skillsRow, this.attackRow);
+
+        this.moveZone = document.createElement('div');
+        this.moveZone.id = 'touch-move-zone';
+        const stick = document.createElement('div');
+        stick.id = 'touch-stick';
+        stick.className = 'tr-stick';
+        this.stick = stick;
+        this.knob = document.createElement('div');
+        this.knob.className = 'tr-knob';
+        stick.appendChild(this.knob);
+        this.moveZone.appendChild(stick);
+
+        document.body.appendChild(root);
+        this._bindEvents();
+
+        // 平板简化：低频的「技2/技3/说」默认收起，点「更多」才展开。
+        this.s2.style.display = 'none';
+        this.s3.style.display = 'none';
+        this.chat.style.display = 'none';
+        this.more.addEventListener('click', () => {
+            const expanded = this.s2.style.display !== 'none';
+            for (const el of [this.s2, this.s3, this.chat]) {
+                el.style.display = expanded ? 'none' : '';
+            }
+            this.more.textContent = expanded ? '更多' : '收起';
+        });
+    }
+
+    _bindEvents() {
+        const bind = (el, fn) => {
+            el.addEventListener('pointerdown', (e) => e.stopPropagation());
+            el.addEventListener('click', (e) => {
+                e.preventDefault(); e.stopPropagation();
+                if (typeof fn === 'function') fn();
+            });
+        };
+        bind(this.attack, () => this.handlers.onAttack && this.handlers.onAttack());
+        bind(this.pick, () => this.handlers.onPick && this.handlers.onPick());
+        bind(this.potion, () => this.handlers.onPotion && this.handlers.onPotion());
+        bind(this.bag, () => this.handlers.onBag && this.handlers.onBag());
+        bind(this.map, () => this.handlers.onMap && this.handlers.onMap());
+        bind(this.menu, () => this.handlers.onMenu && this.handlers.onMenu());
+        bind(this.chat, () => this.handlers.onChat && this.handlers.onChat());
+        for (let i = 1; i <= 3; i++) {
+            bind(this['s' + i], () => this.handlers.onSkill && this.handlers.onSkill(i));
+        }
+
+        const zone = this.moveZone;
         zone.addEventListener('pointerdown', (e) => {
             if (this.pointerId !== null) return;   // 只跟踪第一根手指
             this.pointerId = e.pointerId;
             try { zone.setPointerCapture(e.pointerId); } catch (_) { /* ignore */ }
-            const p = toLocal(e.clientX, e.clientY);
-            // 浮动摇杆：底座出现在手指按下处
-            this.baseX = p.x; this.baseY = p.y;
-            this.stick.style.left = (p.x - 56) + 'px';
-            this.stick.style.top = (p.y - 56) + 'px';
-            this.stick.style.display = 'block';
+            const r = this.stick.getBoundingClientRect();
+            this.baseX = r.left + r.width / 2;
+            this.baseY = r.top + r.height / 2;
+            this._stickR = Math.max(24, r.width / 2);
             this.active = true;
-            this._updateAxis(p);
+            this.stick.classList.add('active');
+            this._updateAxis(e.clientX, e.clientY);
             e.preventDefault();
         });
         zone.addEventListener('pointermove', (e) => {
             if (e.pointerId !== this.pointerId) return;
-            this._updateAxis(toLocal(e.clientX, e.clientY));
+            this._updateAxis(e.clientX, e.clientY);
             e.preventDefault();
         });
         const end = (e) => {
@@ -124,43 +309,83 @@ export class TouchControls {
         };
         zone.addEventListener('pointerup', end);
         zone.addEventListener('pointercancel', end);
+    }
 
-        const bind = (id, fn) => {
-            const el = root.querySelector(id);
-            el.addEventListener('pointerdown', (e) => e.stopPropagation());
-            el.addEventListener('click', (e) => {
-                e.preventDefault(); e.stopPropagation();
-                if (typeof fn === 'function') fn();
-            });
-        };
-        bind('#tc-attack', () => this.handlers.onAttack && this.handlers.onAttack());
-        bind('#tc-pick', () => this.handlers.onPick && this.handlers.onPick());
-        bind('#tc-potion', () => this.handlers.onPotion && this.handlers.onPotion());
-        bind('#tc-bag', () => this.handlers.onBag && this.handlers.onBag());
-        bind('#tc-map', () => this.handlers.onMap && this.handlers.onMap());
-        bind('#tc-menu', () => this.handlers.onMenu && this.handlers.onMenu());
-        bind('#tc-chat', () => this.handlers.onChat && this.handlers.onChat());
-        for (let i = 1; i <= 3; i++) {
-            bind('#tc-s' + i, () => this.handlers.onSkill && this.handlers.onSkill(i));
+    /** 按当前舞台矩形与方向重排控件；横屏左右栏，竖屏上下栏。 */
+    layout() {
+        if (!this.root) return;
+        const r = this.stage.getBoundingClientRect();
+        const vw = window.innerWidth;
+        const vh = window.innerHeight;
+        const portrait = vh >= vw * 1.15;
+        // 极矮横屏（如 568×320、667×375）：右栏放不下三组，把功能键移到左栏。
+        const compact = !portrait && vh < 385;
+        const root = this.root;
+        root.classList.toggle('portrait', portrait);
+        root.classList.toggle('compact', compact);
+
+        const railW = portrait
+            ? Math.round(clamp(vw * 0.28, 88, 140))
+            : Math.round(clamp(vh * 0.18, RAIL_MIN, RAIL_MAX));
+        root.style.setProperty('--rail', railW + 'px');
+
+        for (const c of [this.railL, this.railR, this.barT, this.barB]) {
+            c.style.display = 'none';
+            c.replaceChildren();
         }
-        // 平板简化：低频的「技2/技3/说」默认收起，点「更多」才展开；
-        // 高频的攻击/拾取/药/技1/包/图/单保持常驻（与既有回归一致）。
-        const secondary = ['#tc-s2', '#tc-s3', '#tc-chat'];
-        for (const id of secondary) root.querySelector(id).style.display = 'none';
-        const more = root.querySelector('#tc-more');
-        bind('#tc-more', () => {
-            const expanded = root.querySelector('#tc-s2').style.display !== 'none';
-            for (const id of secondary) {
-                root.querySelector(id).style.display = expanded ? 'none' : '';
+
+        if (!portrait) {
+            // 从竖屏切回：按钮原先直接挂在上栏/技能行里，先收回各自分组
+            this.gLeftTop.append(this.pick, this.potion);
+            this.gFuncs.append(this.bag, this.map, this.menu, this.chat);
+            const leftX = Math.max(0, r.left - railW);
+            const leftW = Math.max(0, r.left - leftX);
+            const rightX = r.right;
+            const rightW = Math.max(0, Math.min(railW, vw - rightX));
+            this.railL.style.cssText =
+                `display:flex;left:${leftX}px;top:0;width:${leftW}px;height:${vh}px;`;
+            this.railR.style.cssText =
+                `display:flex;left:${rightX}px;top:0;width:${rightW}px;height:${vh}px;`
+                + `justify-content:${compact ? 'flex-end' : 'space-between'};`;
+            this.moveZone.style.cssText =
+                `position:relative;width:100%;height:calc(var(--rail)*1.15);flex:none;`;
+
+            if (compact) {
+                this.gLeftTop.classList.add('row');
+                this.railL.append(this.gLeftTop, this.gFuncs, this.moveZone);
+                this.railR.append(this.gSkills, this.attack);
+            } else {
+                this.gLeftTop.classList.remove('row');
+                this.railL.append(this.gLeftTop, this.moveZone);
+                this.railR.append(this.gFuncs, this.gSkills, this.attack);
             }
-            more.textContent = expanded ? '更多' : '收起';
-        });
+            this.gSkills.append(this.s1, this.s2, this.s3, this.more);
+        } else {
+            const sa = safeArea();
+            const st = Math.round(sa.t);
+            const sb = Math.round(sa.b);
+            const tb = Math.round(clamp(vh * 0.08, 48, 72));
+            const bb = Math.round(clamp(vh * 0.2, 120, 190));
+            this.barT.style.cssText =
+                `display:flex;left:0;top:0;width:${vw}px;height:${tb + st}px;padding:${st}px 10px 0;`;
+            this.barB.style.cssText =
+                `display:flex;left:0;bottom:0;width:${vw}px;height:${bb + sb}px;padding:0 12px ${sb}px;`;
+            this.moveZone.style.cssText =
+                `position:relative;width:calc(var(--rail)*1.08);height:100%;flex:none;`;
+
+            this.barT.append(this.potion, this.pick, this.bag, this.map, this.menu, this.chat);
+            this.skillsRow.append(this.s1, this.s2, this.s3, this.more);
+            this.attackRow.append(this.attack);
+            this.barB.append(this.moveZone, this.cluster);
+        }
+
+        const sr = this.stick.getBoundingClientRect();
+        if (sr.width > 0) this._stickR = sr.width / 2;
     }
 
     _bindLongPress(stage) {
         // 长按游戏画面 → onLongPress({x, y})（800×600 逻辑坐标）。
-        // 只监听 canvas 本体：摇杆区/HUD 按钮等 pointer-events 元素不会漏进来；
-        // 手指移动超过容差即取消（拖动=瞄准/摇杆手势，不是长按）。
+        // 只监听 canvas 本体：控制栏在舞台外，天然不会漏进来。
         const canvas = document.getElementById('screen') || stage.querySelector('canvas');
         if (!canvas) return;
         const cancel = () => {
@@ -202,12 +427,13 @@ export class TouchControls {
         return false;
     }
 
-    _updateAxis(p) {
-        let vx = p.x - this.baseX, vy = p.y - this.baseY;
+    _updateAxis(cx, cy) {
+        let vx = cx - this.baseX, vy = cy - this.baseY;
         const len = Math.hypot(vx, vy);
-        if (len > STICK_R) { vx = vx / len * STICK_R; vy = vy / len * STICK_R; }
-        this.dx = vx / STICK_R;
-        this.dy = vy / STICK_R;
+        const r = this._stickR || STICK_R;
+        if (len > r) { vx = vx / len * r; vy = vy / len * r; }
+        this.dx = vx / r;
+        this.dy = vy / r;
         this.knob.style.transform = `translate(${vx}px,${vy}px)`;
     }
 
@@ -230,7 +456,7 @@ export class TouchControls {
     reset() {
         this.active = false; this.dx = 0; this.dy = 0; this.pointerId = null;
         this.knob && (this.knob.style.transform = 'translate(0,0)');
-        this.stick && (this.stick.style.display = 'none');
+        this.stick && this.stick.classList.remove('active');
     }
 
     destroy() {

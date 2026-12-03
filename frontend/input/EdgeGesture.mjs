@@ -85,6 +85,8 @@ export class EdgeGesture {
 
     _onStart(e) {
         if (this._id !== null) return;                // 已在手势中：忽略后续手指
+        // 触屏控制栏占用黑带：按在按钮/摇杆上不触发亮度/音量手势
+        if (e.target && e.target.closest && e.target.closest('#touch-ui')) return;
         const stage = document.getElementById('stage');
         if (!stage) return;
         const r = stage.getBoundingClientRect();

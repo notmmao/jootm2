@@ -13,15 +13,20 @@ import { assetCache } from './gfx/assetCache.mjs';
 import { opfsInit, opfsGetStats } from './gfx/opfsStore.mjs';
 import { getLib } from './image/Images.mjs';
 import { sound } from './audio/SoundManager.mjs';
-import { fitStage, setUiScale, onStageFit } from './core/viewport.mjs';
+import { fitStage, setUiScale, onStageFit, setInsetsProvider } from './core/viewport.mjs';
 import { installLandscapeAssist } from './core/orientation.mjs';
-import { isTouchDevice } from './input/TouchControls.mjs';
+import { isTouchDevice, touchInsets } from './input/TouchControls.mjs';
 import { Presenter } from './core/present.mjs';
 import { boot, fetchAssetVersion, preloadEssentials, warmInBackground, warmState,
          warmMapBytes, getBootInfo } from './core/boot.mjs';
 import { perf } from './core/perf.mjs';
 import { installDiag } from './core/diag.mjs';
 import { installFogTuneHotkey } from './ui/FogTunePanel.mjs';
+
+// 触屏设备：控制栏挂在画面外的左右/上下预留区，舞台计算前先定好 body.touch。
+// （登录/选角画面同样预留，避免进游戏时画面尺寸跳变。）
+if (isTouchDevice()) document.body.classList.add('touch');
+setInsetsProvider(touchInsets);
 
 // 整个 800×600 界面等比放大到当前窗口（4:3 居中，不改变内部逻辑坐标）。
 // 想固定倍率：localStorage.setItem('jootm2.uiScale','1.5') 后刷新；
@@ -55,9 +60,7 @@ document.addEventListener('contextmenu', (e) => e.preventDefault());
 
 // 移动端横屏：**纯手动**（用户 2026-11-29：自动翻转时机不可控，体验差）。
 // 点 #rotate-tip 横幅才尝试全屏+锁横屏；不支持的环境（iOS）提示改文案引导
-// 手动旋转。横幅 CSS 依赖 body.touch，而该类原本要进 PlayScene 建
-// TouchControls 才加上——登录界面就得能点横幅，所以触屏设备在这里先补。
-if (isTouchDevice()) document.body.classList.add('touch');
+// 手动旋转。竖屏不再强制横屏（触屏 UI 已改为上下控制栏），横幅 CSS 已隐藏。
 installLandscapeAssist();
 // 全局禁用文本/元素框选与图片拖拽（按住移动时避免误选内容）
 document.addEventListener('selectstart', (e) => e.preventDefault());
