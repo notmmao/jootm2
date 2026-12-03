@@ -29,8 +29,9 @@ sys.path.insert(0, str(ROOT))
 
 from pyserver.afk import (SUPPLY_BUY, SUPPLY_GOTO_ANCHOR, SUPPLY_GOTO_TOWN,  # noqa: E402
                           SUPPLY_RETRY_MS, SUPPLY_SELL, OfflinePilot,
-                          NullSession, _pick_potion_grade, amulet_sheets,
-                          count_potions, potion_keep, supply_gate_route)
+                          NullSession, PACK_CONTENTS, _pick_potion_grade,
+                          amulet_sheets, count_packed_potions, count_potions,
+                          potion_keep, potion_pack_target, supply_gate_route)
 from pyserver.config import load  # noqa: E402
 from pyserver.db import Database  # noqa: E402
 from pyserver.service import GameService  # noqa: E402
@@ -263,6 +264,85 @@ def main() -> int:
         check("同价取更近的店", picked[0].id == 11, f"npc={picked[0].id}")
         pilot_probe.supply_npc_id = 0
 
+        # ---- 3c. 优先买药包 + 负重预算（用户 2026-12-03）----
+        print("\n=== 3c. 药包优先与负重预算 ===")
+
+        def pack_offer(name, npc_id=1, px=0, py=0):
+            t = w.item_template_by_name(name)
+            u = potion_pack_target(w, t)
+            g = {"index": t.index, "price": t.price}
+            return (SimpleNamespace(id=npc_id, x=px, y=py, name=f"商人{npc_id}"),
+                    g, t, u)
+
+        def fake_player(room):
+            return SimpleNamespace(x=0, y=0, max_weight=room,
+                                   bag_weight=lambda ww: 0,
+                                   max_hp=200, max_mp=323)
+
+        big_pack = pack_offer("魔法药(大)包", npc_id=20)
+        strong_blue = potion_offer("强效魔法药", npc_id=21)
+        check("药包内容识别：魔法药(大)包 → 强效魔法药 ×6",
+              potion_pack_target(w, w.item_template_by_name("魔法药(大)包")).name
+              == "强效魔法药" and PACK_CONTENTS == 6)
+        # 缺口 1 瓶且散药有货 → 买散药，不为 1 瓶多花一包钱
+        off, units, _ = pilot_probe._plan_potion_purchase(
+            w, p, [strong_blue], [big_pack], 323, 1)
+        check("缺口 1 瓶：散药有货时买散药",
+              off[1]["index"] == strong_blue[1]["index"] and units == 1,
+              (off[1]["index"], units))
+        # 缺口 ≥1 包 → 优先药包（1 格换 6 瓶）
+        off, units, _ = pilot_probe._plan_potion_purchase(
+            w, p, [strong_blue], [big_pack], 323, 12)
+        check("缺口 12 瓶：优先同档药包 ×2",
+              off[1]["index"] == big_pack[1]["index"] and units == 2,
+              (off[1]["index"], units))
+        # 只有药包（无散药）且缺口 1 → 仍买包
+        off, units, _ = pilot_probe._plan_potion_purchase(
+            w, p, [], [big_pack], 323, 1)
+        check("无散药时缺口 1 也买包",
+              off[1]["index"] == big_pack[1]["index"] and units == 1,
+              (off[1]["index"], units))
+        # 负重：大包重 20、强效散药重 3
+        off, units, _ = pilot_probe._plan_potion_purchase(
+            w, fake_player(19), [strong_blue], [big_pack], 323, 12)
+        check("负重只剩 19：包放不下 → 回退散药",
+              off[1]["index"] == strong_blue[1]["index"] and units == 12,
+              (off[1]["index"], units))
+        off, units, _ = pilot_probe._plan_potion_purchase(
+            w, fake_player(20), [strong_blue], [big_pack], 323, 12)
+        check("负重 20 恰好放下一包 → 仍优先包",
+              off[1]["index"] == big_pack[1]["index"] and units == 2,
+              (off[1]["index"], units))
+        off, units, why = pilot_probe._plan_potion_purchase(
+            w, fake_player(0), [strong_blue], [big_pack], 323, 12)
+        check("负重为 0 → 明确报负重不足",
+              off is None and "负重" in why, (off, why))
+
+        # ---- 3d. 只带药包：触发按折算计；缺散药时自动拆包 ----
+        print("\n=== 3d. 只带药包：触发折算 + 缺散药自动拆包 ===")
+        sU = FakeSession()
+        pU = login(srv, sU, "PackOnly", job=1)
+        pU.level = 22
+        pU.max_mp = 323
+        pU.max_hp = 200
+        pU.hp = 200
+        pU.mp = 0
+        pU.bag.clear()
+        assert w.give_item(pU, "金创药(大)包", 1)     # 折算 6 红
+        assert w.give_item(pU, "魔法药(大)包", 3)     # 折算 18 蓝
+        pilotU = make_offline(srv, pU, minutes=60)
+        pilotU.last_supply_check_at = 0
+        ret = pilotU._supply_check_trigger(srv, w, pU, 10**9)
+        check("只带药包（红 6/蓝 18 折算）不误触发缺药回城",
+              ret is False and pilotU.supply_state == "",
+              f"ret={ret} state={pilotU.supply_state}")
+        # MP 未满且无散蓝 → 自动拆一包，得到 6 瓶散蓝
+        pilotU.last_unbind_at = 0
+        ok = pilotU._maybe_unbind(srv, w, pU, 10**9 + 10)
+        loose_mp = count_potions(w, pU)[1]
+        check("缺散蓝自动拆包 → 散蓝 +6", bool(ok) and loose_mp >= 6,
+              f"ok={ok} loose_mp={loose_mp}")
+
         print("\n=== 4. 满包触发补给：卖肉到账 → 买药到账 → 回锚点 ===")
         s2 = FakeSession()
         p2 = login(srv, s2, "SupplyA", job=0)
@@ -300,12 +380,15 @@ def main() -> int:
               f"anchor={pilot.anchor_map} state={pilot.supply_state}")
         check("补给完成回到待机", pilot.active and pilot.supply_state == "",
               f"active={pilot.active} state={pilot.supply_state} reason={pilot.reason}")
-        hp_have, _ = count_potions(w, p2)
-        check("买药到账（≥4 瓶血药）", hp_have >= 4, f"hp_potions={hp_have}")
+        hp_loose, _ = count_potions(w, p2)
+        hp_packed, _ = count_packed_potions(w, p2)
+        check("买药到账（散药+药包折算 ≥4 瓶血药）", hp_loose + hp_packed >= 4,
+              f"loose={hp_loose} packed={hp_packed}")
         strong = w.item_template_by_name("强效金创药")
-        check("战士 maxHP=200 按档买到强效金创药（不再买小蓝价的小瓶）",
-              strong is not None and any(int(it.get("index", 0)) == strong.index
-                                         for it in p2.bag),
+        big_hp_pack = w.item_template_by_name("金创药(大)包")
+        check("按档买到强效金创药或其药包（不买小瓶）",
+              any(int(it.get("index", 0)) in {strong.index, big_hp_pack.index}
+                  for it in p2.bag),
               str([it.get("name") for it in p2.bag][:6]))
         check("肉已卖空",
               not any(t is not None and t.stdMode == 40
@@ -322,10 +405,12 @@ def main() -> int:
               f"pos=({p2.x},{p2.y}) anchor=({pilot.anchor_x},{pilot.anchor_y})")
         check("无补给失败计数", pilot.supply_fails == 0)
         pb = [(k, f) for k, f in afk_events if k == "potion_buy"]
-        check("补给日志记录买药明细（potion_buy：药名/数量/单价/恢复量）",
-              any(f.get("item") == "强效金创药" and int(f.get("n", 0)) > 0
-                  and int(f.get("price", 0)) > 0 and int(f.get("recover", 0)) == 90
-                  and f.get("resource") == "hp" for k, f in pb),
+        check("补给日志记录买药明细（potion_buy：包名/数量/折算恢复量）",
+              any(f.get("item") == "金创药(大)包" and f.get("pack") is True
+                  and f.get("contents") == "强效金创药"
+                  and int(f.get("n", 0)) > 0 and int(f.get("price", 0)) > 0
+                  and int(f.get("recover", 0)) == 90 and f.get("resource") == "hp"
+                  for k, f in pb),
               str([(f.get("item"), f.get("n"), f.get("price")) for k, f in pb][:3]))
         check("买药日志记录金币扣减前后",
               any(int(f.get("goldBefore", 0)) > int(f.get("gold", 0)) for k, f in pb),

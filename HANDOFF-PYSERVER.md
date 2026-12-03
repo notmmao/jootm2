@@ -553,3 +553,13 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **原版极品面板标识（只查证，未改实现）**：原版 `Client/FState.pas GetMouseItemInfo` 物品名 = 标准名 + 空格，无「极品」后缀；名字颜色正常 `clWhite`、耐久=0 时 `clRed`（:3449-3452）。属性由 `Item.GetItemAddValue`（`ItmUnit.pas:117-157`）并入 AC/MAC/DC/MC/SC 上限后显示，极品只表现为数值更高。`(*)` 前缀仅 `StdItem.Reserved & 1`（btValue[10]≠0 的未鉴定系统 `RandomUpgradeUnknownItem`，:4039-4040），普通 1/10 极品不触发。武器正 Source（btValue[7]）面板不显示（只显示负 Source 的强度/神圣）。本服 `_itemDesc` 同口径，无「极品」标识。
 - **验证**：`test_afk_supply` 92/0、`test_drop_extras` 73/0、`test_ops_log` 25/0、`test_afk_log` 50/0、`test_afk_offline` 57/0、`test_pyserver` 149/0；掉落相邻 `test_death_drop` 32/0、`test_elite_monster` 40/0、`test_weekend_boost` 31/0、`test_rare_mob` 27/0、`test_repair` 46/0。
 - **部署状态**：代码提交 `baadf2c` 未部署；线上运行版本仍为 `8ba41a4`。
+
+## §241 挂机补给优先买药包并按负重限购（2026-12-03，用户反馈「法师耗药快，买几瓶很快没了」）
+
+- **货源**：原 `_supply_potion_offers` 只收 StdMode 0 散药，药包（StdMode 31，shape 100-105）永远不买。新增 `_supply_pack_offers`，用 `potion_pack_target`（UnbindList shape→药水模板）识别「包→6 瓶」；`PACK_CONTENTS=6` 与 `handlers_items._unbundle_item` 一致。
+- **选档与优先**：`_plan_potion_purchase` 把药包内容按 6 瓶并入 `_pick_potion_grade` 选档；同档同时有散药与药包时优先药包（缺口 ≥1 包），缺口 <1 包且散药有货则买散药（不为 1 瓶多花一包钱）；只有包时缺口 1 也买包。
+- **负重**：原版 `ObjNpc.pas:1955 IsAddWeightAvailable`（`ObjBase.pas:2085-2090`）= 背包重量+新增 ≤ MaxWeight。药包比内容重（大包 20 / 6 瓶强效 18），按**包重**做预算；目标档放不下回退同档散药，再退「放得下的最强单回散药」，全放不下则 `_supply_fail('负重已满…')`。`_supply_buy_once` 再按 `bag_weight + n×weight <= max_weight` 限购（双保险）。
+- **计数口径**：补给触发与买入目标都改为「散药 + 未拆包×6」(`count_packed_potions`)；只带包不会再被误判缺药而反复回城。实际喝药仍走散药，缺散药时 `AutoPilot._maybe_unbind` 会自动拆一包（离线战斗复用该逻辑，已验证）。
+- **测试**：`test_afk_supply` 新增 3c/3d 与第 4 节改写，101 PASS / 0 FAIL（包优先、缺口 1 买散药、负重 19 回退散药/20 优先包/0 报负重、只带包不误触发、缺散蓝自动拆包 +6）；相邻 `test_afk_maintain` 53/0、`test_autopilot` 66/0、`test_autopilot_taoist` 28/0、`test_autopilot_maint` 78/0、`test_afk_offline` 57/0、`test_afk_log` 50/0、`test_bag_capacity` 8/0、`test_pyserver` 149/0。
+- **已知差距**：服务端 `_buy_item` 仍未按 `IsAddWeightAvailable` 拦截超重购买（手动购买可超重）；本轮只让 AFK 自限，未改通用购买逻辑。
+- **未提交、未部署**。

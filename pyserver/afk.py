@@ -364,6 +364,45 @@ def count_potions(w, p) -> tuple[int, int]:
     return hp, mp
 
 
+# 药包（StdMode31）解开瓶数：与 handlers_items._unbundle_item 的 count 一致。
+PACK_STD_MODE = 31
+PACK_CONTENTS = 6
+
+
+def potion_pack_target(w, t):
+    """药包模板 → 解出的药水模板；非药包或目标不是药水返回 None。
+
+    与 ``unbind_candidate`` / ``_unbundle_item`` 同源（UnbindList shape→名字）。
+    """
+    if t is None or t.stdMode != PACK_STD_MODE:
+        return None
+    name = w.unbind_item_name(t.shape)
+    if not name:
+        return None
+    u = w.item_template_by_name(name)
+    if u is None or u.stdMode != 0:
+        return None
+    return u
+
+
+def count_packed_potions(w, p) -> tuple[int, int]:
+    """背包里**尚未解开**的药包折合成的血/蓝药瓶数（每包 ×6）。
+
+    补给触发与买入目标都按「散药 + 包内药」计，避免只带包时被误判缺药而
+    反复回城；实际喝药仍走散药，缺药时 ``AutoPilot._maybe_unbind`` 现拆。
+    """
+    hp = mp = 0
+    for it in p.bag:
+        u = potion_pack_target(w, w.item_templates.get(int(it.get("index", 0))))
+        if u is None:
+            continue
+        if u.acMin > 0:
+            hp += PACK_CONTENTS
+        if u.macMin > 0:
+            mp += PACK_CONTENTS
+    return hp, mp
+
+
 def unbind_need(w, p) -> str:
     """当前该拆**哪类**药捆："hp" / "mp" / "both" / ""（= 什么都不该拆）。
 
@@ -921,7 +960,11 @@ class OfflinePilot(AutoPilot):
         if len(p.bag) >= BAG_SIZE - SUPPLY_BAG_TRIGGER:
             why = "背包将满"
         elif p.level >= SUPPLY_POTION_MIN_LEVEL:
+            # 按「散药 + 未拆药包×6」计：只带包不等于没药（缺散药时
+            # _maybe_unbind 会现拆），否则会为拆包反复触发回城。
             hp, mp = count_potions(w, p)
+            hp_pack, mp_pack = count_packed_potions(w, p)
+            hp, mp = hp + hp_pack, mp + mp_pack
             # 药水不足提前补（用户 2026-11-27，2026-11-29 触发线改挂
             # POTION_KEEP）：喝光才进城太晚——回城路上可能就断药了。
             # 触发线 = 该职业该类药的保留线一半（买货封顶就是保留线，
@@ -2001,45 +2044,111 @@ class OfflinePilot(AutoPilot):
             return
         hp_keep, mp_keep = potion_keep(p.job)
         want_mp = mp_keep > 0
-        offers = self._supply_potion_offers(srv, w, p, want_mp)
-        hp_offers = [o for o in offers if o[2].acMin > 0]
-        mp_offers = [o for o in offers if want_mp and o[2].macMin > 0]
+        loose = self._supply_potion_offers(srv, w, p, want_mp)
+        packs = self._supply_pack_offers(srv, w, p, want_mp)
+        hp_loose = [o for o in loose if o[2].acMin > 0]
+        mp_loose = [o for o in loose if want_mp and o[2].macMin > 0]
+        hp_packs = [o for o in packs if o[3].acMin > 0]
+        mp_packs = [o for o in packs if want_mp and o[3].macMin > 0]
         hp_have, mp_have = count_potions(w, p)
+        hp_pack, mp_pack = count_packed_potions(w, p)
+        # 目标与缺口都按「散药 + 包内药」计（包按 ×6 折算）。
+        hp_total, mp_total = hp_have + hp_pack, mp_have + mp_pack
         est = self._supply_potion_target()
         hp_target = min(est, hp_keep) if hp_keep > 0 else 0
         mp_target = min(est, mp_keep) if want_mp else 0
-        # 选档（用户 2026-12-03）：按自身 max_mp/max_hp 的 40% 目标恢复量
-        # 先定档，再把货源过滤到该档才交给 _supply_pick_offer（缓存商人
-        # 也只能在同档里挑，不会给 22 级法师买小蓝）。
-        if mp_have < mp_target and mp_offers:
-            idx = _pick_potion_grade(mp_offers, p.max_mp)
-            grade = ([o for o in mp_offers if int(o[1]["index"]) == idx]
-                     if idx is not None else [])
-            if grade:
-                offer = self._supply_pick_offer(w, p, grade)
-                if self._supply_buy_once(srv, w, p, now, offer, mp_target - mp_have):
+        # 选档仍按自身 max_mp/max_hp 的 40% 目标恢复量；同档优先买**药包**
+        # （用户 2026-12-03：法师耗药快，一包解 6 瓶、1 格换 6 瓶，减少占格
+        # 与采购趟数），并按背包负重预算限购。
+        if mp_total < mp_target and (mp_loose or mp_packs):
+            offer, units, why = self._plan_potion_purchase(
+                w, p, mp_loose, mp_packs, p.max_mp, mp_target - mp_total)
+            if offer:
+                if self._supply_buy_once(srv, w, p, now, offer, units):
                     return
-        if hp_have < hp_target and hp_offers:
-            idx = _pick_potion_grade(hp_offers, p.max_hp)
-            grade = ([o for o in hp_offers if int(o[1]["index"]) == idx]
-                     if idx is not None else [])
-            if grade:
-                offer = self._supply_pick_offer(w, p, grade)
-                if self._supply_buy_once(srv, w, p, now, offer, hp_target - hp_have):
+            elif why:
+                self._supply_fail(srv, w, p, now, why)
+                return
+        if hp_total < hp_target and (hp_loose or hp_packs):
+            offer, units, why = self._plan_potion_purchase(
+                w, p, hp_loose, hp_packs, p.max_hp, hp_target - hp_total)
+            if offer:
+                if self._supply_buy_once(srv, w, p, now, offer, units):
                     return
+            elif why:
+                self._supply_fail(srv, w, p, now, why)
+                return
         # 买满（或无可买/金币不够）→ 收工回锚点：保持「各类至少 1 瓶或
         # 无货源」的老口径，补不满不强求（下一轮触发线会再安排进城）。
         hp_have, mp_have = count_potions(w, p)
-        if (hp_have > 0 or not hp_offers) and (mp_have > 0 or not mp_offers):
+        hp_pack, mp_pack = count_packed_potions(w, p)
+        hp_total, mp_total = hp_have + hp_pack, mp_have + mp_pack
+        if (hp_total > 0 or not (hp_loose or hp_packs)) \
+                and (mp_total > 0 or not (mp_loose or mp_packs)):
             self.supply_state = SUPPLY_GOTO_ANCHOR
             self.supply_since = now
             self.supply_route = []
             self.supply_npc_id = 0
             self.supply_leg_try = 0
-            self.set_status(f"补给 · 采购完成（血药{hp_have} 蓝药{mp_have}），返回锚点",
+            self.set_status(f"补给 · 采购完成（血药{hp_total} 蓝药{mp_total}，含药包）",
                             now, force=True)
             return
         self._supply_fail(srv, w, p, now, "补给城没有可买的药水")
+
+    def _supply_pack_offers(self, srv, w, p, want_mp: bool) -> list:
+        """补给城内可拆成血/蓝药的药包货源：[(npc, goods行, 包模板, 内容药模板)]。"""
+        out = []
+        for npc in w.npcs_by_map.get(p.map.name if p.map else "", ()):
+            if not npc.merchant or npc.map is not p.map:
+                continue
+            for g in w.goods(npc):
+                t = w.item_templates.get(int(g["index"]))
+                u = potion_pack_target(w, t)
+                if u is None:
+                    continue
+                if u.acMin > 0 or (want_mp and u.macMin > 0):
+                    out.append((npc, g, t, u))
+        return out
+
+    def _plan_potion_purchase(self, w, p, loose, packs, max_stat: int, short: int):
+        """选本次买哪种：返回 (offer|None, 购买件数, 失败原因)。
+
+        * 档位由 ``_pick_potion_grade`` 在「散药 + 药包内容」上按恢复量选；
+        * 同档同时有散药与药包时**优先药包**（缺口 ≥1 包）；缺口不足 1 包
+          且散药有货时买散药，避免为 1 瓶多花钱；
+        * 负重放不下药包则回退同档散药；目标档都放不下时退到「放得下的
+          最强散药」，仍放不下才报负重失败。
+        """
+        graded = list(loose) + [(n, g, u) for (n, g, t, u) in packs]
+        idx = _pick_potion_grade(graded, max_stat)
+        if idx is None:
+            return None, 0, ""
+        unit = next((t for (n, g, t) in loose if int(g["index"]) == idx), None)
+        if unit is None:
+            unit = next((u for (n, g, t, u) in packs if int(g["index"]) == idx), None)
+        if unit is None:
+            return None, 0, ""
+        room = p.max_weight - p.bag_weight(w)
+        fit = lambda t: t.weight <= 0 or t.weight <= room
+        same_pack = [(n, g, t, u) for (n, g, t, u) in packs
+                     if u.index == unit.index and fit(t)]
+        same_loose = [o for o in loose
+                      if o[2].index == unit.index and fit(o[2])]
+        if same_pack and (short >= PACK_CONTENTS or not same_loose):
+            return self._supply_pick_offer(w, p, same_pack)[:3], \
+                (short + PACK_CONTENTS - 1) // PACK_CONTENTS, ""
+        if same_loose:
+            return self._supply_pick_offer(w, p, same_loose), short, ""
+        if same_pack:
+            return self._supply_pick_offer(w, p, same_pack)[:3], \
+                (short + PACK_CONTENTS - 1) // PACK_CONTENTS, ""
+        # 目标档（含药包）都放不下：退到放得下的最强**单回**散药
+        # （双回药是应急物资，不参与常规补给，与 _pick_potion_grade 同口径）
+        fit_loose = [o for o in loose if fit(o[2]) and not is_dual_potion(o[2])]
+        if fit_loose:
+            best = max(fit_loose, key=lambda o: max(o[2].acMin, o[2].macMin))
+            return self._supply_pick_offer(w, p, [best]), short, ""
+        return None, 0, "负重已满，无法购买药水"
 
     def _supply_pick_offer(self, w, p, offers):
         """挑最便宜、其次最近的货源；锁定已选商人，避免玩家移动导致来回换目标。"""
@@ -2073,8 +2182,16 @@ class OfflinePilot(AutoPilot):
         space = BAG_SIZE - len(p.bag)
         affordable = p.gold // max(1, int(g["price"]))
         n = max(0, min(need, space, affordable))
+        # 负重预算（原版 IsAddWeightAvailable：背包重量 + 新增 <= MaxWeight）。
+        # 药包比散药重（大包 20 / 6 瓶强效共 18），必须按**包的重量**限购。
+        room = p.max_weight - p.bag_weight(w)
+        if t.weight > 0:
+            n = min(n, max(0, room // t.weight))
         if n <= 0:
-            if space <= 0:
+            if t.weight > 0 and room < t.weight:
+                self._supply_fail(srv, w, p, now,
+                                  f"负重不足（剩余 {room}，{t.name} 需 {t.weight}）")
+            elif space <= 0:
                 self._supply_fail(srv, w, p, now, "背包已满，无法购买药水")
             else:
                 self._supply_fail(srv, w, p, now,
@@ -2085,15 +2202,19 @@ class OfflinePilot(AutoPilot):
         srv._buy_item(p.session, {"type": "buyItem", "npcId": npc.id,
                                   "index": int(g["index"]), "count": n})
         # 运维日志（2026-12-03 用户要求）：把「回程补给了什么药」落成事件，
-        # 便于事后分析选档是否合理、药费占比、职业消耗。amount 取该药单回量
-        # （红 acMin / 蓝 macMin），双回药已被选档排除，不会走到这里。
+        # 便于事后分析选档是否合理、药费占比、职业消耗。药包（StdMode31）
+        # 记包名+解出内容+单瓶恢复量，方便换算「实际补了几瓶」。
+        u = potion_pack_target(w, t) or t
+        rec = int(u.acMin if u.acMin > 0 else u.macMin)
         self.manager._log_event(
             self, p, "potion_buy",
             item=t.name, index=int(g["index"]), n=n,
             price=int(g["price"]), cost=n * int(g["price"]),
             goldBefore=gold_before, gold=p.gold,
-            recover=int(t.acMin if t.acMin > 0 else t.macMin),
-            resource=("hp" if t.acMin > 0 else "mp"),
+            recover=rec,
+            resource=("hp" if u.acMin > 0 else "mp"),
+            pack=(t.stdMode == PACK_STD_MODE),
+            contents=(u.name if t.stdMode == PACK_STD_MODE else t.name),
             npc=npc.name,
         )
         return True
