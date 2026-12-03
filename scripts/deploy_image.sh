@@ -34,10 +34,19 @@ fi
 ssh "$SERVER" "docker pull $ACR:$HASH \
   && docker tag $ACR:$HASH jootm2:python"
 
-# 3a. mod 独立于镜像：只上传 server 启用清单声明的 mod 目录，再把它改名为服务器上的 mods.json。
-#     本地 mods/mods.json（chenchen/chenchen5 等测试开关）绝不上传。
+# 3a. mod 独立于镜像：按 mods.server.json 的 enabled 列表上传对应 mod 目录，
+#     清单本身传成服务器上的 mods.json。本地 mods/mods.json 绝不上传。
+#     以后只改 mods.server.json 即可（加/删 mod 不用改本脚本）。
 ssh "$SERVER" "mkdir -p /root/jootm2/mods"
-scp -q -r mods/monster-siege "$SERVER:/root/jootm2/mods/"
+MOD_IDS=$("$PY" -c "import json,sys;print(' '.join(json.load(open(sys.argv[1],encoding='utf-8'))['enabled']))" mods/mods.server.json)
+for mid in $MOD_IDS; do
+  case "$mid" in
+    *[!A-Za-z0-9_-]*|"") echo "!! mods.server.json 含非法 mod id: $mid"; exit 1 ;;
+  esac
+  [ -d "mods/$mid" ] || { echo "!! mod 目录不存在: mods/$mid"; exit 1; }
+  echo "==> scp mod: $mid"
+  scp -q -r "mods/$mid" "$SERVER:/root/jootm2/mods/"
+done
 scp -q mods/mods.server.json "$SERVER:/root/jootm2/mods/mods.json"
 scp -q docker-compose.yml "$SERVER:/root/jootm2/docker-compose.yml"
 ssh "$SERVER" "cd /root/jootm2 && docker compose up -d"
