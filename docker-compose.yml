@@ -10,6 +10,10 @@ services:
       JOOTM2_HOST: 0.0.0.0
     volumes:
       - ./data:/app/data
+      # mod 不进镜像：deploy_image.sh 用 scp 上传 mods/，这里挂进容器。
+      # 服务器上的 mods/mods.json 来自仓库 mods/mods.server.json（只启用 monster-siege），
+      # 本地 mods.json 里的 chenchen/chenchen5 不上传；改 mod 配置后 scp 并重启容器即可。
+      - ./mods:/app/mods
       # 传奇客户端资源目录：把 1.80 客户端的 Data/Map/Wav/resources.json
       # 放到该目录，或直接把挂载源改成你本机的资源路径。
       - ./resources:/app/resources

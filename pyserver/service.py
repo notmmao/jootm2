@@ -32,6 +32,7 @@ from .util import RED_NAME_PK_POINT, U_DRESS, U_WEAPON
 from .version import load_version
 from .weapon_upgrade import BODYLUCKUNIT
 from . import weekend, holiday, auth_token
+from .mod_logic import ModLogic
 from .world import (BAG_SIZE, GameWorld, Monster, Player, SIGHT_RANGE, direction_toward,
                     encode, normalize_exp, now_ms)
 from .world_extra import (BODY_LEATHERY, BUTCH_INTERVAL_MS, BUTCH_WEAR_MAX,
@@ -125,6 +126,10 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         # AI Bot 玩家（活跃气氛的假人，§4）：gamedata/bots.json 配置，不落库。
         # 生成时机在 __main__.py（world/notice 等就绪后调 bots.rebuild()）。
         self.bots = BotManager(self, PROJECT_ROOT / "gamedata" / "bots.json")
+        # mod 逻辑钩子（一次性通用入口）：mod.json 声明 logic 的 mod 在此加载，
+        # 活动逻辑全在 mod 目录；没有声明的 mod 零行为变化。加载异常已被内部吞掉。
+        self.mod_logic = ModLogic()
+        self.mod_logic.load(config.mods, self)
         # 周末双倍活动：初始状态即进程启动时的状态（停机期间翻转不补广播）。
         self.weekend_active = weekend.is_active(config)
         # 法定节假日双倍经验：同上，独立跟踪状态翻转。
@@ -1150,6 +1155,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                 return
             w.send_system(p, "用法: @机器人 list | @机器人 reload | @机器人 名字 台词")
             return
+        # mod 自带命令（如 @攻城）：在核心「未知命令」兜底前给 mod 一次机会。
+        if self.mod_logic.on_gm(p, args):
+            return
         w.send_system(p, "未知命令。" + self._GM_HELP)
 
     def _logout(self, session: Any, msg: dict) -> None:
@@ -1301,6 +1309,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
 
     def tick(self) -> None:
         now = now_ms()
+        # mod 逻辑先于 world.tick：活动怪的 target_id 在本拍 AI 之前就位，
+        # 避免「先被 AI 清成 -1、下一拍才重新锁定」造成的打守卫抖动。
+        self.mod_logic.on_tick(now)
         self.world.tick(now)
         # 玩家攻击魔法 RM_DELAYMAGIC 弹道队列结算（Magic.pas:292/414/443 →
         # ObjBase.pas:4565-4581，§232 留案①）：结算体在 CombatHandlers，

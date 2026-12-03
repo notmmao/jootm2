@@ -662,4 +662,26 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **新增按图刷怪速度倍率（未提交）**：`config/server.properties` 新键 `world.spawnSpeedRates`（JSON 对象，默认 `{}`=全部 1 倍；键不区分大小写，上限 20、坏项忽略，0/负拒绝）。用户拍板 **>1 = 刷得更快**（ZenTime÷倍率，换算后下限 1 秒），且与既有 `world.spawnRates`（数量/密度）互不影响。`pyserver/config.py` 把 JSON 倍率解析抽成公共 `_json_rates(prop, minimum)`，`_spawn_rates()` 与 `_spawn_speed_rates()` 共用；`pyserver/world.py:1655-1711` 在 `spawn_monsters` 的 `iv = entry.interval_min * 60_000` 处单点注入，`speed==1` 时不进入任何分支、old 表达式逐字等价，`interval<=0` 的 0 哨兵不参与运算。因 `_respawn_dead`（`:2964`）继承 `respawn_interval_ms`，一处覆盖首刷、死后补怪、休眠图重进；没有加在 `world_extra.py:995` 或 `_spawn_monster`，避免波及 GM/脚本怪的 15 秒兜底与 -1 哨兵。
 - **原版依据**：火炬 `LocalDB.pas:329` ZenTime×60×1000、`UsrEngn.pas:2233-2278` 补怪只认 `GetZenTime`，本服「刷新速度」唯一落点即 `respawn_interval_ms`。原版只有全局在线加速 `Config.ini Server/ZenFastStep`（`svMain.pas:483-484`，>30 分钟间隔不加速），**没有**按地图速度倍率——本键是本服自定义运维项，不宣称保真。
 - **回归**：`test_spawn_rate` 22/0（新增 9 项：默认空字典、JSON 解析/小写/坏值、倍率 2 间隔减半、0.5 放慢、0 哨兵不被改写、其他图完全不变）、`test_pyserver` 149/0、`test_woma_floor1` 51/0、`test_rare_mob` 27/0、`test_tick_systems` 190/1（唯一失败仍是既有 MonItems 尾随空格坑 §23）。
-- **注意**：本轮 4 个新改动文件（MonGen.txt、docs/RARE_MOB_SYSTEM.md、config/server.properties、pyserver/config.py、pyserver/world.py、scripts/test_spawn_rate.py）**未提交、未部署**，等用户确认后再走提交+部署。
+- **注意**：本节所列改动已在 §251 提交并部署，以下「未提交、未部署」描述仅为当时的状态快照。
+
+## §251 提交与部署：ZenTime 还原 + 按图刷新速度倍率（2026-12-04）
+
+- **提交**：`035bd8f [调整] 0系精英ZenTime还原与按图刷怪速度倍率`，7 文件（上节所列 6 个文件 + 本交接文档）/ +180 -75；`mods/mods.json` 按用户要求**保留本地未提交**，`git diff --check` 通过。
+- **部署**：`scripts/deploy_image.sh` 一次成功，`035bd8f` + `latest` 双标签推 ACR，阿里云 pull/tag/compose up -d 完成。脚本警告「工作区有未提交改动」仅来自保留的 `mods/mods.json`；Dockerfile 只 COPY `gamedata/`、`pyserver/`、`frontend/`、`config/`，mods 不进镜像，版本与内容一致。
+- **验证**：线上 `/api/version`=`035bd8f`（builtAt `2026-12-04T03:34:09`），`/api/status` 200；`docker exec jootm2 grep -c ' 120$' /app/gamedata/Mir200/Envir/MonGen.txt` 返回 0，确认线上已无 120 分钟精英条目。
+- **注意**：本节在提交完成后追加且未再提交，以保持 HEAD 与线上 version 一致。
+
+## §252 怪物攻城 mod（本地实现，未提交/未部署，等用户点头）
+
+- **用户需求**：周末下午固定时间大量怪涌入比奇城攻击玩家与弓箭守卫；最高沃玛级（含沃玛教主）、分批出现；配置放 mod 目录 TXT（带足注释）；GM 命令触发测试；**不提交当前分支，本地跑完点头再提交**。
+- **一次性核心改造（只此一次，之后只改 TXT）**：
+  - 新增 `pyserver/mod_logic.py`：`ModLogic.load(mods, service)` 读 `mod.json` 的 `"logic"` 字段动态 import，统一调 `setup(service)`、`on_tick(now)`、`on_gm(p,args)->bool`、`on_shutdown()`；任一 mod 抛异常只打印不停服；logic 路径越界拒绝；**Python 3.10 坑**：动态加载必须先 `sys.modules[spec.name]=module` 再 `exec_module`，否则 slots dataclass 装饰时按 `__module__` 反查 sys.modules 会 AttributeError。
+  - `service.py:__init__` 在 BotManager 后构造 `self.mod_logic` 并 load；`tick()` 在 `world.tick(now)` **之前**调 `on_tick`（活动怪 target_id 先于 AI 就位，避免打守卫抖动）；`_gm_command_impl` 在「未知命令」兜底前调 `on_gm`，True 即消费。
+  - **部署链路（用户 2026-12-04 拍板改为 scp + 挂载，mod 不进镜像）**：`Dockerfile` 只 `mkdir -p /app/mods`，`.dockerignore` 排除 `mods/`；`docker-compose.yml` 给 jootm2 加 `./mods:/app/mods`；`scripts/deploy_image.sh` 在 scp compose 前用 `scp -r mods/monster-siege` 上传 mod 目录，再把新增的 `mods/mods.server.json` 传成服务器上的 `mods/mods.json`（只启用 monster-siege）。本地 `mods/mods.json`（chenchen/chenchen5）不上传、不提交，用户此前「mods 保留本地」约定继续有效；改 mod 配置走 scp + 重启容器，不用重建镜像。
+- **活动 mod `mods/monster-siege/`**：`mod.json`（`"logic": "logic/siege.py"`）、`logic/siege.py`、`config/schedule.txt`、`config/waves.txt`（两 TXT 均带大段中文注释说明每项格式/取值/常用坐标/踩坑）。
+- **机制**：状态机 idle/running + GM `forced`/`suppress`；周末窗口用服务器本地时间（同 `weekend.py`，支持跨午夜）；批次延迟相对活动开始，按 `maxAlive` 上限顺延，刷怪走 `_spawn_monster(..., respawn_interval_ms=-1, allow_elite=False)` + `broadcast_entity_add`，`no_respawn=True` 死不重生；结束用 `remove_actor` 清场（清场怪不掉落，玩家打死的照常掉）。
+- **守卫攻击（无需改战斗核心）**：每 500ms 扫一次城内 `race in GUARD_RACES` 实体（2s 刷新缓存），给攻城怪设 `target_id=最近守卫`；`_acquire_target:4139-4144` 优先沿用缓存目标，`_monster_ai:3143-3226` 对 `Monster` 目标走通用近战结算，守卫打 race≥80 怪原本就支持。玩家比守卫更近时保留玩家仇恨；守卫死瞬即清悬空 target_id。沃玛教主 race=92 走 `_cow_king_ai`，其 target 取自 `m.target_id`，同一机制生效。
+- **GM 命令**：`@攻城 start | stop | status | reload`（GM 权限由核心入口保证；reload 热读 TXT）；stop 置 `suppress` 防同窗口内被 tick 重新开启。
+- **回归**：新增 `scripts/test_mod_siege.py` 45/0（加载器异常隔离/路径越界、配置解析与坏值容错、周末/跨午夜窗口、批次与上限、守卫锁定与死亡清 target、清场、GM 全命令、真实 mod 端到端）；`test_pyserver` 149/0、`test_tick_systems` 190/1（既有坑）、`test_all_messages` 115/3 既有基线 + 魔法 PvP 40/0 + Bot 10/0 + 守卫 8/0；`git diff --check` 通过。
+- **起服冒烟**：本地 3.10 用 `--mods <临时根>` 启用攻城 mod 启动成功，日志见 `[mods] monster-siege: logic 已加载`、`[siege] 配置已读取`；**本地 mods.json 未改**（chenchen/chenchen5 保留本地），临时根已删。
+- **状态（2026-12-04 更新）**：用户点头「其他改动提交」——除 `mods/mods.json` 保留本地外，其余改动已提交；部署方式改为上述 scp + compose 挂载，mod 不进镜像。本节在提交后追加细节时不再重复提交，以保持 HEAD 与线上 version 一致。

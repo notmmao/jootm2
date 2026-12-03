@@ -1,0 +1,9 @@
+{
+  "id": "monster-siege",
+  "name": "怪物攻城",
+  "version": "0.1.0",
+  "logic": "logic/siege.py",
+  "images": {},
+  "npcs": {},
+  "monsters": {}
+}

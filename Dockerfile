@@ -14,8 +14,12 @@ COPY pyserver/ /app/pyserver/
 COPY frontend/ /app/frontend/
 COPY config/ /app/config/
 
+# mod 不进镜像：由 scripts/deploy_image.sh 用 scp 把 mods/ 传到服务器，
+# docker-compose.yml 再把宿主 ./mods 挂到 /app/mods；启用清单在服务器上叫 mods.json
+# （来源仓库 mods/mods.server.json），因此本地 mods/mods.json 里启用的
+# chenchen / chenchen5 等测试 mod 不会误上线，改 mod 也不用重建镜像。
 # data/ 放 SQLite，resources/ 由卷挂载（客户端素材不随镜像分发）
-RUN mkdir -p /app/data /app/resources
+RUN mkdir -p /app/data /app/resources /app/mods
 
 EXPOSE 8080
 

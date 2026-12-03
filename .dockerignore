@@ -18,3 +18,5 @@ gamedata/Mir200/Map
 *.db
 *.log
 scripts
+# mod 由 scp 单独上传 + compose 挂载，不进镜像 build context
+mods

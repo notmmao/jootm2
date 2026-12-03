@@ -3,7 +3,8 @@
 # 数据改动随镜像生效；data/resources 为宿主卷，不动）
 # 用法：bash scripts/deploy_image.sh
 # 流程：gen_version → docker build（短hash+latest 双标签）→ push ACR
-#       → 阿里云 pull/tag jootm2:python → scp compose → compose up -d → 验证 /api/version + /api/status
+#       → 阿里云 pull/tag jootm2:python → scp mods/（独立上传，不进镜像）
+#       → scp compose（含 ./mods 挂载）→ compose up -d → 验证 /api/version + /api/status
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -32,6 +33,12 @@ fi
 # 3. 同步 compose（gamedata 已不挂载，防宿主 compose 漂移）→ pull → tag → 重启容器
 ssh "$SERVER" "docker pull $ACR:$HASH \
   && docker tag $ACR:$HASH jootm2:python"
+
+# 3a. mod 独立于镜像：只上传 server 启用清单声明的 mod 目录，再把它改名为服务器上的 mods.json。
+#     本地 mods/mods.json（chenchen/chenchen5 等测试开关）绝不上传。
+ssh "$SERVER" "mkdir -p /root/jootm2/mods"
+scp -q -r mods/monster-siege "$SERVER:/root/jootm2/mods/"
+scp -q mods/mods.server.json "$SERVER:/root/jootm2/mods/mods.json"
 scp -q docker-compose.yml "$SERVER:/root/jootm2/docker-compose.yml"
 ssh "$SERVER" "cd /root/jootm2 && docker compose up -d"
 
