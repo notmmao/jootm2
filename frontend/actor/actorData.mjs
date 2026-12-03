@@ -298,8 +298,10 @@ export function raceByPM(raceImg) {
     return name ? MA[name] : null;
 }
 
-/** NPC（race=50）动作表：按 appr 选 MA50/51/52。 */
+/** NPC（race=50）动作表：按 appr 选 MA50/51/52；mod 外观带 stand 段时只换站立段（表演循环）。 */
 export function npcAction(appr) {
+    const look = modLooks()?.npcs?.[appr];
+    if (look?.stand) return { ...MA.MA50, stand: { ...MA.MA50.stand, ...look.stand } };
     if (appr === 23) return MA.MA51;
     if (appr === 24 || appr === 25) return MA.MA52;
     return MA.MA50;
@@ -373,6 +375,11 @@ const NPC_PLACEHOLDER_APPR = new Set([
     24, 25, 26, 28, 33, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47,
     51, 52, 53, 54, 55, 56, 57, 58, 59, 60,
 ]);
+
+/** NPC 图库 key：mod 外观用它的 lib，否则是原版 npc 库。 */
+export function getNpcImgLib(appr) {
+    return modLooks()?.npcs?.[appr]?.lib || 'npc';
+}
 
 /** GetNpcOffset：appr → NPC 帧偏移；占位图 appr 回退到默认外观（appr=0）。 */
 export function getNpcOffset(appr) {

@@ -152,7 +152,18 @@ class ModSet:
                             and isinstance(look.get("offset"), int)):
                         print(f"[mods] {m.id}: 外观表 {group}[{appr}] 需要 lib 与整数 offset，已忽略")
                         continue
-                    looks[group][str(int(appr))] = {"lib": look["lib"], "offset": look["offset"]}
+                    entry = {"lib": look["lib"], "offset": look["offset"]}
+                    # 表演型 NPC 自带站立段（帧数/帧间隔）：服务端不用，透传给前端 npcAction
+                    stand = look.get("stand")
+                    if isinstance(stand, dict):
+                        seg = {k: stand[k] for k in ("start", "frame", "skip", "ftime") if k in stand}
+                        valid = all(isinstance(v, int) and not isinstance(v, bool) and v >= 0
+                                    for v in seg.values())
+                        if valid and seg.get("frame", 0) > 0:
+                            entry["stand"] = seg
+                        else:
+                            print(f"[mods] {m.id}: 外观表 {group}[{appr}] 的 stand 需要 frame>0 且各项为非负整数，已忽略")
+                    looks[group][str(int(appr))] = entry
         return images, looks
 
     def map_entries(self) -> dict[str, str]:

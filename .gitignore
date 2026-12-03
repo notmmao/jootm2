@@ -44,3 +44,5 @@ apk/app/src/main/assets/
 # mod 内容包（数据与图集）暂不入库，只跟踪开关 mods/mods.json；
 # 示例 mod 用 scripts/make_sample_mod.mjs 生成
 mods/*/
+# 生图模型的原始出图存档（含人物照片衍生物，用户 2026-12-02 要求不入库）
+assets/

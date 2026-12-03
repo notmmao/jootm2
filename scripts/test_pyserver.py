@@ -683,7 +683,9 @@ def test_mods() -> None:
             "monsters": {"1000": {"lib": "mon_x", "offset": 0}, "坏": {"lib": 1}},
         }))
         write(a / "Data" / "mon.json", '{"image":"mon.png","frames":{}}')
-        write(b / "mod.json", json.dumps({"id": "b", "npcs": {"200": {"lib": "npc_x", "offset": 0}}}))
+        write(b / "mod.json", json.dumps({"id": "b", "npcs": {
+            "200": {"lib": "npc_x", "offset": 0, "stand": {"frame": 12, "ftime": 110}},
+            "201": {"lib": "npc_x", "offset": 0, "stand": {"frame": 0}}}}))
         write(a / "gamedata" / "Mir200" / "Envir" / "MonGen.txt", "0 310 310 雪狼A 3 2\n")
         write(b / "gamedata" / "Mir200" / "Envir" / "MonGen.txt", "0 320 320 雪狼B 3 2\n")
         write(b / "gamedata" / "Mir200" / "Envir" / "MapInfo.txt",
@@ -737,7 +739,9 @@ def test_mods() -> None:
               str(idx["images"].get("items")))
         check("外观表并入索引（坏条目丢弃）",
               idx["looks"] == {"monsters": {"1000": {"lib": "mon_x", "offset": 0}},
-                               "npcs": {"200": {"lib": "npc_x", "offset": 0}}})
+                               "npcs": {"200": {"lib": "npc_x", "offset": 0,
+                                                "stand": {"frame": 12, "ftime": 110}},
+                                        "201": {"lib": "npc_x", "offset": 0}}})
         check("mod 地图并入索引", idx["maps"]["zz"].startswith("mods/b/gamedata/Mir200/Map/ZZ.map?v=")
               and idx["maps"]["0"] == "Map/0.map")
         write(a / "Data" / "mon.json", '{"image":"mon.png","frames":{"0":[0,0,1,1,0,0]}}')

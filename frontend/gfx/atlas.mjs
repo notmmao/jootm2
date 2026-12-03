@@ -39,15 +39,33 @@ export class AtlasLib {
                 throw new Error('帧表缺少合法的 image 文件名');
             }
             const frames = data.frames || {};
-            let max = -1;
-            for (const k of Object.keys(frames)) max = Math.max(max, Number(k));
-            this.frames = frames;
-            this.imageCount = this.from + max + 1;
             // PNG 与帧表同目录，并带上帧表 URL 的版本参数（?v=）：PNG 是一年
             // immutable 缓存，mod 换图后靠它换 URL 才不会读到旧图。
             const dir = this.jsonUrl.slice(0, this.jsonUrl.lastIndexOf('/'));
             const queryAt = this.jsonUrl.lastIndexOf('?');
-            this.imageUrl = `${dir}/${name}${queryAt > dir.length ? this.jsonUrl.slice(queryAt) : ''}`;
+            const query = queryAt > dir.length ? this.jsonUrl.slice(queryAt) : '';
+            // 人工修正值（tools/mod_frame_editor.html 生成）：Data/<库名>.fixes.json，
+            // {"version":1,lib,count,frames:{"帧号":[dx,dy]}}，把差值加到帧的 px/py。
+            // 帧表本身保持打包基线，重打包不丢修正；?v= 指纹覆盖 Data/ 全目录，
+            // 改修正值即换 URL，不会读到浏览器缓存里的旧文件。
+            try {
+                const jsonName = this.jsonUrl.slice(dir.length + 1).split('?')[0];   // npc_xxx.json
+                const fr = await fetch(`${dir}/${jsonName.replace(/\.json$/i, '')}.fixes.json${query}`);
+                if (fr.ok) {
+                    const fx = await fr.json();
+                    if (fx && fx.version === 1) {
+                        for (const [k, d] of Object.entries(fx.frames || {})) {
+                            const f = frames[k];
+                            if (f && Array.isArray(d)) { f[4] += d[0] || 0; f[5] += d[1] || 0; }
+                        }
+                    }
+                }
+            } catch { /* 无修正值或格式不对：按打包基线显示 */ }
+            let max = -1;
+            for (const k of Object.keys(frames)) max = Math.max(max, Number(k));
+            this.frames = frames;
+            this.imageCount = this.from + max + 1;
+            this.imageUrl = `${dir}/${name}${query}`;
             this.indexLoaded = true;
         })();
         this._indexLoading.catch(() => { this._indexLoading = null; });

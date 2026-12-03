@@ -462,7 +462,7 @@ export class PlayScene extends Scene {
             const segs = e.type === 'npc' ? A.npcAction(e.appr) : A.raceByPM(e.raceImg);
             if (!segs) continue;
             const offset = e.type === 'npc' ? A.getNpcOffset(e.appr) : A.getMonOffset(e.appr);
-            const lib = e.type === 'npc' ? 'npc' : A.getMonImgLib(e.appr);
+            const lib = e.type === 'npc' ? A.getNpcImgLib(e.appr) : A.getMonImgLib(e.appr);
             for (const key of ['stand', 'walk']) {
                 const seg = segs[key] || segs.stand;
                 if (!seg) continue;

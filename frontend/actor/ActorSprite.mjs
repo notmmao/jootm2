@@ -60,7 +60,7 @@ export class ActorSprite {
             ? deathSeg.start
             : dieSeg.start + (e.dir || 0) * (dieSeg.frame + dieSeg.skip) + (dieSeg.frame - 1);
         const offset = e.type === 'npc' ? A.getNpcOffset(e.appr) : A.getMonOffset(e.appr);
-        const lib = e.type === 'npc' ? 'npc' : A.getMonImgLib(e.appr);
+        const lib = e.type === 'npc' ? A.getNpcImgLib(e.appr) : A.getMonImgLib(e.appr);
         this._texture(lib, offset + cf);
     }
 
@@ -112,7 +112,7 @@ export class ActorSprite {
                 ? deathSeg.start
                 : dieSeg.start + dir * (dieSeg.frame + dieSeg.skip) + (dieSeg.frame - 1);
             const offset = e.type === 'npc' ? A.getNpcOffset(e.appr) : A.getMonOffset(e.appr);
-            const lib = e.type === 'npc' ? 'npc' : A.getMonImgLib(e.appr);
+            const lib = e.type === 'npc' ? A.getNpcImgLib(e.appr) : A.getMonImgLib(e.appr);
             return [{ lib, index: offset + cf }];
         }
 
@@ -180,7 +180,7 @@ export class ActorSprite {
 
         // 怪物/NPC：单层，外观 offset + cf
         const offset = e.type === 'npc' ? A.getNpcOffset(e.appr) : A.getMonOffset(e.appr);
-        const lib = e.type === 'npc' ? 'npc' : A.getMonImgLib(e.appr);
+        const lib = e.type === 'npc' ? A.getNpcImgLib(e.appr) : A.getMonImgLib(e.appr);
         const layers = [{ lib, index: offset + cf }];
 
         // 稻草人（RaceImg 18 → 客户端 THuSuABi）死亡动画期间在身体**之上**叠死亡火焰：

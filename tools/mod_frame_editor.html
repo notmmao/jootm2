@@ -1,0 +1,103 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Mod 帧锚点管理器</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#18191e;color:#d8d8de;font:14px/1.5 system-ui,sans-serif}
+header{padding:12px 16px;background:#22242b;border-bottom:1px solid #383a43}h1{font-size:18px;margin:0 0 4px;color:#f2d486}.hint{color:#999;font-size:12px}
+button,select,input{background:#33353e;color:#eee;border:1px solid #555864;border-radius:4px;padding:5px 9px}button{cursor:pointer}button:hover{background:#454854}button:disabled{opacity:.45;cursor:not-allowed}button.primary{background:#756126;border-color:#aa913e}button.danger{color:#ffadad}
+#openbar,#bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 16px}#openbar{background:#202127}#layout{display:flex;gap:12px;padding:0 16px;flex-wrap:wrap}
+#stage{position:relative;border:1px solid #3b3d45}canvas{display:block;image-rendering:pixelated}#cv{cursor:grab;touch-action:none}#cv.drag{cursor:grabbing}
+#panel{width:270px;background:#22242b;border:1px solid #383a43;padding:12px}#panel h2{font-size:15px;margin:0 0 10px}.row{display:flex;gap:8px;align-items:center;margin:8px 0}.row input[type=number]{width:70px}#now{font:16px monospace;color:#ffd76e}#status{color:#9fb8ff;min-height:42px;white-space:pre-wrap}
+#help{font-size:12px;color:#aaa;border-top:1px solid #3b3d45;margin-top:12px;padding-top:8px}code{color:#d8c58d;word-break:break-all}
+#film{margin:12px 16px 20px;max-height:430px;overflow:auto;border:1px solid #383a43;background:#202127}#segments{position:sticky;top:0;left:0;z-index:2;display:flex;gap:6px;padding:8px;background:#292b32;border-bottom:1px solid #3b3d45;width:max-content;min-width:100%}#segments button.active{background:#756126;border-color:#d0ae4f;color:#fff}
+#savebar{padding:10px 16px;background:#22242b;display:flex;gap:8px;align-items:center;flex-wrap:wrap}
+</style>
+</head><body>
+<header><h1>Mod 帧锚点管理器</h1><div class="hint">人工调整保存为修正值（Data/&lt;库名&gt;.fixes.json），图集 JSON 保持打包基线不动，重新打包不丢调整。请用 Chrome / Edge 打开。</div></header>
+<div id="openbar"><button class="primary" id="open">打开 mod 目录</button><button id="resume" hidden></button><label>NPC <select id="actor" disabled></select></label><button id="reload" disabled>重新读取</button><span id="path" class="hint">选择 mods/&lt;id&gt;，需要允许读写；会记住上次打开的目录</span></div>
+<div id="bar"><button id="pp" disabled>暂停</button><button id="prev" disabled>◀ 上一帧 [</button><button id="next" disabled>下一帧 ] ▶</button>
+速度 <select id="speed"><option>80</option><option selected>110</option><option>160</option><option>240</option></select>
+缩放 <select id="zoom"><option>1</option><option>2</option><option selected>3</option><option>4</option></select>
+背景 <select id="bg"><option value="dark">深色</option><option value="grass" selected>草地</option><option value="sand">沙地</option><option value="white">白底</option><option value="checker">棋盘</option></select>
+<label><input type="checkbox" id="ghost" checked> 前后帧残影</label><label><input type="checkbox" id="guide" checked> 参考线</label></div>
+<div id="layout"><div id="stage"><canvas id="cv" width="720" height="520"></canvas></div><aside id="panel">
+<h2 id="now">尚未打开 mod</h2><div class="row">水平 dx <input id="dx" type="number" step="1" value="0" disabled> 垂直 dy <input id="dy" type="number" step="1" value="0" disabled></div>
+<div class="row"><button id="resetOne" disabled>撤销本帧调整</button><button id="copyAction" disabled>应用到整个动作</button></div>
+<div id="status"></div><div id="help">拖动画面，或用方向键微调；Shift + 方向键每次 5 像素。<br>[ / ]：上一帧 / 下一帧。正 dx 向右，正 dy 向下。<br>下方按钮只播放一个动作段；点格子暂停并选帧。</div>
+</aside></div>
+<div id="savebar"><button class="primary" id="saveFixes" disabled>保存修正值</button><button class="danger" id="resetAll" disabled>撤销全部未保存调整</button><span class="hint">调整只存 <code>Data/&lt;库名&gt;.fixes.json</code>（相对打包基线的差值，自动同步重复动作与 8 方向）；打开 mod 自动加载，游戏端加载图集时自动应用。图集 JSON 保持打包基线不动，重新打包不影响修正值。</span></div>
+<div id="film"><div id="segments"></div><canvas id="strip"></canvas></div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id),cv=$('cv'),ctx=cv.getContext('2d'),strip=$('strip'),sx=strip.getContext('2d');
+const CELL_X=24,FOOT_Y=26,AX=360,AY=390;
+ctx.imageSmoothingEnabled=false;sx.imageSmoothingEnabled=false;
+let root=null,pack=null,actor=null,atlas=null,atlasImg=null,imageUrl='',F=[],ACTIONS=[],LOOP_N=0,atlasPath='';
+let offsets={},cur=0,playing=false,last=0,drag=null,stripDirty=true,segStart=0,segEnd=0,segment='',ready=false;
+let fixesPath='',libName='',savedSnap='{}';
+const libOf=()=>atlasPath.replace(/^Data\//,'').replace(/\.json$/,'');
+// 修正值 = 相对打包基线的差值，按图集绝对帧号存（8 个方向全部展开），图集 JSON 永远保持打包基线。
+function fixesDoc(){const frames={};for(let d=0;d<8;d++)for(let i=0;i<LOOP_N;i++){const o=offsets[F[i].key];if(o)frames[String((actor.offset||0)+d*LOOP_N+i)]=[o.dx,o.dy]}return {version:1,lib:libName,count:LOOP_N,frames}}
+async function applyFixesDoc(doc){if(doc.version!==1||doc.lib!==libName)throw new Error('修正值文件版本或库名不匹配');if(doc.count!==LOOP_N)throw new Error(`修正值帧数 ${doc.count} ≠ 当前 ${LOOP_N}（loop 顺序变过），拒绝应用——清空后请重新微调`);const rev={};for(let i=0;i<LOOP_N;i++)rev[(actor.offset||0)+i]=F[i].key;const next={};let n=0;for(const[idx,dxy]of Object.entries(doc.frames||{})){const at=rev[Number(idx)];if(!at)continue;const[dx,dy]=dxy||[];if(!Number.isInteger(dx)||!Number.isInteger(dy)||(!dx&&!dy))continue;next[at]={dx,dy};n++}offsets=next;stripDirty=true;updateStatus();return n}
+async function writeFixes(){const h=await fileHandle(fixesPath,true),w=await h.createWritable();await w.write(JSON.stringify(fixesDoc(),null,2)+'\n');await w.close();savedSnap=JSON.stringify(offsets);updateStatus()}
+function current(){return F[cur]}
+function offset(key){return offsets[key]||{dx:0,dy:0}}
+function dirty(){return ready&&JSON.stringify(offsets)!==savedSnap}
+function pause(){playing=false;$('pp').textContent='播放'}
+async function fileHandle(path,create=false){let dir=root;const parts=path.split('/');for(const part of parts.slice(0,-1))dir=await dir.getDirectoryHandle(part);return dir.getFileHandle(parts.at(-1),{create})}
+async function readText(path){const h=await fileHandle(path);return (await h.getFile()).text()}
+async function readJSON(path){const text=await readText(path);try{return JSON.parse(text)}catch(e){throw new Error(path+' 不是合法 JSON：'+e.message)}}
+function expandLoop(a){const counts=new Map();for(const s of pack.sheets||[])if(s.prefix===a.name)for(const r of s.rows||[]){if(counts.has(r.action)&&counts.get(r.action)!==r.cols)throw new Error('动作 '+r.action+' 在不同整图里的列数不一致');counts.set(r.action,r.cols)}
+  const keys=[],info=[];for(const part of a.loop||[]){const m=/^(\w+)(?:\*(\d+))?$/.exec(part);if(!m)throw new Error('loop 写法不对：'+part);const n=counts.get(m[1]);if(!n)throw new Error('pack.sheets 找不到动作 '+m[1]+' 的列数');if(!info.some(x=>x.name===m[1]))info.push({name:m[1],n});for(let k=0;k<(Number(m[2])||1);k++)for(let i=0;i<n;i++)keys.push(m[1]+'#'+i)}return {keys,info}}
+async function loadActor(){if(!root||!pack)return;ready=false;pause();const name=$('actor').value;actor=pack.actors.find(a=>a.kind==='npc'&&a.name===name);if(!actor)throw new Error('找不到 NPC '+name);
+  const lib=actor.lib||'npc_'+actor.name;atlasPath='Data/'+lib+'.json';atlas=await readJSON(atlasPath);const mod=await readJSON('mod.json'),stand=mod.npcs?.[actor.appr]?.stand;if(!stand?.frame)throw new Error('mod.json 缺少 npcs['+actor.appr+'].stand.frame');LOOP_N=stand.frame;
+  const expanded=expandLoop(actor);if(expanded.keys.length!==LOOP_N)throw new Error('loop 展开为 '+expanded.keys.length+' 帧，但 mod.json 声明 '+LOOP_N+' 帧');ACTIONS=expanded.info;
+  F=expanded.keys.map((key,i)=>{const e=atlas.frames[String((actor.offset||0)+i)];if(!e)throw new Error('图集缺帧 '+i);return {key,x:e[0],y:e[1],w:e[2],h:e[3],px:e[4],py:e[5]}});
+  const blob=await (await fileHandle('Data/'+lib+'.png')).getFile();if(imageUrl)URL.revokeObjectURL(imageUrl);imageUrl=URL.createObjectURL(blob);const im=new Image();im.src=imageUrl;await im.decode();atlasImg=im;
+  offsets={};libName=libOf();fixesPath='Data/'+libName+'.fixes.json';cur=0;segStart=0;segEnd=LOOP_N;segment='';ready=true;$('path').textContent=pack.id+' / '+atlasPath;makeSegments();for(const id of ['pp','prev','next','dx','dy','resetOne','copyAction','saveFixes','resetAll','reload'])$(id).disabled=false;playing=true;$('pp').textContent='暂停';stripDirty=true;updateStatus();
+  statusNote='';
+  try{const n=await applyFixesDoc(await readJSON(fixesPath));if(n)statusNote=pack.id+'：已自动加载修正值 '+n+' 条'}catch(e){if(e.name!=='NotFoundError'){statusNote='修正值未加载：'+e.message}}
+  savedSnap=JSON.stringify(offsets);updateStatus()}
+// ---- 记住上次打开的目录：句柄存 IndexedDB，重开页面静默续用（权限仍在时）
+// 或显示「继续上次」按钮（点一下授权）。「打开」对话框用 id 让浏览器默认定位上次目录。
+const IDB_NAME='mir2-frame-editor';
+function idb(){return new Promise((res,rej)=>{const r=indexedDB.open(IDB_NAME,1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)})}
+async function idbSet(k,v){const db=await idb();return new Promise((res,rej)=>{const t=db.transaction('kv','readwrite');t.objectStore('kv').put(v,k);t.oncomplete=res;t.onerror=()=>rej(t.error)})}
+async function idbGet(k){const db=await idb();return new Promise((res,rej)=>{const t=db.transaction('kv','readonly');const q=t.objectStore('kv').get(k);q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error)})}
+async function loadMod(dir){root=dir;pack=await readJSON('pack.json');const actors=(pack.actors||[]).filter(a=>a.kind==='npc');if(!actors.length)throw new Error('pack.json 没有 NPC actor');$('actor').replaceChildren(...actors.map(a=>{const o=document.createElement('option');o.value=a.name;o.textContent=a.name+'（appr '+a.appr+'）';return o}));$('actor').disabled=false;lastDir=dir;idbSet('lastDir',dir).catch(()=>{});await loadActor()}
+let lastDir=null;
+async function openMod(){try{if(!window.showDirectoryPicker)throw new Error('当前浏览器不支持目录读写，请用最新版 Chrome / Edge');const opt={mode:'readwrite',id:IDB_NAME};if(lastDir)opt.startIn=lastDir;await loadMod(await window.showDirectoryPicker(opt))}catch(e){if(e.name!=='AbortError'){$('path').textContent=e.message;alert('打开失败：'+e.message)}}}
+async function tryResume(dir){const st=await dir.queryPermission({mode:'readwrite'});if(st!=='granted'){const b=$('resume');b.hidden=false;b.textContent='继续上次：'+(dir.name||'上次目录');b.onclick=async()=>{try{if(await dir.requestPermission({mode:'readwrite'})!=='granted')throw new Error('未授权读写');b.hidden=true;await loadMod(dir)}catch(e){$('path').textContent='上次目录不可用：'+e.message}};return false}await loadMod(dir);return true}
+async function resumeLast(){try{const dir=await idbGet('lastDir');if(dir)await tryResume(dir)}catch(e){/* IndexedDB 不可用就算了，不折腾 */}}
+function selectSegment(name,autoplay=true){if(!ready)return;segment=name;segStart=name?F.findIndex(f=>f.key===name+'#0'):0;const a=ACTIONS.find(x=>x.name===name);segEnd=name?segStart+a.n:LOOP_N;cur=segStart;playing=autoplay;$('pp').textContent=playing?'暂停':'播放';stripDirty=true;for(const b of $('segments').children)b.classList.toggle('active',b.dataset.action===name)}
+function makeSegments(){$('segments').replaceChildren();const all=document.createElement('button');all.textContent='全部循环 '+LOOP_N+' 帧';all.dataset.action='';all.className='active';all.onclick=()=>selectSegment('');$('segments').appendChild(all);for(const a of ACTIONS){const b=document.createElement('button');b.textContent=a.name+'（'+a.n+'帧）';b.dataset.action=a.name;b.onclick=()=>selectSegment(a.name);$('segments').appendChild(b)}}
+function changed(){stripDirty=true;updateStatus()}
+function setOffset(key,dx,dy){const next={...offsets};if(dx||dy)next[key]={dx,dy};else delete next[key];offsets=next;changed()}
+let statusNote='';
+function updateStatus(){if(!ready)return;const f=current(),o=offset(f.key);$('now').textContent='播放 '+cur+' / '+f.key;if(document.activeElement!==$('dx'))$('dx').value=o.dx;if(document.activeElement!==$('dy'))$('dy').value=o.dy;$('status').textContent=(statusNote?statusNote+'\n':'')+'本次会话已调整 '+Object.keys(offsets).length+' 个动作帧'+(dirty()?'\n有未保存修改':'\n与磁盘文件一致')}
+function background(){const c=ctx,w=cv.width,h=cv.height,b=$('bg').value;c.fillStyle=b==='grass'?'#405d35':b==='sand'?'#b8a888':b==='white'?'#fff':'#282a30';c.fillRect(0,0,w,h);if(b==='grass'||b==='sand'){c.fillStyle=b==='grass'?'#48673c':'#aa997b';for(let y=0;y<h;y+=16)for(let x=(y/16)%2?0:-16;x<w;x+=32)c.fillRect(x,y,16,16)}if(b==='checker')for(let y=0;y<h;y+=20)for(let x=0;x<w;x+=20){c.fillStyle=((x+y)/20)%2?'#292b31':'#353740';c.fillRect(x,y,20,20)}}
+function drawOne(i,alpha){const n=segEnd-segStart,j=segStart+((i-segStart)%n+n)%n,f=F[j],o=offset(f.key),z=Number($('zoom').value);ctx.globalAlpha=alpha;ctx.drawImage(atlasImg,f.x,f.y,f.w,f.h,AX+z*(-CELL_X+f.px+o.dx),AY+z*(-FOOT_Y+f.py+o.dy),f.w*z,f.h*z);ctx.globalAlpha=1}
+function guides(){if(!$('guide').checked)return;ctx.strokeStyle='rgba(255,75,75,.65)';ctx.beginPath();ctx.moveTo(AX,0);ctx.lineTo(AX,520);ctx.moveTo(0,AY);ctx.lineTo(720,AY);ctx.stroke();ctx.strokeStyle='#ffe06b';ctx.beginPath();ctx.moveTo(AX-10,AY);ctx.lineTo(AX+10,AY);ctx.moveTo(AX,AY-10);ctx.lineTo(AX,AY+10);ctx.stroke()}
+function drawStrip(){const cw=130,ch=145,max=Math.max(...ACTIONS.map(a=>a.n));strip.width=max*cw;strip.height=ACTIONS.length*ch;sx.clearRect(0,0,strip.width,strip.height);ACTIONS.forEach((a,r)=>{for(let i=0;i<a.n;i++){const key=a.name+'#'+i,gi=F.findIndex(f=>f.key===key),f=F[gi],o=offset(key),x=i*cw,y=r*ch,ax=x+65,ay=y+125;sx.fillStyle=f.key===current().key?'#494328':(r%2?'#25272d':'#202127');sx.fillRect(x,y,cw,ch);sx.drawImage(atlasImg,f.x,f.y,f.w,f.h,ax-CELL_X+f.px+o.dx,ay-FOOT_Y+f.py+o.dy,f.w,f.h);sx.strokeStyle='rgba(255,75,75,.45)';sx.beginPath();sx.moveTo(ax,y);sx.lineTo(ax,y+ch);sx.stroke();sx.fillStyle='#ddd';sx.font='11px monospace';sx.fillText(key+(offsets[key]?' ['+o.dx+','+o.dy+']':''),x+4,y+13)}});stripDirty=false}
+function tick(t){if(ready){if(playing&&t-last>=Number($('speed').value)){last=t;cur=cur+1>=segEnd?segStart:cur+1;stripDirty=true}background();if($('ghost').checked){drawOne(cur-1,.12);drawOne(cur+1,.12)}drawOne(cur,1);guides();updateStatus();if(stripDirty)drawStrip()}requestAnimationFrame(tick)}
+function nudge(dx,dy){pause();const f=current(),o=offset(f.key);setOffset(f.key,o.dx+dx,o.dy+dy)}
+$('open').onclick=openMod;$('actor').onchange=()=>loadActor().catch(e=>alert('读取失败：'+e.message));$('reload').onclick=()=>{if(!dirty()||confirm('放弃未保存调整并重新读取磁盘文件？'))loadActor().catch(e=>alert('读取失败：'+e.message))};
+$('pp').onclick=()=>{playing=!playing;$('pp').textContent=playing?'暂停':'播放'};
+$('prev').onclick=()=>{pause();cur=cur<=segStart?segEnd-1:cur-1;stripDirty=true};$('next').onclick=()=>{pause();cur=cur+1>=segEnd?segStart:cur+1;stripDirty=true};
+for(const id of ['dx','dy'])$(id).onchange=()=>{if(!ready)return;pause();setOffset(current().key,Math.round(Number($('dx').value)||0),Math.round(Number($('dy').value)||0))};
+$('resetOne').onclick=()=>{pause();setOffset(current().key,0,0)};
+$('copyAction').onclick=()=>{pause();const f=current(),o=offset(f.key),a=f.key.split('#')[0],next={...offsets};F.filter(x=>x.key.startsWith(a+'#')).forEach(x=>{if(o.dx||o.dy)next[x.key]={...o};else delete next[x.key]});offsets=next;changed()};
+$('resetAll').onclick=()=>{if(confirm('撤销全部未保存调整？')){offsets={};changed()}};
+cv.onpointerdown=e=>{if(!ready)return;pause();cv.setPointerCapture(e.pointerId);cv.classList.add('drag');drag={x:e.clientX,y:e.clientY,key:current().key,...offset(current().key),z:Number($('zoom').value)}};
+cv.onpointermove=e=>{if(!drag)return;setOffset(drag.key,drag.dx+Math.round((e.clientX-drag.x)/drag.z),drag.dy+Math.round((e.clientY-drag.y)/drag.z))};
+cv.onpointerup=cv.onpointercancel=()=>{drag=null;cv.classList.remove('drag')};
+window.onkeydown=e=>{if(!ready||/INPUT|SELECT|TEXTAREA/.test(e.target.tagName))return;if(e.key==='['){$('prev').click();e.preventDefault();return}if(e.key===']'){$('next').click();e.preventDefault();return}const d=e.shiftKey?5:1;if(e.key==='ArrowLeft')nudge(-d,0);else if(e.key==='ArrowRight')nudge(d,0);else if(e.key==='ArrowUp')nudge(0,-d);else if(e.key==='ArrowDown')nudge(0,d);else return;e.preventDefault()};
+strip.onclick=e=>{if(!ready)return;const r=strip.getBoundingClientRect(),x=(e.clientX-r.left)*strip.width/r.width,y=(e.clientY-r.top)*strip.height/r.height,row=Math.floor(y/145),col=Math.floor(x/130),a=ACTIONS[row];if(!a||col>=a.n)return;if(segment&&segment!==a.name)selectSegment(a.name,false);const gi=F.findIndex(f=>f.key===a.name+'#'+col);if(gi>=0){pause();cur=gi;stripDirty=true}};
+$('saveFixes').onclick=async()=>{if(!ready)return;const b=$('saveFixes');b.disabled=true;try{await writeFixes();statusNote='修正值已保存到 '+fixesPath+'（'+Object.keys(fixesDoc().frames).length+' 个帧号）'}catch(e){statusNote='保存失败：'+e.message}b.disabled=false;updateStatus()};
+window.onbeforeunload=e=>{if(dirty()){e.preventDefault();e.returnValue=''}};
+resumeLast();
+requestAnimationFrame(tick);
+</script>
+</body></html>
