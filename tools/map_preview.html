@@ -1,0 +1,209 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>地图预览（字符画 + 物件图集）</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#18191e;color:#d8d8de;font:14px/1.5 system-ui,sans-serif}
+header{padding:12px 16px;background:#22242b;border-bottom:1px solid #383a43}h1{font-size:18px;margin:0 0 4px;color:#f2d486}.hint{color:#999;font-size:12px}
+button,select,input{background:#33353e;color:#eee;border:1px solid #555864;border-radius:4px;padding:5px 9px}button{cursor:pointer}button:hover:not(:disabled){background:#454854}button:disabled{opacity:.45;cursor:not-allowed}button.primary{background:#756126;border-color:#aa913e}
+#bar{display:flex;gap:8px;align-items:center;flex-wrap:wrap;padding:10px 16px;background:#202127;border-bottom:1px solid #383a43}
+#layout{display:flex;gap:12px;padding:12px 16px;flex-wrap:wrap}#stage{position:relative;border:1px solid #3b3d45;background:#111218;overflow:hidden}canvas{display:block;touch-action:none}#cv{cursor:grab}#cv.drag{cursor:grabbing}
+#panel{width:280px;max-height:660px;overflow:auto;background:#22242b;border:1px solid #383a43;padding:12px}#panel h2{font-size:15px;margin:0 0 10px}#legend{display:grid;grid-template-columns:repeat(auto-fill,minmax(120px,1fr));gap:6px}.leg{display:flex;gap:6px;align-items:center;background:#2b2d34;border:1px solid #3b3d45;padding:4px 6px;border-radius:3px;font-size:12px}.leg canvas{width:28px;height:28px;image-rendering:auto;background:#191a20}.leg .ch{font:bold 13px monospace;color:#ffd76e}.leg .nm{color:#bbb;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#status{padding:8px 16px;background:#22242b;border-top:1px solid #383a43;color:#9fb8ff;min-height:36px;white-space:pre-wrap;font:12px/1.5 monospace}
+.tag{display:inline-block;padding:1px 5px;border-radius:3px;margin-right:4px;font-size:11px}.tag.spawn{background:#245b32;color:#b6f0c0}.tag.portal{background:#2b4a78;color:#c2dcff}.tag.npc{background:#6b5a1e;color:#ffe9a8}.tag.mon{background:#6b2b2b;color:#ffc0c0}
+</style>
+</head><body>
+<header><h1>地图预览（字符画 + 物件图集）</h1><div class="hint">打开 <code>data/map/&lt;名&gt;</code> 目录，读取 map.json 与 Data 图集。仅预览，不改动文件。请用 Chrome / Edge 打开。</div></header>
+<div id="bar">
+<button class="primary" id="open">打开地图目录</button><button id="resume" hidden></button><button id="reload" disabled>重新读取</button>
+<select id="view" disabled><option value="iso">等距视角</option><option value="flat">平面俯视</option></select>
+缩放 <select id="zoom"><option value="0.5">50%</option><option value="0.75">75%</option><option value="1" selected>100%</option><option value="1.5">150%</option><option value="2">200%</option><option value="3">300%</option></select>
+<button id="fit" disabled>适应窗口</button>
+<label><input type="checkbox" id="marks" checked> 标记点</label><label><input type="checkbox" id="gridlines"> 网格线</label>
+<span id="info" class="hint">未打开</span>
+</div>
+<div id="layout">
+<div id="stage"><canvas id="cv" width="900" height="620"></canvas></div>
+<aside id="panel"><h2>图例 / palette</h2><div id="legend"></div><h2 style="margin-top:14px">说明</h2><div class="hint" id="help">字符画每格一层：地板字符用色块，物件字符按图集帧贴图。<br>等距视角沿用本服 48×32 菱形、物件按格底对齐。<br>鼠标悬停显示坐标与字符；拖动平移，滚轮缩放。</div></aside>
+</div>
+<div id="status">点「打开地图目录」开始。目录需含 map.json 与 Data/&lt;目录名&gt;.png/.json。</div>
+<script>
+'use strict';
+const $=id=>document.getElementById(id), cv=$('cv'), ctx=cv.getContext('2d');
+const TW=48,TH=32,FLAT=28;
+let root=null,map=null,atlas=null,img=null,imgUrl='',view='iso',zoom=1,panX=0,panY=0,drag=null,hover=null,directMode=false;
+const IDB='mir2-map-preview';
+function idb(){return new Promise((res,rej)=>{const r=indexedDB.open(IDB,1);r.onupgradeneeded=()=>r.result.createObjectStore('kv');r.onsuccess=()=>res(r.result);r.onerror=()=>rej(r.error)})}
+async function idbSet(k,v){const db=await idb();return new Promise((res,rej)=>{const t=db.transaction('kv','readwrite');t.objectStore('kv').put(v,k);t.oncomplete=res;t.onerror=()=>rej(t.error)})}
+async function idbGet(k){const db=await idb();return new Promise((res,rej)=>{const t=db.transaction('kv','readonly');const q=t.objectStore('kv').get(k);q.onsuccess=()=>res(q.result);q.onerror=()=>rej(q.error)})}
+async function fileHandle(path,create=false){let dir=root;const parts=path.split('/');for(const p of parts.slice(0,-1))dir=await dir.getDirectoryHandle(p,{create});return dir.getFileHandle(parts.at(-1),{create})}
+async function readJSON(path){const h=await fileHandle(path);return JSON.parse(await (await h.getFile()).text())}
+// 字符→帧：优先图集 chars（由描述.md 生成）；否则按物件名关键词匹配；再否则 null（色块占位）
+const KEYWORDS={wall:['墙','壁'],window:['窗'],door:['门'],lamp:['灯','烛'],seat:['椅','座'],bench:['椅','座','凳'],box:['箱'],rack:['架'],floor:['地板','地毯','过道']};
+function frameOf(ch,def){
+  if(atlas.chars&&atlas.chars[ch]!=null)return atlas.chars[ch];
+  const nm=def&&def.tile||'';
+  for(const [k,words] of Object.entries(KEYWORDS)){
+    if(!words.some(w=>nm.includes(w)))continue;
+    for(const [id,name] of Object.entries(atlas.names||{}))if(words.some(w=>name.includes(w)))return Number(id);
+  }
+  return null;
+}
+function floorColor(ch,def){const nm=(def&&def.tile)||'';
+  if(nm.includes('地毯')||nm.includes('过道'))return '#6d3b3f';
+  if(nm.includes('地板'))return '#5c4630';
+  if(nm.includes('墙')||nm.includes('壁'))return '#3a3730';
+  let h=0;for(const c of ch+nm)h=(h*31+c.charCodeAt(0))|0;return `hsl(${Math.abs(h)%360} 22% 28%)`}
+async function loadDir(dir){
+  root=dir;map=await readJSON('map.json');
+  const name=dir.name, aj=await readJSON('Data/'+name+'.json');atlas=aj;
+  const blob=await (await fileHandle('Data/'+aj.image)).getFile();
+  if(imgUrl)URL.revokeObjectURL(imgUrl);imgUrl=URL.createObjectURL(blob);
+  const im=new Image();im.src=imgUrl;await im.decode();img=im;
+  // 逐格贴图模式：AI 整图切出来的 tile 每格都不同，不能用字符画表达。
+  directMode=!!(map.cells&&atlas.mode==='direct');
+  if(directMode)view='flat',$('view').value='flat';
+  $('info').textContent=`${name} ${map.width}x${map.height} · ${Object.keys(atlas.frames).length} 帧${directMode?' · 逐格贴图':''}`;
+  for(const id of ['reload','view','fit'])$(id).disabled=false;
+  $('status').textContent=`已读取 ${name}：字符 ${Object.keys(map.palette||{}).length} 种，物件帧 ${Object.keys(atlas.frames).length} 张。`;
+  await idbSet('lastDir',dir);renderLegend();fit();
+}
+function renderLegend(){
+  const pal=map.palette||{},box=$('legend');box.replaceChildren();
+  for(const [ch,def] of Object.entries(pal)){
+    const el=document.createElement('div');el.className='leg';
+    const mini=document.createElement('canvas');mini.width=28;mini.height=28;const mc=mini.getContext('2d');
+    const fid=frameOf(ch,def);
+    if(fid!=null&&atlas.frames[fid]){
+      const f=atlas.frames[fid],s=28/atlas.cell;
+      mc.drawImage(img,f[0],f[1],f[2],f[3],f[4]*s,f[5]*s,f[2]*s,f[3]*s);
+    }else{mc.fillStyle=floorColor(ch,def);mc.fillRect(0,0,28,28)}
+    const c=document.createElement('span');c.className='ch';c.textContent=ch;
+    const n=document.createElement('span');n.className='nm';n.textContent=(def.tile||'')+(fid!=null?'':'（色块）');n.title=n.textContent;
+    el.append(mini,c,n);box.appendChild(el);
+  }
+}
+function isoPos(x,y){return {px:panX+(x-y)*TW/2*zoom,py:panY+(x+y)*TH/2*zoom}}
+function flatPos(x,y){return {px:panX+x*FLAT*zoom,py:panY+y*FLAT*zoom}}
+function pos(x,y){return view==='iso'?isoPos(x,y):flatPos(x,y)}
+function drawTile(x,y,ch,def){
+  const {px,py}=pos(x,y),s=zoom;
+  if(directMode){
+    const id=map.cells?.[y]?.[x],f=id!=null&&atlas.frames[String(id)];
+    if(f){
+      const w=view==='iso'?TW:FLAT,h=view==='iso'?TH:FLAT;
+      const left=view==='iso'?px-TW/2*s:px;
+      ctx.drawImage(img,f[0],f[1],f[2],f[3],left,py,w*s,h*s);
+    }
+    if($('gridlines').checked){
+      ctx.strokeStyle='rgba(255,255,255,.18)';ctx.lineWidth=1;
+      if(view==='iso'){
+        ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(px+TW/2*s,py+TH/2*s);
+        ctx.lineTo(px,py+TH*s);ctx.lineTo(px-TW/2*s,py+TH/2*s);ctx.closePath();ctx.stroke();
+      }else ctx.strokeRect(px,py,FLAT*s,FLAT*s);
+    }
+    return;
+  }
+  ctx.lineWidth=1;
+  if(view==='iso'){
+    ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(px+TW/2*s,py+TH/2*s);ctx.lineTo(px,py+TH*s);ctx.lineTo(px-TW/2*s,py+TH/2*s);ctx.closePath();
+  }else ctx.fillRect(px,py,FLAT*s,FLAT*s);
+  ctx.fillStyle=floorColor(ch,def);ctx.fill();
+  ctx.strokeStyle=$('gridlines').checked?'rgba(255,255,255,.18)':'rgba(0,0,0,.10)';ctx.stroke();
+}
+function drawObject(x,y,ch,def){
+  const fid=frameOf(ch,def);if(fid==null||!atlas.frames[fid])return;
+  const f=atlas.frames[fid],z=zoom*(view==='iso'?1:FLAT/TW);
+  const {px,py}=pos(x,y);
+  // atlas 帧的 (px,py) 是图片左上角在 cell 里的位置；让物件底边贴格底
+  const left=px-(atlas.cell/2-f[4])*z, top=py+(view==='iso'?TH*z:FLAT*z)-(atlas.cell-f[5])*z;
+  ctx.drawImage(img,f[0],f[1],f[2],f[3],left,top,f[2]*z,f[3]*z);
+}
+function drawMark(x,y,color,label){
+  const {px,py}=pos(x,y),z=zoom,cy=py+(view==='iso'?TH/2:FLAT/2)*z;
+  ctx.beginPath();ctx.arc(px,cy,7*z,0,Math.PI*2);ctx.fillStyle=color;ctx.fill();
+  if(label){ctx.fillStyle='#fff';ctx.font=`${Math.max(9,11*z)}px monospace`;ctx.fillText(label,px+8*z,cy+3*z)}
+}
+function render(){
+  if(!map||!img)return;
+  ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,cv.width,cv.height);
+  ctx.fillStyle='#111218';ctx.fillRect(0,0,cv.width,cv.height);
+  ctx.save();ctx.beginPath();ctx.rect(0,0,cv.width,cv.height);ctx.clip();
+  const grid=map.grid||[],H=grid.length,W=Math.max(0,...grid.map(r=>r.length));
+  const pal=map.palette||{};
+  // 地板层
+  for(let y=0;y<H;y++)for(let x=0;x<(grid[y]||'').length;x++){
+    const ch=grid[y][x];drawTile(x,y,ch,pal[ch]);
+  }
+  // 物件层（等距按 x+y 远→近排序；平面按 y 行序）
+  // 逐格贴图模式下物件已经烘焙在 tile 图里，不再叠加字符画物件。
+  if(!directMode){
+    const cells=[];for(let y=0;y<H;y++)for(let x=0;x<(grid[y]||'').length;x++){
+      const ch=grid[y][x],def=pal[ch];if(def&&def.layer==='obj')cells.push([x,y,ch,def]);
+    }
+    cells.sort((a,b)=>view==='iso'?(a[0]+a[1])-(b[0]+b[1]):a[1]-b[1]);
+    for(const [x,y,ch,def] of cells)drawObject(x,y,ch,def);
+  }
+  if($('marks').checked){
+    const sp=map.spawn;if(sp)drawMark(sp.x,sp.y,'#3fae5a','出生');
+    for(const p of map.portals||[])drawMark(p.x,p.y,'#4a8fe7','→'+(p.toMap||'?'));
+    for(const p of map.portalCandidates||[])drawMark(p.x,p.y,'rgba(74,143,231,.45)','门?');
+    for(const n of map.npcSpots||[])drawMark(n.x,n.y,'#d6b53e',n.role||'');
+    for(const m of map.monsterSpots||[])drawMark(m.x,m.y,'#d65b5b',m.monsterName||'');
+  }
+  if(hover){const {px,py}=pos(hover.x,hover.y);ctx.strokeStyle='#ffd76e';ctx.lineWidth=2;
+    if(view==='iso'){ctx.beginPath();ctx.moveTo(px,py);ctx.lineTo(px+TW/2*zoom,py+TH/2*zoom);ctx.lineTo(px,py+TH*zoom);ctx.lineTo(px-TW/2*zoom,py+TH/2*zoom);ctx.closePath();ctx.stroke()}
+    else ctx.strokeRect(px,py,FLAT*zoom,FLAT*zoom);}
+  ctx.restore();
+}
+function fit(){
+  if(!map)return;const H=map.grid.length,W=Math.max(0,...map.grid.map(r=>r.length));
+  const w=view==='iso'?(W+H)*TW/2:(W*FLAT),h=view==='iso'?(W+H)*TH/2:(H*FLAT);
+  const z=Math.max(0.15,Math.min(3,Math.min(cv.width/w,cv.height/h)*0.85));
+  zoom=z;$('zoom').value=[0.5,0.75,1,1.5,2,3].reduce((a,b)=>Math.abs(b-z)<Math.abs(a-z)?b:a,1);
+  // 等距：菱形顶端在画布中心偏左；平面：地图左上角从边距开始
+  const ww=view==='iso'?(W+H)*TW/2*z:W*FLAT*z;
+  const hh=view==='iso'?(W+H)*TH/2*z:H*FLAT*z;
+  panX=view==='iso'?cv.width/2+(H*TW/2*z):(cv.width-ww)/2;
+  panY=view==='iso'?Math.max(8,(cv.height-hh)/2):(cv.height-hh)/2;render();
+}
+function hit(mx,my){
+  if(!map)return null;const H=map.grid.length,W=Math.max(0,...map.grid.map(r=>r.length));
+  if(view==='flat'){const x=Math.round((mx-panX)/(FLAT*zoom)-0.5),y=Math.round((my-panY)/(FLAT*zoom)-0.5);
+    return x>=0&&y>=0&&y<H&&x<(map.grid[y]||'').length?{x,y}:null}
+  const dx=(mx-panX)/zoom,dy=(my-panY)/zoom;
+  const x=Math.floor((dx/(TW/2)+dy/(TH/2))/2),y=Math.floor((dy/(TH/2)-dx/(TW/2))/2);
+  return x>=0&&y>=0&&y<H&&x<(map.grid[y]||'').length?{x,y}:null;
+}
+function statusAt(p){if(!p){$('status').textContent='';return}
+  const ch=map.grid[p.y][p.x],def=map.palette[ch]||{},fid=frameOf(ch,def);
+  const extra=[];
+  if(directMode){const id=map.cells?.[p.y]?.[p.x];if(id!=null)extra.push('帧'+id)}
+  if(map.spawn&&map.spawn.x===p.x&&map.spawn.y===p.y)extra.push('出生点');
+  for(const n of map.npcSpots||[])if(n.x===p.x&&n.y===p.y)extra.push('NPC:'+n.role);
+  for(const m of map.monsterSpots||[])if(m.x===p.x&&m.y===p.y)extra.push('怪:'+m.monsterName);
+  $('status').textContent=`(${p.x},${p.y})  字符 '${ch}'  ${def.tile||''}  ${def.layer||''}  ${fid!=null?'帧'+fid:'色块'}  ${def.walkable?'可走':'不可走'}${extra.length?'  ['+extra.join(' ')+']':''}`;
+}
+cv.onpointerdown=e=>{if(!map)return;cv.setPointerCapture(e.pointerId);cv.classList.add('drag');drag={x:e.clientX,y:e.clientY,panX,panY}};
+cv.onpointermove=e=>{if(drag){panX=drag.panX+(e.clientX-drag.x);panY=drag.panY+(e.clientY-drag.y);render();return}
+  const r=cv.getBoundingClientRect();hover=hit(e.clientX-r.left,e.clientY-r.top);statusAt(hover);render()};
+cv.onpointerup=cv.onpointercancel=()=>{drag=null;cv.classList.remove('drag')};
+cv.onpointerleave=()=>{hover=null;statusAt(null);render()};
+cv.onwheel=e=>{e.preventDefault();const r=cv.getBoundingClientRect(),mx=e.clientX-r.left,my=e.clientY-r.top;
+  const before=hit(mx,my),k=e.deltaY<0?1.15:1/1.15;zoom=Math.max(0.15,Math.min(4,zoom*k));
+  if(before){const b=pos(before.x,before.y);panX+=mx-b.px;panY+=my-b.py}render()};
+$('open').onclick=async()=>{try{if(!window.showDirectoryPicker)throw new Error('当前浏览器不支持目录读写，请用最新版 Chrome / Edge');
+  await loadDir(await window.showDirectoryPicker({id:IDB}))}catch(e){if(e.name!=='AbortError'){$('status').textContent='打开失败：'+e.message;alert('打开失败：'+e.message)}}};
+async function resumeLast(){try{const dir=await idbGet('lastDir');if(!dir)return;
+  const st=await dir.queryPermission({mode:'read'});
+  if(st==='granted')await loadDir(dir);else{const b=$('resume');b.hidden=false;b.textContent='继续上次：'+dir.name;b.onclick=async()=>{try{if(await dir.requestPermission({mode:'read'})==='granted'){b.hidden=true;await loadDir(dir)}}catch(e){$('status').textContent=e.message}}}
+}catch(e){/* IndexedDB 不可用就算了 */}}
+$('reload').onclick=()=>root&&loadDir(root).catch(e=>$('status').textContent='读取失败：'+e.message);
+$('view').onchange=e=>{view=e.target.value;fit()};
+$('zoom').onchange=e=>{zoom=Number(e.target.value);render()};
+$('fit').onclick=fit;
+$('gridlines').onchange=render;$('marks').onchange=render;
+resumeLast();
+</script>
+</body></html>
