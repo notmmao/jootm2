@@ -1,0 +1,9 @@
+{
+  "id": "shiwang-gate",
+  "name": "尸王守门僵尸",
+  "version": "0.1.0",
+  "description": "六张矿区图的尸王殿暗门格旁各增设 1 只僵尸2 刷新点（range=1），让 NEEDHOLE 洞门以可感知的频率开洞。纯 MonGen 数据增量，不改任何机制代码；关闭即还原。背景与概率计算见 docs/SHIWANGDIAN_ENTRY_RESEARCH.md 与 HANDOFF-MODS.md。",
+  "images": {},
+  "npcs": {},
+  "monsters": {}
+}
