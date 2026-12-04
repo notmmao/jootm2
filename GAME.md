@@ -237,7 +237,11 @@ else:                              exp - Round((exp/15) * (player_level - (mon_l
 
 - `SOURCE` `.map` 格式：52 字节头 + tile，列优先 `i = x*height + y`，`0x8000` 阻挡；12/14 字节 tile 变体 + 66 张活动图带尾块，统一 `map_tile_stride()`。
 - `SOURCE` `MiniMap.txt` 索引 **1-based**（取图 `index - 1`）。
-- `SOURCE` 地图标志来自 `MapInfo.txt`；火炬 FIGHT/FIGHT3 token 解析在 `LocalDB.pas:448-449`（GameOfMir 的旧引用 `:584/:589` 不可混用）。多地图、门、复活与重生的当前实现状态见 HANDOFF。
+- `SOURCE` `MapInfo.txt` 由火炬 `M2Server\LocalDB.pas:355 LoadMapFiles` 两遍解析：`[图号 标题] 标志…` 行取 `]` 后标志段（`:403-513`，`GetValidStr3` 空白/逗号/Tab 分隔，标志名 `CompareText`/`CompareLStr` **大小写不敏感**，唯一例外进图等级 `L<等级>` 必须大写 `L`（`:478`）；传送行 `图号 x,y -> 目标图 x,y`（`:518-537`）；图号 `UpperCase` 入表（`:483`）；`.map` 缺失则整行作废（`Envir.pas:1106-1112`）。火炬解析 17 族 token 入 `TEnvirnoment`（`Envir.pas:96-110`）：SAFE(:446)/DARK(:447)/FIGHT(:448)/FIGHT3(:449)/DAY(:450)/QUIZ(:451)/NORECONNECT(图)(:452-456)/CHECKQUEST(:457-460)/NEEDSET_ON/OFF(:461-470)/NEEDHOLE(:471)/NORECALL(:472)/NORANDOMMOVE(:473)/NODRUG(:474)/MINE(:475)/MINE2(:476)/NOPOSITIONMOVE(:477)/L<等级>(:478)。本轮核验 GAME.md 旧引用：火炬 FIGHT/FIGHT3 确在 `:448-449`，GameOfMir 的 `:584/:589` 属旁支行号，不可混用。逐标志效果与本服实现状态表见 wiki 地图页「MapInfo 地图标志」（`scripts/gen_website.py::MAPINFO_FLAGS`）。
+- `SOURCE` SAFE 标志使全图即安全区，且**只拦玩家↔玩家**：`DirectAttack`（`ObjBase.pas:5250`）与 `CheckAttackRule2`（:7922-7924）以双方 RC_USERHUMAN 为条件，打怪、怪物攻击玩家、怪物进图与 MonGen 刷怪均不受影响；安全区内攻击他人判定直接 FALSE，**无额外惩罚**。`InSafeZone`（:3818-3839）除 SAFE 图外还认红名村（BADMANHOMEMAP）与任一 StartPoints ±10 格（写死常量），与 §6「安全区」行一致；`InGuildWarSafeZone` 半径 ±60（:3842-3855）。
+- `SOURCE` FIGHT3 除共享 FIGHT 全部结算豁免外，另有行会战专用行为：进出名字变色（同会蓝/异会紫，`ObjBase.pas:3906-3911`）、战场死亡计数 ≤3（:2763-2775）、重连 HP≤0 满血随机复活（UsrEngn.pas:1795-1805）、仅战场图可开行会比赛命令（:10186）。DARK/DAY 经 SM_NEWMAP/SM_CHANGEMAP/SM_DAYCHANGING 第 5 参数下发（:12287/:12325/:12342）；SAFE/FIGHT 区域角标经 SM_AREASTATE=708 位掩码下发（:11763-11772；AREA_FIGHT=$01/AREA_SAFE=$02，`Grobal2.pas:587-589/:784`），其余标志纯服务端。
+- `SOURCE（GameOfMir 旁支，非本服蓝本）` GOM 的 `TMapFlag` 扩展标志 MUSIC/EXPRATE/PKWIN*/DECHP*/RUNHUMAN/RUNMON/NOGUILDRECALL/NODEARRECALL/NOMASTERRECALL/NOTHROWITEM/NODROPITEM/NOHORSE/NOCHAT（[GOM] `LocalDB.pas:633-815`）火炬没有；且 GOM `:810` 解析 NOHORSE 时误写 `boNOPOSITIONMOVE`（蓝本自身 bug）。本服数据怪癖：`NOREBONNECT`×2 为原包笔误（匹配不到、无效果）；`DARKNORECALL`×1 连写经前缀匹配只命中 DARK。
+- 多地图、门、复活与重生的当前实现状态见 HANDOFF。
 - 本服刷怪密度、洞门开关及资源目录运维规则不属于稳定原版规格，分别见 `HANDOFF-PYSERVER.md` 与 `CLAUDE.md`，本文不复制。
 
 ## 8. UI & Interaction

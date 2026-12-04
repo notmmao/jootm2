@@ -53,6 +53,9 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 .rate{display:none;color:var(--accent);font-style:normal}
 .attr{font-variant-numeric:tabular-nums;white-space:nowrap}
 code{font-family:Consolas,Menlo,monospace;font-size:12px;color:var(--accent)}
+.mapflag{display:inline-block;padding:1px 7px;border-radius:6px;background:var(--chip);
+  border:1px solid var(--line);white-space:nowrap;margin:2px 5px 2px 0}
+td .mapflag:last-child{margin-right:0}
 /* overflow-x:auto 会生成新的滚动容器，粘性表头若仍 top:48px 会下移压住首行 */
 .tblscroll{overflow-x:auto;margin:8px 0 14px}
 .tblscroll th{top:0}
@@ -119,7 +122,9 @@ function bindList(){
     const q=inp.value.trim().toLowerCase();
     rows.forEach(r=>{
       const okQ=!q||(r.dataset.search||'').includes(q);
-      const okC=cat==='all'||r.dataset.cat===cat;
+      const dc=r.dataset.cat||'';
+      // 整串相等兼容含空格类目（如 NPC 页「固定 NPC」）；token 匹配支持地图页多标志 data-cat
+      const okC=cat==='all'||dc===cat||dc.split(' ').includes(cat);
       r.style.display=(okQ&&okC)?'':'none';
     });
   };
