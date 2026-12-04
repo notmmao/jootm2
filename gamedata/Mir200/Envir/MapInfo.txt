@@ -384,15 +384,15 @@ D024       16,18                ->         D023       51,365
 ;比奇矿区
 [D401	比奇矿区]	MINE
 [D411	北部矿区]	MINE
-[D413	桥] 	MINE
+[D413	桥1] 	MINE
 [D402	东部矿区]	MINE
-[D414	桥] 	MINE
+[D414	桥2] 	MINE
 [D403	废矿区一层] 	MINE
-[D412	桥] 	MINE
+[D412	桥3] 	MINE
 [D404	矿区B二层] 	MINE
-[D416	桥] 	MINE
+[D416	桥4] 	MINE
 [D405	废矿回收站] 	MINE
-[D415	桥] 	MINE
+[D415	桥5] 	MINE
 [D406	南部矿区] 	MINE
 
 0          664,212              ->         D401       25,181
