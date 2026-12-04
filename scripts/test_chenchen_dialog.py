@@ -3,7 +3,8 @@
 
 验证：
 - 脚本只有对话段，无商品头/能力声明/功能命令（give/map/goto），确为纯聊天 NPC；
-- @main 给出 7 个提问按钮；每个回答段都有「再问问/@main」和「离 开/@exit」；
+- @main 给出 3 个提问按钮（对话框高度有限，开头已交代名字/六岁不再提问）；
+- 每个回答段正文 ≤3 行，且都有「再问问/@main」和「离 开/@exit」；
 - 玩家点按钮 → 引擎跳到对应段 → 台词命中设定（爸爸=机主每两周回家、
   跳绳+哥哥不下来、穿越不自知等）；
 - 6 岁口吻关键特征仍在（自我纠正、数乱、语气词）。
@@ -68,26 +69,37 @@ def main() -> None:
     check("无 map 传送命令", "map " not in low and "\nmap" not in low)
     check("无 goto 命令", "goto " not in low)
 
-    print("\n[2] 段落齐全 + 按钮结构")
-    want = {"main", "what", "dad", "name", "from", "age", "like"}
-    check("七个对话段齐全", set(script.sections) == want, str(sorted(script.sections)))
+    print("\n[2] 段落齐全 + 按钮结构（对话框高度有限）")
+    want = {"main", "what", "dad", "from"}
+    check("四个对话段齐全", set(script.sections) == want, str(sorted(script.sections)))
     main_txt = script.section("main").stmts[0].text
-    for kw in ("你在这里干什么？", "你爸爸是谁？", "你叫什么名字？",
-               "你从哪里来的？", "你几岁啦？", "你喜欢什么？", "离 开"):
+    for kw in ("你在这里干什么？", "你爸爸是谁？", "你从哪里来的？", "离 开"):
         check(f"主界面按钮「{kw}」", f"<{kw}/@" in main_txt)
+    asks = [ln for ln in main_txt.split("\\")
+            if "<" in ln and "/@" in ln and "@exit" not in ln]
+    check("主界面提问按钮不超过 3 个", len(asks) <= 3, str(len(asks)))
+    for gone in ("你叫什么名字？", "你几岁啦？", "你喜欢什么？"):
+        check(f"已删重复提问「{gone}」", f"<{gone}/@" not in main_txt)
+
+    def body_lines(label: str) -> list[str]:
+        txt = script.section(label).stmts[0].text
+        return [ln.strip() for ln in txt.split("\\")
+                if ln.strip() and "<" not in ln]
+
+    check("@main 正文不超过 4 行", len(body_lines("main")) <= 4,
+          str(len(body_lines("main"))))
     for label in want - {"main"}:
         txt = script.section(label).stmts[0].text
         check(f"@{label} 有返回主界面按钮", "<再问问/@main>" in txt)
         check(f"@{label} 有离开按钮", "<离 开/@exit>" in txt)
+        n = len(body_lines(label))
+        check(f"@{label} 正文不超过 3 行", n <= 3, str(n))
 
     print("\n[3] 引擎执行：点按钮跳到对应段、台词命中设定")
     cases = {
-        "what": ["我在这里跳绳", "哥哥不下来跟我一起跳"],
+        "what": ["我在这里跳绳", "拍球", "哥哥不下来跟我一起跳"],
         "dad": ["服务器", "机主", "每两个星期才回来一次"],
-        "name": ["我叫琛琛", "妈妈取的"],
         "from": ["好亮好亮", "顶着一把刀", "到这里了"],
-        "age": ["六岁", "第六根"],
-        "like": ["跳绳", "拍球", "跑"],
     }
     for label, keywords in cases.items():
         r = engine.execute_script(p, None, script, label)

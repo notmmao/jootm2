@@ -694,7 +694,7 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
   - `pyserver/net.py:428` 加 `_manifest_ver`；新增 `manifest_version()`（读 `resources.json` 字节算 sha1[:16]，缓存 60 秒，按内容不按 mtime，读不到回落 `default`）；`/api/asset-version` 响应加 `manifestVersion` 字段（该接口本就 `no-store`）。
   - `frontend/core/boot.mjs`：`bootInfo` 加 `manifestVersion`，`fetchAssetVersion()` 解析；`frontend/gfx/resource.mjs`：`loadResources(manifestPromise=null)` 等待指纹后请求 `/resources/resources.json?v=<指纹>`，传 null 时与旧行为一致；`frontend/main.mjs:135`：版本与清单请求同时发出，清单等版本回来后再带 `?v=` 发出（不增加启动串行等待）。
 - **为何不动 asset_version()**：它决定 IndexedDB 素材命名空间，若把 mod 配置纳入，改一次攻城 TXT 就会清空玩家全部已缓存纹理，与「带宽窄」原则冲突。
-- **CF 实测**：无参数清单 `REVALIDATED`（旧缓存）；随机 `?v=` → `MISS`（回源）；同一 `?v=` 二次 → `HIT`。证明缓存键含 query，版本变化绕缓存、版本不变仍省带宽。
+- **CF 实测（部署前域名直测）**：无参数清单 `REVALIDATED`（旧缓存）；随机 `?v=` → `MISS`（回源）；同一 `?v=` 二次 → `HIT`。证明缓存键含 query，版本变化绕缓存、版本不变仍省带宽。
 - **验证**：`test_pyserver` 152/0（新增清单指纹随内容变化、按内容不按 mtime、接口字段断言）；`test_mod_siege` 45/0、`test_tick_systems` 190/1（既有坑）；`node --check` 三个 mjs 通过；本地起服 `/api/asset-version` 返回 `manifestVersion=44669e38934afdd3`，浏览器实测请求 `resources.json?v=44669e38934afdd3`。
 - **生效方式**：前端 mjs 经 CF 是 `DYNAMIC` + `max-age=300`，部署后 APK/Web 用户最迟约 5 分钟自动拿到新前端与带指纹的清单 URL，**无需清缓存**。
 
@@ -705,7 +705,22 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **TXT 可维护**：文件头写了改对话方法（加段+加按钮、`\` 换行、按钮格式别动），方便用户后续手动调。
 - **入库**：`.gitignore` 给 chenchen 加精确白名单——只放行 `Market_Def/*.txt` 对话配置（纯文本需追踪），`Data/` 图集与 `art/` 出图（含人物照片衍生物）仍按约定不入库；部署脚本 scp 从本地目录上传，不依赖入库。
 - **验证**：新增 `scripts/test_chenchen_dialog.py` **41/0**（纯对话结构、7 按钮、各段返回按钮、按钮跳转台词命中、6 岁口吻特征）；真实起服探针确认服务端从 mod 加载该脚本（7 段齐全、主界面 7 按钮、爸爸段台词命中）。
-- **状态**：与 §253 一并提交部署。
+- **状态（2026-12-04 部署后）**：§253 + §254 一并提交 `b08fd14 [修复] CDN清单缓存根治与琛琛对话丰富`（9 文件 +291/-8），`mods/mods.json` 仍保留本地未提交。`scripts/deploy_image.sh` 已执行：镜像双标签推 ACR、scp `chenchen` + `monster-siege`、阿里云 pull 重启成功。复核：`/api/version`=`b08fd14`（builtAt 05:28:09）、`/api/status` 200；`/api/asset-version` 返回 `manifestVersion=bc5dfb89b46a1977`（清单指纹字段已上线）；容器内 chenchen 对话脚本含「机主/哥哥不下来/六岁」等台词。本节在部署后追加细节，不再提交，以保持 HEAD 与线上 version 一致。
+
+## §255 瞬息移动「跨地图」排查：原版即回家地图，非 bug（2026-12-04）
+
+- **用户现象**：法师从盟重省（地图 3）经门进入毒蛇山谷（地图 2），施放瞬息移动成功后落到盟重省，连试两次均复现，要求对比原版排查修复。
+- **结论：当前实现与原版一致，不改代码。** 瞬息移动在原版就是「随机传送到家地图」而非「当前地图小范围闪现」，跨地图是设计行为。
+- **原版取证（两版一致）**：
+  - 权威火炬 `M2Server/Magic.pas:193-215` `TMagicManager.MagLightingSpaceMove`：`Random(11) < 4+slevel*2` 成功后 `TUserHuman(user).RandomSpaceMove(user.HomeMap, 1)`，并在 `oldenvir <> user.PEnvir` 时清 `BoTimeRecall`。
+  - 旁支 GameOfMir `M2Server/Magic.pas:951-970` `MagSaceMove`（现实现注释引用的函数）：`BaseObject.MapRandomMove(BaseObject.m_sHomeMap, 1)`，同样传 `m_sHomeMap`，跨图清 `m_boTimeRecall`。
+  - 火炬 `M2Server/ObjBase.pas:2967-2985` `RandomSpaceMove(mname,mtype)`：`nenvir := GrobalEnvir.GetEnvir(mname)`，边距按地图高度 2/20/50，目标地图由参数 `mname` 决定。
+  - 「家」会动态搬家：火炬 `ObjBase.pas:13103-13121` `CheckHomePos`（本服 `world.py:2644-2660` 照搬）——站在 `StartPoint.txt` 登记点 ±50 格内即把 home 搬到该图。本服生效 `gamedata/Mir200/Envir/StartPoint.txt` 登记 `3 330 330`（盟重）与 `2 503 483`（毒蛇山谷），玩家在盟重安全区站过即 home=3。
+  - 本服 `pyserver/handlers_combat.py:1059-1091` `_random_teleport` 取 `p.home_map`，与两版源码语义一致；`world.py:2003-2033` `space_move` 的 hide→changeMap→show 三段也与原版 SpaceMove 对齐（§248 已验证）。
+- **进程内复现（临时探针已删）**：
+  - 设 `home_map='3'`、人置于地图 2 的可走格，强制掷骰成功后落点地图 `3`、坐标 `(741,284)`，`changeMap` 携带地图 3 → 跨图行为与本服代码路径一致。
+  - 人置于盟重 `(330,330)` 附近调 `check_home_pos` 后 `home_map` 由 0 变 3 → 用户在盟重停留后 home 变盟重的成因确认。
+- **状态（用户已拍板）**：无代码改动、无提交。向用户说明「跨图回家图是原版设计」后，用户在三种落点方案中明确选择**保持原版**（不选「当前地图随机传送」/「回城点固定落点」两种自定义方案），本项关闭，不修改 `handlers_combat.py`。
 
 ## §256 UI 调整：其他玩家常显名字/血条 + 血球数字开关（2026-12-04）
 
@@ -717,4 +732,4 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
   - 系统菜单新增「血球数字：开 / 关（原版）」按钮，位于「名字显示」之后。
 - **改动文件**：`frontend/map/MapActor.mjs`、`frontend/scene/PlayScene.mjs`、`scripts/test_name_style.mjs`（新增 6 项玩家/尸体断言）、`scripts/test_vital_numbers.mjs`（新建，23 项）、`scripts/test_hud_prefs_ui.py`（新建，Playwright 端到端 11 项）。
 - **验证（全 3.10/3.9 分工按约定）**：`node --check` 四个 mjs 全过；`test_name_style` **22/0**、`test_vital_numbers` **23/0**、`test_hud_prefs_ui`（Python39 Playwright 起临时服）**11/0**——含菜单点击后 localStorage 0/1 与内存状态同步、浏览器内 `_drawHeadHud` 实测其他玩家名字/血条/数字；既有 `test_pk_name_color_ui` **7/0**（白/黄/红/灰名着色未受影响）。
-- **状态**：本地未提交、未部署。按用户约定不自动 commit；等用户实机确认后再走提交/部署。
+- **状态**：UI 改动已提交 `a9016fe [渲染]`，未部署；截图验证通过（见 `data/screenshots/ui_0*_362816.png`）。
