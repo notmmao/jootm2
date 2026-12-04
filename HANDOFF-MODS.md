@@ -2,7 +2,7 @@
 
 > **最后更新**：2026-12-02（琛琛 mod 观感迭代：生图管线、帧管理器工具、节奏对齐；分支 `feat/mod-system`，未部署）
 > **定位**：mod 内容包系统的**唯一活文档**——结构契约、开关用法、号段、验证结论、待办都记这里。
-> 历史轮次记录在 `HANDOFF-PYSERVER.md` §238 起的相关小节（只读归档性质）；两者冲突时以本文档为准。
+> mod 相关轮次（§238 起）已随主文件瘦身归档至 `docs/handoff/archive-2026-12-a.md`（节号不变，只读归档性质）；两者冲突时以本文档为准。
 
 ## 1. 一句话状态
 
@@ -116,7 +116,7 @@ mods/
 > 美术重建图集、抹掉人工微调，所以微调必须在最后一次打包之后做。
 
 - **§1 第一期（2026-12-01，1a2f4b6）**：全量落地 + 上述验证；详细根因与取舍见
-  `HANDOFF-PYSERVER.md` §238。示例 mod 生成脚本 `scripts/make_sample_mod.mjs`
+  `docs/handoff/archive-2026-12-a.md` §238。示例 mod 生成脚本 `scripts/make_sample_mod.mjs`
   （幂等，可重跑覆盖；ddtl worktree 不在时会报缺 sharp）。
 - **§2 首轮用户实测两处观感修复（2026-12-01）**：①「角兽攻击时变小」——GPT 原图攻击帧整体缩水 ~23%（宽高同比例，条带内还有一帧高举姿势顶着条带基准），`make_sample_mod.mjs` 双层归一：条带级（整体画幅偏小的条带按同方向 stand 内容高校正）+ 攻击按帧归一（`ref.normH`，锚点用该帧自己的脚底/中心，k 夹 [0.5,2]，die 倒地不归一）；实测攻击帧高 70~71 与 stand 一致、py 稳定 -44；遗留：高举武器那帧身体在框内仍偏小 ~15%，属原图姿势问题，用户接受不改。②「药水快捷栏偏大」——快捷栏 32×29 按**原始像素**居中（原版图标本就 ≤32×29），mod 图标 48px 溢出；用户拍板不改 PlayScene、从原材料下手：`items` 图标生成规格 48→**29**（对齐原版 UI 格子），dnitems 34 不变。**由此立规：mod 的背包图标必须 ≤32×29。**
 - **§3 素材生产链路 + 第一个真实生图 mod「琛琛」（2026-12-02）**：scripts 三件套——`mod_pack_lib.mjs`（去底/取帧/排帧/图集/自检预览公共库）、`mod_split_sheet.mjs`（生图整图 → 动作横条，按内容行列识别）、`mod_pack.mjs`（按 pack.json 打包 NPC 循环/怪物 MA14/图标并整节改写 mod.json）；流程与提示词沉淀为 skill `.claude/skills/mir2-mod-asset/`。NPC 表演循环：mod.json 的 npcs 可带 stand 段（frame/ftime），前端对 mod NPC 一次播完整条循环，8 方向共用帧图集去重存储；并修掉第一期遗留 bug——mod NPC 图库 key 在 ActorSprite/PlayScene 4 处写死 `'npc'` 导致一直画原版 npc.wil 的帧，新增 `actorData.getNpcImgLib()`。琛琛（appr 210，跳绳/呼啦圈/拍球，54 帧循环）全链路活服实测通过。坑：①拆条依赖「行间格间有空白」，模型画格线或内容越格只能回退等分并报错退出码 1——不要改脚本迁就，按提示词验收清单重出图；②Playwright 取证精灵帧前必须 `lib.prefetch` 全部帧——精灵按需懒加载，只读 `sp._tex` 会漏一半；③生图原图存 `assets/`（gitignore，不入库），多张生成必须换输出目录——tuzi 脚本按运行内序号命名，同名直接覆盖。

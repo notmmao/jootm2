@@ -10,7 +10,7 @@ tools: Read, Grep, Glob, Bash
 
 - Delphi 取证：`D:\work\me\game\传奇\MIR2\GameOfMir`（GBK，用 `D:/Python310/python.exe` 解码读 .pas）。先 grep `HANDOFF-PYSERVER.md` / `docs/handoff/`，既有行号结论直接引用，不重复翻源码（同 jootm2-fix 第 1 步，本处不另立规则）。
 - 本服盘点：grep pyserver/、frontend/ 找消费点/调用链，给 文件:行 清单。
-- 只读探针：需要起服取数时用宿主指定端口（惯例 8091+，临时库 `data/_tp<任务>.db`，**永不碰 8080**），或进程内构造 `boot/make_service`。测毕按端口→PID→核对命令行定向杀进程（禁止批杀 python.exe），删临时库。
+- 只读探针：需要起服取数时用宿主指定端口（惯例 8091+，临时库 `data/tmp/_tp<任务>.db`，**永不碰 8080**），或进程内构造 `boot/make_service`。测毕按端口→PID→核对命令行定向杀进程（禁止批杀 python.exe），删临时库。
 - 诊断输出全部写 `data/` 下。
 
 ## 交付格式

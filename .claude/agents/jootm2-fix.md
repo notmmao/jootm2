@@ -12,8 +12,8 @@ tools: Read, Grep, Glob, Bash, Edit, Write
 2. **基线复现**：动手前用一条可执行断言/探针钉死「现在是坏的」，数值类任务必须留改前数字。复现不了就停下报告，不臆测根因。
 3. **修改**：外科手术式，只编辑派单文件范围；新增服务端字段必须 grep 全部消费点（CLAUDE.md 铁律 5）；解释器与 Java 语义规则见 CLAUDE.md，本文件不重复。
 4. **验证**：
-   - 运行期行为类必须活服实测（CLAUDE.md 强制规则 1）。端口与临时库用宿主派单指定值（惯例 8091+，库名 `data/_t<任务>.db`；**永不碰 8080**）。
-   - 优先复用 `data/` 下既有探针（如 `data/_tmp_magicpvp/live_pvp.py`）再新写。新写 WS 探针三原则（事故 2026-12-01：重登换 pid 致 22 发打空）：①登录/传送/重登后必须重读服务端返回的 player id；②采证期间不得 `take()` 清屏；③动作与观察间隔 <0.4s——城里 Bot 约 3 格/s 漫游，长时间「贴脸观察」结论不可信，观察不成立时改进程内断言并注明。
+   - 运行期行为类必须活服实测（CLAUDE.md 强制规则 1）。端口与临时库用宿主派单指定值（惯例 8091+，库名 `data/tmp/_t<任务>.db`；**永不碰 8080**）。
+   - 优先复用 `data/tmp/` 下既有探针（如 `data/tmp/_tmp_magicpvp/live_pvp.py`）再新写；探针脚本与其日志/截图产物一律放 `data/tmp/`（CLAUDE.md 解释器约定）。新写 WS 探针三原则（事故 2026-12-01：重登换 pid 致 22 发打空）：①登录/传送/重登后必须重读服务端返回的 player id；②采证期间不得 `take()` 清屏；③动作与观察间隔 <0.4s——城里 Bot 约 3 格/s 漫游，长时间「贴脸观察」结论不可信，观察不成立时改进程内断言并注明。
    - 回归**按影响面选套件**（用户 2026-12-01 要求提速；全量留给宿主发布前）：
      * handlers_combat/world 战斗与数值 → test_pyserver、test_all_messages（含各小计）、test_mage_kite、test_mage_flee、test_hosted_fixes
      * autopilot/afk → test_autopilot、test_autopilot_unbind、test_afk_maintain（离线其余抽查 1 个并写理由）

@@ -13,7 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | 文档 | 角色 |
 |---|---|
 | `GAME.md` | **原版游戏行为规格（Game Behavior Specification）**：只记录相对稳定的原版行为、蓝本差异与证据，按 `VERIFIED`/`SOURCE`/`INFERRED`/`UNKNOWN` 标注证据等级，并给出明确蓝本的 Delphi 源码行号；取得新原版证据时阶段性更新，不随每次代码改动更新。涉及游戏机制的实现、评审与差异判定，先查这里 |
-| `HANDOFF-PYSERVER.md` | **本分支的主交接文档（多个 Agent 协作，每次改动后必须更新）**：维护当前实现状态、用户拍板、已知缺陷、每轮改动与验证数字；测试 PASS/FAIL、提交 hash、消息/条目数量和修复进度只写这里。每轮改动在末尾追加 `## §N 标题（日期）`，文件超 ~500 行时把最老轮次移入归档 |
+| `HANDOFF-PYSERVER.md` | **本分支的主交接文档（多个 Agent 协作，每次改动后必须更新）**：维护当前实现状态、用户拍板、已知缺陷、每轮改动与验证数字；测试 PASS/FAIL、提交 hash、消息/条目数量和修复进度只写这里。每轮改动在末尾追加 `## §N 标题（日期）`，达到该文件「文档维护规则」的行数上限时把最老轮次整块移入 `docs/handoff/` 归档并同步索引 |
 | `HANDOFF-MODS.md` | **mod 内容包系统的独立交接文档（mod 相关改动的唯一活文档）**：开关用法、目录/图集格式契约、外观号段、实现落点、已验证结论与二期候选。做任何 mod 相关任务**先读它**；每轮 mod 改动在其 `## 8. 轮次记录` 追加一条，与 HANDOFF-PYSERVER 的 §N 并行（PYSERVER 侧只放当轮指向链接，不重复内容） |
 | `docs/handoff/archive-*.md` | 历史轮次的逐字归档（只读不改），追历史根因时查 |
 | `HANDOFF.md` | 远澜原版 Java 交接文档，**保持与上游基线零改动、永不编辑**；玩法数值、协议语义、特效帧号的权威参考 |
@@ -59,18 +59,23 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - 不得以 `GAME.md` 尚未记录为理由忽略已有的原版源码证据。
 - 不得编辑 `HANDOFF.md` 来「消除」与 `GAME.md` 的差异（该文件永不编辑）；差异记入 `HANDOFF-PYSERVER.md` 轮次。
 
-## 强制工作规则（用户约定 2026-11-28）
+## 强制工作规则（用户约定 2026-11-28，2026-12-04 修订）
 
-1. **修 bug 必须本地起服务验证**。任何针对运行期行为的问题（尤其多人同步、
-   移动、渲染、托管决策类），改完后必须在本地 `D:/Python310/python.exe -m pyserver`
+**前置（用户约定 2026-12-04）：未经用户明确授权，不改也不同步服务器上的 mod 配置**——服务器 `mods.json` 与 `mods/` 目录保持线上原样，不把本地 mod scp 上传/覆盖，也不把 mod 步骤塞进任何部署流程；本条先于下面各条与「部署」一节生效。
+
+1. **修 bug 推荐本地起服务验证**。任何针对运行期行为的问题（尤其多人同步、
+   移动、渲染、托管决策类），改完后推荐在本地 `D:/Python310/python.exe -m pyserver`
    起服务，用 Playwright（`D:/Python39/python.exe`）或多 WS 客户端实测复现问题消失，
-   贴关键断言/截图为证，**不得只靠单元测试或读代码就宣布修好**。
+   贴关键断言/截图为证；未起实服时要明确标注「仅单元测试/读码，未实服验证」，
+   不得只靠单元测试或读代码就径直宣布修好。
 2. **多需求尽量起多个 Agent 并行**。当一次请求含彼此不冲突、分属不同模块的
    独立任务时，用 Agent 工具并行派发（各自限定文件范围，避免同时改同一函数）；
    存在共享文件/相互依赖的改动则串行做，防止并发改动互相覆盖。派单优先用项目
    自定义 Agent（`.claude/agents/`：`jootm2-fix` 修复-验证执行体、`jootm2-probe`
    只读取证），任务明显不属于二者形态时才用 general-purpose
    （用户 2026-12-01 拍板，配 Jootm2 定制以固化取证/活服实测/收敛回归纪律）。
+   并行派单时各 Agent 只跑与自身改动相关的回归，不全量；全部任务完成后
+   推荐跑一次全量回归（套件见「常用命令」一节）。
 3. 本条与上两条同时生效：**除非用户明确授权部署，否则任何改动都不自动上线服务器**
    （不跑 `scripts/deploy_image.sh`）。用户晚上实测、白天做定量验证的分工不变。
 
@@ -145,7 +150,7 @@ node --check frontend/<file>.mjs
 - `gp-bench-3.hil`：内网 Ubuntu（SSH 用户 `ota`，无免密 sudo），目录 `~/jootm2`；compose v1 有 BuildKit 镜像兼容 bug，**非交互 ssh 用显式路径 `~/.local/bin/docker-compose`（v2）**；对外入口 `https://mir2.notmmao.com/`（Cloudflare Tunnel，容器挂在 `cf_cloudflared_network` 外部网络，由 `docker-compose.override.yml` 声明，rsync 不覆盖）。
 - 本地 Docker：Windows Docker Desktop（可能没开，先 `docker version` 探测），负责构建 + 推 ACR + 本机回归。
 - **ACR**：`crpi-n05futsy39yjkqf2.cn-shanghai.personal.cr.aliyuncs.com/notmmao/mir2-python`（公开仓库 pull 免登录；push 需 `docker login --username=notmmao@gmail.com`）。标签 = git 短 hash + `latest` 双标签。服务器更新 = pull → `docker tag` 成 `jootm2:python` → `compose up -d`。
-- 标准流程：提交 → `python scripts/gen_version.py` → build/push ACR → 服务器 pull/tag/up → **只验证 `/api/version` version 字段 + `/api/status`**。详细坑见 HANDOFF-PYSERVER §21。
+- 标准流程：提交 → `python scripts/gen_version.py` → build/push ACR → 服务器 pull/tag/up → **只验证 `/api/version` version 字段 + `/api/status`**。
 - **不随镜像走的文件改动必须额外给 scp 指令（用户约定 2026-11-23，范围 2026-11-29 更正）**：`gamedata/` 与 `config/` **随镜像走**（用户 2026-11-29 拍板删除 gamedata bind-mount，见 docker-compose.yml 注释与提交 5626a0f——挂载曾让宿主旧表覆盖镜像新表两周），改它们走 `deploy_image.sh` 重建即可，**不需要 scp**；唯一例外 `Map/*.map` 在 .dockerignore 里，由 `resources/Map` 挂载提供。**不随镜像走**的只有 `resources/`（美术音频/地图，卷挂载）与 `data/`（角色库/afk-logs/行会，卷挂载）——改动涉及时除了 `bash scripts/deploy_image.sh` 之外，**必须同时逐文件给出 `scp <本地路径> root@aliyun.notmmao.com:/root/jootm2/<对应路径>` 指令**，否则线上不更新。
 
 ## 微云备份同步（游戏运行必备素材，用户约定 2026-11-26）
@@ -169,13 +174,13 @@ node --check frontend/<file>.mjs
 
 ## 解释器约定（关键）
 
-- **服务端复现、回归、live 测试一律用 `D:/Python310/python.exe`（3.10）**——本机 8080 服务就是它。用 3.13 跑测试会掩盖 3.10 专属差异（曾因此漏检 `slots dataclass + 零参数 super()` 的 TypeError，见 HANDOFF-PYSERVER §14）。
+- **服务端复现、回归、live 测试一律用 `D:/Python310/python.exe`（3.10）**——本机 8080 服务就是它。用 3.13 跑测试会掩盖 3.10 专属差异（曾因此漏检 `slots dataclass + 零参数 super()` 的 TypeError）。
 - Playwright/浏览器 E2E 用 `D:/Python39/python.exe`。
-- 依赖本机 Playwright 的诊断脚本放在 `data/`（gitignore，不提交），如 `data/flicker_probe*.py`。
+- **临时文件一律放 `data/tmp/`（用户约定 2026-12-04）**：一次性探针/诊断脚本、临时 DB（连 `-wal/-shm` 一起）、日志、截图、中间产物都写 `data/tmp/`，任务收尾自行清理。`data/` 根只留运行时数据与有脚本/文档活引用的目录（判据：grep 全仓找 `data/<名>` 引用，命中即保留）。`data/tmp/` 已被 `data/*` gitignore，不在微云备份范围。
 
 ## 架构
 
-### pyserver/（Python 后端，17 模块约 6300 行）
+### pyserver/（Python 后端，31 模块约 23000 行）
 
 - **纯标准库**（asyncio/socket/sqlite3/struct/json），**禁止引入第三方包**——本机装不上，Docker 镜像因此只需 `python:3.12-slim`。
 - **单事件循环串行世界模型**：Java 版用 `synchronized(world.lock)`，Python 的 asyncio 单循环天然等价，**不要引入线程池**。
@@ -203,7 +208,7 @@ node --check frontend/<file>.mjs
 3. **找不到 Delphi 权威依据不硬改**。原版 Delphi 源码在本地 `D:\work\me\game\传奇\MIR2\GameOfMir`（GBK 编码；`MirClient/` 与 `M2Server/`）。修玩法相关 bug 前先对照对应 `.pas` 的具体行号/常量，把依据写进 HANDOFF。
 4. Java 数值语义：整数除法向零截断（`util.java_div`）、`Math.round = floor(x+0.5)`（`java_round`）、`getShort() & 0xFFFF` 无符号（struct 用 `H` 不用 `h`）。
 5. 新增服务端字段时必须 grep 消费点——历史上出现过 `recompute`/`tick`/MapQuest 整层「写了但没人消费」的隐藏缺口。
-6. `PENDING_TYPES` 必须保持为空集；46（现 48）个消息类型全部要有 handler。
+6. `PENDING_TYPES` 必须保持为空集；63 个消息类型全部要有 handler。
 7. 后端改动后按「常用命令」一节跑全量回归并记录数字；用户反馈类修复要给出量化验证（Playwright 像素对比 / 断言计数），观感问题标注「仍需用户自测确认」。
 8. 对外部资源/版权保持边界：不代下载整包、不绕登录；WZL/WZX 加密格式解不了。
 9. C 类实体（`.claude/agents/`、`.claude/skills/`）唯一实体在 `.claude/` 下，新增
@@ -226,4 +231,4 @@ node --check frontend/<file>.mjs
   满包腾格、丢垃圾）绝不卖绝不丢，请玩家手动存仓库；保管/卖出投放框图标
   不判 `looks > 0`（技能书 Looks=0，画 Items.wil 第 0 帧）。
 
-详见 `HANDOFF-PYSERVER.md` §13.3/§16.4/§18.3 与 §229/§231：PvP 无独立命中判定（永不 miss）、施法音按原版三段公式（起手/发射/爆炸，资源缺编号静默）、受击/死亡固定男声、尸体只对可挖肉动物保留、大地图/系统菜单是 DOM 覆盖层简化实现、近战 0 伤害保留 `max(1,…)`（**魔法对玩家无此保底**，魔防高就是 0，§231）、`_regen` 回血计时是 world 级共享、安全区豁免与换图 3 秒保护未实现（地图无标志位，近战魔法一致）。魔法 PvP 已按原版开放（§231，用户 12-01 拍板）；奴隶池为原版共用单池（§230）；PvE 魔法对动物当前按用户 12-01 拍板采用 ÷1.2，属本服定制（火炬 ×1.2、GameOfMir ÷1.2，蓝本证据见 `GAME.md` §4.4 与 HANDOFF §242）。
+详见 `docs/handoff/` 归档：PvP 无独立命中判定（永不 miss）、施法音按原版三段公式（起手/发射/爆炸，资源缺编号静默）、受击/死亡固定男声、尸体只对可挖肉动物保留、大地图/系统菜单是 DOM 覆盖层简化实现、近战 0 伤害保留 `max(1,…)`（**魔法对玩家无此保底**，魔防高就是 0）、`_regen` 回血计时是 world 级共享、安全区豁免与换图 3 秒保护未实现（地图无标志位，近战魔法一致）。魔法 PvP 已按原版开放（用户 12-01 拍板）；奴隶池为原版共用单池；PvE 魔法对动物当前按用户 12-01 拍板采用 ÷1.2，属本服定制（火炬 ×1.2、GameOfMir ÷1.2，蓝本证据见 `GAME.md` §4.4）。

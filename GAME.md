@@ -30,7 +30,7 @@
 | L1 | **火炬** `D:\work\me\game\传奇\火炬源码+配套服务端\Source`（GBK/GB18030）：`M2Server/`、`Client/`、`Common/`；**GameOfMir 旁支** `D:\work\me\game\传奇\MIR2\GameOfMir`：`M2Server/`、`MirClient/`、`Common/` | **火炬是本服原版对齐的最高权威，GameOfMir 仅作旁证**（`docs/DELPHI_SOURCE_TORCH_VS_GAMEOFMIR.md:3-13`）。两套文件行号不可混用；引用必须写“火炬”或“GameOfMir”，冲突时分别记录并以火炬为本服对齐依据 |
 | L2 | `client_original/传奇1.76客户端`、`client_original/传奇1.80客户端`、`jootm2-base.apk` | 原版客户端安装包，**素材/协议参考**，不入 git（版权） |
 | L3 | `HANDOFF.md`（远澜原版 Java 交接，**永不编辑**） | Java 时代权威基线与原版线索；属于二手记录，关键规则须回查 L1，不能仅凭本层标 `SOURCE` |
-| L4 | `HANDOFF-PYSERVER.md`（当前主交接，§N 轮次） | 用户拍板结论与保真还原证据的活文档；`docs/handoff/archive-*` 为只读历史 |
+| L4 | `HANDOFF-PYSERVER.md`（当前主交接，§N 轮次） | 用户拍板结论与保真还原证据的活文档；`docs/handoff/archive-*` 为只读历史。本文引用的 §211~§259 已归档至 `docs/handoff/archive-2026-12-a.md`（节号不变），更早轮次查主文件归档索引 |
 | L5 | `pyserver/`（Python 3.10 当前实现）、`src/`（Java 对照，不再演进） | **重制版实现**，非原版事实；可用于定位差异，不可反向当原版依据 |
 | L6 | `frontend/`（原生 Canvas 2D 客户端） | 重制版客户端表现层 |
 | L7 | `gamedata/mud2/DB/*.csv`（StdItems/Monster/Magic 模板）、`gamedata/Mir200/Envir/`（配置/脚本） | 项目内已统一为 UTF-8；原始对照资料可能为 GBK。字段语义须回查 L1 的 `LocalDB.pas`，当前数据变化不反向证明原版规则 |
@@ -74,7 +74,7 @@
 - `SOURCE` 灰名持续 60 秒（火炬 `ObjBase.pas:2824-2837/:2866-2870`）。
 - `SOURCE` 红名判定 `PKLevel = PlayerKillingPoint div 100`（火炬 `ObjBase.pas:3863-3866`），杀 1 人 +100（`:2707-2720`）。
 
-**客户端场景状态**：LoginScene → SelectCharScene → NoticeScene → PlayScene（须回 `noticeOk` 才进游戏，见 `HANDOFF-PYSERVER.md` §236 探针坑）；`PlayScene` 内叠加背包/装备/技能/商店/交易/行会等 DOM 窗口。
+**客户端场景状态**：LoginScene → SelectCharScene → NoticeScene → PlayScene（须回 `noticeOk` 才进游戏，见 `docs/handoff/archive-2026-12-a.md` §236 探针坑）；`PlayScene` 内叠加背包/装备/技能/商店/交易/行会等 DOM 窗口。
 
 ## 4. Core Mechanics
 
@@ -109,7 +109,7 @@
 
 **物理伤害（GameOfMir `ObjBase.pas:2416` `GetAttackPower`；火炬待复核）**
 - `SOURCE（GameOfMir 旁支）` 掷骰 `base + Random(nPower+1)`；幸运 >0 时 `Random(10-min(9,luck))==0` 取上界（幸运 1 → 1/9，幸运 7 → 1/3）；幸运 <0 时 `Random(10-max(0,-luck))==0` 取下界。
-- `UNKNOWN` 火炬近战/魔法伤害的最终上下限尚未逐分支复核；GameOfMir 与本服现有保底处理均不能代替火炬证据。本服当前差异见 `HANDOFF-PYSERVER.md` §231。
+- `UNKNOWN` 火炬近战/魔法伤害的最终上下限尚未逐分支复核；GameOfMir 与本服现有保底处理均不能代替火炬证据。本服当前差异见 `docs/handoff/archive-2026-12-a.md` §231。
 - `SOURCE（GameOfMir 旁支）` 命中公式：`Random(AttackTarget.m_btSpeedPoint) < m_btHitPoint` 否则伤害归零（`ObjBase.pas:21978/:22243-22247`）。`m_btHitPoint=DEFHIT(5)+Bonus.Hit/BonusTick.Hit`（`:18563-18568`），`DEFSPEED=15`、道士 +3（`M2Share.pas:128-129`）；职业系数战 Hit20/Speed35、法 25/35、道 30/30（`:1725-1727`）。火炬待复核。
 - `SOURCE（GameOfMir 旁支）` 物理减伤 `armor=AClo+Random(AChi-AClo+1)`，魔法使用 MAC 同理（`ObjBase.pas:22414-22458`）。魔法盾 `(Level+2)*8/100`、护身戒指 `Round(damage*1.5)` 转 MP、麻痹 `Random(AntiPoison+5)=0` 等也均为 GameOfMir 线索，火炬未核前不得合并成共同原版结论。
 - `SOURCE（GameOfMir 旁支）` 攻击间隔 `Max(0,900-m_nHitSpeed*25)`（`ObjBase.pas:8774`）。玩家暴击未找到直接依据；怪物 `TDoubleCriticalMonster` 双次攻击不能证明玩家也有同式暴击。
@@ -125,11 +125,11 @@ else:                              exp - Round((exp/15) * (player_level - (mon_l
 ### 4.4 技能与魔法
 
 - `SOURCE` 法师/道士魔法伤害掷点：法师 `GetAttackPower(GetPower(MPow) + MC底, MC高-MC底+1)`，道士同式取 SC；火炬 `GetRPow` 见 `Magic.pas:442-448`。治疗术与群体治愈为 `GetAttackPower(GetPower(MPow)+SC底*2, (SC高-SC底)*2+1)`（火炬 `Magic.pas:708-711/:725-728`）。
-- `SOURCE` **魔法对动物存在蓝本冲突**：火炬延迟魔法结算在 `target.RaceServer >= RC_ANIMAL` 时执行 `magpwr := Round(magpwr * 1.2)`（`ObjBase.pas:7403-7405`）；GameOfMir 旁支对应位置是 `Round(nPower / 1.2)`（`ObjBase.pas:4577-4578`）。本服对齐基准应记火炬 **×1.2**；当前采用哪个分支属于实现/定制状态，见 `HANDOFF-PYSERVER.md` §232。
+- `SOURCE` **魔法对动物存在蓝本冲突**：火炬延迟魔法结算在 `target.RaceServer >= RC_ANIMAL` 时执行 `magpwr := Round(magpwr * 1.2)`（`ObjBase.pas:7403-7405`）；GameOfMir 旁支对应位置是 `Round(nPower / 1.2)`（`ObjBase.pas:4577-4578`）。本服对齐基准应记火炬 **×1.2**；当前采用哪个分支属于实现/定制状态，见 `docs/handoff/archive-2026-12-a.md` §232。
 - `SOURCE` **魔法 PvP**：火炬施法闸门只有 `IsProperTarget`，没有 Monster-only 过滤；敌我判定由目标规则决定。魔法命中条件 `target.AntiMagic <= Random(10)` 见火炬 `Magic.pas:552/:612/:861`。
 - `SOURCE` **魔法飞行队列**：火炬火球(1)/大火球(5) 延迟 600ms（`Magic.pas:563`），雷电(11)/灭天火(35) 600ms（`:627`），灵魂火符(13) 1200ms（`:871`）。结算为伤害门槛→记仇→动物倍率→逐轴 ±2 坐标复核→伤害（`ObjBase.pas:7392-7410`）。这里“MISS 也记仇”仅指走位导致坐标复核不命中；AntiMagic 在施法时闪避的分支不产生这次记仇。
 - `SOURCE` **红毒/绿毒**：红毒不是降 AC，而是受击伤害与装备磨损均 ×1.2（火炬 `ObjBase.pas:3477-3484`）；绿毒每 2500ms 一跳并清回血 tick（火炬 `ObjBase.pas:7895-7908`）。
-- `SOURCE` 骷髅、神兽、诱惑怪共用 `SlaveList`（火炬 `ObjBase.pas:5985`）；骷髅与神兽上限均 1（火炬 `Magic.pas:916/:960`）。**火炬诱惑上限是 `2+shocklevel`，即随技能等级为 2～5**（`Magic.pas:109`）；GameOfMir 的固定配置 5 是旁支差异。本服当前选择见 `HANDOFF-PYSERVER.md` §230。
+- `SOURCE` 骷髅、神兽、诱惑怪共用 `SlaveList`（火炬 `ObjBase.pas:5985`）；骷髅与神兽上限均 1（火炬 `Magic.pas:916/:960`）。**火炬诱惑上限是 `2+shocklevel`，即随技能等级为 2～5**（`Magic.pas:109`）；GameOfMir 的固定配置 5 是旁支差异。本服当前选择见 `docs/handoff/archive-2026-12-a.md` §230。
 - `SOURCE` 火炬 2003-04 版中灭天火的 MagicId 是 **35**，37 是气功波；未检出 GameOfMir 新技能结冰掌(44)。不同蓝本的技能 ID 不得混写，当前复刻缺口见 `HANDOFF-PYSERVER.md`。
 - `INFERRED` **社区实测倍率，非 Delphi 权威**（L8，仅供调优假设，禁止据此硬改）：战士刺杀 40/60/80/100%、半月 15/23/30/38%、烈火 1.4/1.8/2.2/2.6（`docs/GAME_DATA_REFERENCE/BILIBILI-BV1LwrCYdEFJ…md`）；法师雷电 24-31…40-67 +100% 魔法力、生物 83%/不死 125%（`BILIBILI-BV1xE4F65Efa…md:22-29`）；道士治愈 4-6…14-21、火符 13-16…24-35 +96% 道术（`BILIBILI-BV1YFxv6nEsC…md:22-27`）。视频口径为 996 引擎/官服，绿毒机制与官服不同。
 - `SOURCE` MP 消耗原式为 `Round(Spell/(MaxTrainLevel+1)*(lv+1)) + DefSpell`（火炬 `ObjBase.pas:7080-7084`）；把分母固定写成 4 必须先证明模板 `MaxTrainLevel+1=4`。熟练度施法 +1~3；技能学习等级与样例数值见 L7 `Magic.csv`，当前实现状态见 HANDOFF。
@@ -190,7 +190,7 @@ else:                              exp - Round((exp/15) * (player_level - (mon_l
 ### 4.10 本服特有功能（非原版，明确隔离）
 
 以下为本服新增，**不得当作原版行为**：在线托管 AutoPilot（`autopilot.py`）、离线修炼 AFK（`afk.py`）、AI Bot 玩家（`bots.py`）、限时活动（`weekend.py`）、mod 内容包（`mods.py`）。
-例如托管近掉落豁免（≤3 格先捡再打，`HANDOFF-PYSERVER.md` §235）是本服策略，与原版无关。
+例如托管近掉落豁免（≤3 格先捡再打，`docs/handoff/archive-2026-12-a.md` §235）是本服策略，与原版无关。
 
 ## 5. Entities
 
@@ -279,7 +279,7 @@ else:                              exp - Round((exp/15) * (player_level - (mon_l
 3. 实测 PK/灰名/红名/竞技场与守卫目标选择，对照 §4.9 各阈值。
 4. 对照 L1 逐行复核 `docs/GAME_DATA_REFERENCE/` 中标记为非权威的社区数值。
 
-**注意**：CLAUDE.md 强制规则 1 要求「修 bug 必须本地起服务实测」，与本文档 `VERIFIED=0`（原版实机未验证）是两件事——前者是本复刻的运行验证，后者是原版行为验证，不可互相替代。
+**注意**：CLAUDE.md 强制工作规则 1 推荐「修 bug 本地起服务实测，未实测须标注」，与本文档 `VERIFIED=0`（原版实机未验证）是两件事——前者是本复刻的运行验证，后者是原版行为验证，不可互相替代。
 
 ## 12. Known Issues & Unknowns
 
