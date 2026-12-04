@@ -113,5 +113,9 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 
 ## §262 尸王殿开洞概率定量 + 守门僵尸 mod（2026-12-05，指向 HANDOFF-MODS §8）
 - 12-04 用户追问 §227 洞门修复后的实际可达性：定量实测 D406 单掷命中门格仅 **4/8280 ≈ 1/2070**（僵尸2 出生须恰好落在 4 门格），叠加出土/踩格/5 分钟窗口后尸王殿在本服体量下近乎封死，技能书掉落链断。用户拍板「门格旁增设僵尸2 刷新点」并做成**可随时关闭的 mod**（纯数据，零代码）。
-- 实现、实测比率（44~57%，放大 ~900×）、全部验证数字与边界见 `HANDOFF-MODS.md` §8；玩家视角口径已同步 `docs/SHIWANGDIAN_PLAYER_GUIDE.md`（拟并入 wiki，未发布）。GAME.md 不动（本服定制，非原版证据变更）。后续用户拍板：shiwang-gate 整目录入库（.gitignore 放行）并在**线上启用**——mods.server.json 加 id、scp mod 目录+开关文件、`docker compose restart jootm2`，容器 banner 与 `/api/status` 200 已核验（镜像未动，详见 HANDOFF-MODS §8 线上启用一节）。随本轮提交。
+- 实现、实测比率（44~57%，放大 ~900×）、全部验证数字与边界见 `HANDOFF-MODS.md` §8；玩家视角口径已同步 `docs/SHIWANGDIAN_PLAYER_GUIDE.md`（拟并入 wiki，未发布）。GAME.md 不动（本服定制，非原版证据变更）。后续用户拍板：shiwang-gate 整目录入库（.gitignore 放行）并在**线上启用**——mods.server.json 加 id、scp mod 目录+开关文件、`docker compose restart jootm2`，容器 banner 与 `/api/status` 200 已核验（镜像未动，详见 HANDOFF-MODS §8 线上启用一节）。随本轮提交（`fb75c51`）。
+
+## §263 /api/status 返回生效 mod 列表（2026-12-05，用户要求）
+- `service.py handle_admin`：status 新增 `mods` 字段 = 启动时实际生效的 ModSet（加载顺序原样），每项 `{id, name, version}` 取自 mod.json，运维核对线上内容包不再需要翻容器日志。纯增量：既有消费方（bench/deploy_image/e2e 脚本）只判 200 或读旧字段，无断言冲突。
+- 验证：本地 8107 实测返回 5 项（ddtl-sample/chenchen/chenchen5/wagon/shiwang-gate，含中文名与版本）；回归 `test_pyserver` 152/0、`test_tick_systems` 190/1（洞蛆1 既有）、`test_hole_gate` 15/0。线上生效需随下次 `deploy_image.sh` 部署（本轮未提交未部署）。
 

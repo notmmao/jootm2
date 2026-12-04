@@ -1388,6 +1388,12 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                 plyr = next((pl for pl in players if pl.name == pv.get("name")), None)
                 if plyr is not None and not getattr(plyr, "is_bot", False):
                     ap_n += 1        # 只统计真人的在线托管，Bot 挂的 pilot 不算
+            # mods=启动时实际生效的 mod（加载顺序原样，用户 2026-12-05）：
+            # 运维核对线上开了哪些内容包，不用翻容器日志。
+            mods_info = [{"id": m.id,
+                          "name": str(m.manifest.get("name", m.id)),
+                          "version": str(m.manifest.get("version", ""))}
+                         for m in self.config.mods.mods]
             return encode({
                 "onlinePlayers": world.online_count(),
                 "realPlayers": len(players) - bots_n - afk_n,
@@ -1398,6 +1404,7 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                 "uptimeMs": now_ms() - self.started_at,
                 "playerSpawnX": self.config.player_spawn_x,
                 "playerSpawnY": self.config.player_spawn_y,
+                "mods": mods_info,
             })
         if path == "/api/players":
             return encode({"players": [
