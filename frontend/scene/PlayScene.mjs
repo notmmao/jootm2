@@ -284,6 +284,8 @@ export class PlayScene extends Scene {
             showHpLabel: pref('jootm2.showHpLabel', true),
             hoverNamesOnly: pref('jootm2.nameOnFocusOnly', false),
             nameStyle,
+            // 左侧血球/魔法球数字（2026-12-04 用户要求）：默认开，菜单可关回原版纯图形。
+            showVitalNumbers: pref('jootm2.showVitalNumbers', true),
         };
         this.mapActor.hudMode = this._hudMode;
         this._holding = false;       // 鼠标按住状态（按住持续移动，松开停止）
@@ -1408,12 +1410,20 @@ export class PlayScene extends Scene {
             enhanced: 'jootm2.hudEnhanced',
             showHpLabel: 'jootm2.showHpLabel',
             hoverNamesOnly: 'jootm2.nameOnFocusOnly',
+            showVitalNumbers: 'jootm2.showVitalNumbers',
         }[key];
         try { localStorage.setItem(storageKey, value ? '1' : '0'); } catch { /* 隐私模式 */ }
         if (this.mapActor) this.mapActor.hudMode = this._hudMode;
+        // 血球数字开关不改变 hp/mp 数值，_renderHud 的 _hudKey 判重会跳过重绘；
+        // 切换时强制作废一次缓存，数字立刻出现/消失，不用等下一次掉血。
+        if (key === 'showVitalNumbers') {
+            this._hudKey = null;
+            this._renderHud?.();
+        }
         this._syncHudBtn?.();
         this._syncHpBtn?.();
         this._syncNameBtn?.();
+        this._syncVitalBtn?.();
         this._log(`[系统] ${label}：${value ? '开' : '关'}`);
     }
 
@@ -1430,6 +1440,12 @@ export class PlayScene extends Scene {
     _toggleNameMode() {
         this._setHudPref('hoverNamesOnly', !this._hudMode.hoverNamesOnly,
             '名字仅在悬停时显示');
+    }
+
+    /** 左侧血球/魔法球数字（2026-12-04 用户要求）：默认开，菜单可关回原版纯图形。 */
+    _toggleVitalNumbers() {
+        this._setHudPref('showVitalNumbers', !this._hudMode.showVitalNumbers,
+            '血球/魔法球数字');
     }
 
     /** 名字显示风格：原版（默认）/ 当前改良。切换即时生效并持久化。 */
@@ -4289,9 +4305,16 @@ export class PlayScene extends Scene {
             nameBtn.textContent = `名字显示：${this._hudMode.hoverNamesOnly ? '悬停才显示' : '全部显示'}`;
             nameBtn.style.color = this._hudMode.hoverNamesOnly ? '#9fe08a' : '#ffe9a8';
         };
+        // 左侧血球/魔法球数字（2026-12-04 用户要求）：默认开，可关回原版纯图形。
+        const vitalBtn = mk('', () => this._toggleVitalNumbers());
+        this._syncVitalBtn = () => {
+            vitalBtn.textContent = `血球数字：${this._hudMode.showVitalNumbers ? '开' : '关（原版）'}`;
+            vitalBtn.style.color = this._hudMode.showVitalNumbers ? '#9fe08a' : '#ffe9a8';
+        };
         this._syncHudBtn();
         this._syncHpBtn();
         this._syncNameBtn();
+        this._syncVitalBtn();
         mk('背包 (F9)', () => { this._closeSystemMenu(); this._toggleBag(); });
         mk('状态 (F10)', () => { this._closeSystemMenu(); this.statePage = 0; this._toggleStateWin(); });
         mk('技能 (F11)', () => { this._closeSystemMenu(); this._openSkillSetup(); });
@@ -7134,6 +7157,37 @@ export class PlayScene extends Scene {
                     ctx.drawImage(d.canvas, half + 1, mpTop, w - half - 1, h - mpTop, half + 1, mpTop, w - half - 1, h - mpTop);
                 }
             }
+        }
+        // 血球/魔法球数字（2026-12-04 用户要求，菜单开关；原版纯图形无数字）
+        if (this._hudMode?.showVitalNumbers) {
+            this._drawVitalNumbers(ctx, p, this.vitalsCanvas.width,
+                this.vitalsCanvas.height, p.job === 0 && p.level < 26);
+        }
+    }
+
+    /** 血球/魔法球上的 HP/MP 数字。独立成方法只为离线单测方便：
+     *  只读 ctx 与数值，不依赖纹理或 DOM；开关判定在 _renderVitals。
+     *  普通球 Prguse[4] 左半 HP / 右半 MP；武士 lv<26 单红球只标 HP。 */
+    _drawVitalNumbers(ctx, p, w, h, warrior) {
+        const hp = Math.max(0, Math.ceil(p.hp || 0));
+        const mp = Math.max(0, Math.ceil(p.mp || 0));
+        ctx.font = '10px SimSun,serif';
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.lineWidth = 2;
+        ctx.strokeStyle = '#000';
+        ctx.fillStyle = '#fff';
+        const y = Math.round(h / 2);
+        const hpText = `${hp}/${p.maxHp || 0}`;
+        const hpX = warrior ? Math.round(w / 2) : (w >> 1) / 2;
+        ctx.strokeText(hpText, hpX, y);
+        ctx.fillText(hpText, hpX, y);
+        if (!warrior) {
+            const half = w >> 1;
+            const mpText = `${mp}/${p.maxMp || 0}`;
+            const mpX = half + (w - half) / 2;
+            ctx.strokeText(mpText, mpX, y);
+            ctx.fillText(mpText, mpX, y);
         }
     }
 

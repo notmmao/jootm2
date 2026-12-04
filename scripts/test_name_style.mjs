@@ -75,6 +75,24 @@ function check(name, cond, detail = '') {
     const { texts } = capture(self, 'original');
     check('原版·自己名字始终显示', texts.some(t => t.text === 'TestHero'));
 }
+// 2026-12-04 用户：其他玩家总是显示名字和血条（只改时机，不改原版风格口径）
+{
+    const other = { ...baseMonster, name: '别的法师', type: 'player', isSelf: false, isFocus: false, level: 0 };
+    const { texts, rects } = capture(other, 'original');
+    const name = texts.find(t => t.text === '别的法师');
+    check('原版·其他玩家未选中也显示名字', !!name, texts.map(t => t.text).join(','));
+    check('原版·其他玩家名字仍在躯干(anchorY-17)', name && Math.abs(name.y - (AY - 17)) < 0.01, `y=${name?.y}`);
+    check('原版·其他玩家名字无 Lv', name && !name.text.includes('Lv'), name?.text);
+    check('原版·其他玩家未选中也显示血条', rects.some(r => r.h === 6), JSON.stringify(rects));
+    check('原版·其他玩家血条带数字(30/50)', texts.some(t => t.text === '30/50'), texts.map(t => t.text).join(','));
+}
+{
+    // PlayScene 快照对尸体置 name='' / maxHp=0（DrawScrn.pas:306 not m_boDeath）
+    const corpse = { name: '', type: 'player', hp: 0, maxHp: 0, dead: true, isSelf: false, isFocus: false };
+    const { texts, rects } = capture(corpse, 'original');
+    check('原版·尸体不显示名字', !texts.some(t => t.text === '倒地玩家'), texts.map(t => t.text).join(','));
+    check('原版·尸体不显示血条', !rects.some(r => r.h === 6), JSON.stringify(rects));
+}
 
 // ---- 当前改良风格 ----
 {

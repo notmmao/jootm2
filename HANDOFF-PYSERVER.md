@@ -706,3 +706,15 @@ compose 的 `image: jootm2:python` 名字不变，`docker tag` 打回本地名�
 - **入库**：`.gitignore` 给 chenchen 加精确白名单——只放行 `Market_Def/*.txt` 对话配置（纯文本需追踪），`Data/` 图集与 `art/` 出图（含人物照片衍生物）仍按约定不入库；部署脚本 scp 从本地目录上传，不依赖入库。
 - **验证**：新增 `scripts/test_chenchen_dialog.py` **41/0**（纯对话结构、7 按钮、各段返回按钮、按钮跳转台词命中、6 岁口吻特征）；真实起服探针确认服务端从 mod 加载该脚本（7 段齐全、主界面 7 按钮、爸爸段台词命中）。
 - **状态**：与 §253 一并提交部署。
+
+## §256 UI 调整：其他玩家常显名字/血条 + 血球数字开关（2026-12-04）
+
+- **需求**：① 看到其他玩家总是显示名字和血条；②自己左侧球形 HP/MP 指示器显示数字，菜单可开关。
+- **① 其他玩家常显（`frontend/map/MapActor.mjs` `_drawHeadHud`）**：只在原版风格分支的显示**时机**上加入 `e.type === 'player'`——`showHp` 与 `showName` 都放行玩家，不碰「名字在躯干 anchorY-17 / 无 Lv / 血条带 HP 数字 / NPC 无血条 / 尸体不画」这些既有口径；`'current'` 改良风格不变。属用户定制，不宣称原版保真（原版 DrawScrn.pas:309-326 只画 FocusCret）。
+- **② 血球数字（`frontend/scene/PlayScene.mjs`）**：
+  - `_hudMode.showVitalNumbers` 默认 `true`（用户要看到数字，开箱即用），localStorage 键 `jootm2.showVitalNumbers`；`_setHudPref` 加映射与 `_syncVitalBtn` 刷新，`_toggleVitalNumbers` 为菜单回调。切换时强制 `_hudKey=null` 并调 `_renderHud()`——否则数值未变时判重会跳过重绘，数字要等下次掉血才出现。
+  - `_renderVitals()` 末尾按开关调抽出的 `_drawVitalNumbers(ctx,p,w,h,warrior)`：普通球 Prguse[4] 左半 HP 中心 x=23 / 右半 MP 中心 x=69，武士 lv<26 单红球只标 HP 居中 x=48；`hp/maxHp`、`mp/maxMp`，10px SimSun 白字黑边 2px、`textBaseline='middle'` 纵向居中 y=h/2。不重新请求任何素材（原 HUD 纹理与尺寸不变），符合带宽窄原则。
+  - 系统菜单新增「血球数字：开 / 关（原版）」按钮，位于「名字显示」之后。
+- **改动文件**：`frontend/map/MapActor.mjs`、`frontend/scene/PlayScene.mjs`、`scripts/test_name_style.mjs`（新增 6 项玩家/尸体断言）、`scripts/test_vital_numbers.mjs`（新建，23 项）、`scripts/test_hud_prefs_ui.py`（新建，Playwright 端到端 11 项）。
+- **验证（全 3.10/3.9 分工按约定）**：`node --check` 四个 mjs 全过；`test_name_style` **22/0**、`test_vital_numbers` **23/0**、`test_hud_prefs_ui`（Python39 Playwright 起临时服）**11/0**——含菜单点击后 localStorage 0/1 与内存状态同步、浏览器内 `_drawHeadHud` 实测其他玩家名字/血条/数字；既有 `test_pk_name_color_ui` **7/0**（白/黄/红/灰名着色未受影响）。
+- **状态**：本地未提交、未部署。按用户约定不自动 commit；等用户实机确认后再走提交/部署。
