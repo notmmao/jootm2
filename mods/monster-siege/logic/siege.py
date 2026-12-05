@@ -199,25 +199,33 @@ class Siege:
         self.spawned_ids.clear()
         self.guard_ids.clear()
         self.last_guard_scan = 0
+        print(f"[siege] 活动开始: {'强制' if forced else '自动'} "
+              f"地图={self.cfg['map']} 批次={len(self.waves)} "
+              f"窗口={self.in_window()} 服务器时间={datetime.now():%Y-%m-%d %H:%M:%S}")
         self._announce("[怪物攻城] 大批怪物正在涌入比奇城，勇士们准备迎战！")
 
     def _stop(self, now: int) -> None:
         was_running = self.phase == "running"
+        alive = self._alive_count() if was_running else 0
         self.phase = "idle"
         self.forced = False
         if was_running and self.cfg.get("cleanup"):
             self._cleanup()
         if was_running:
+            print(f"[siege] 活动结束: 存活={alive} 清场={bool(self.cfg.get('cleanup'))}")
             self._announce("[怪物攻城] 怪物已被击退，比奇城恢复平静。")
 
     def _cleanup(self) -> None:
         """活动结束清场：只移除实体，不发掉落，不写经验（玩家打死的另算）。"""
+        removed = 0
         for mid in list(self.spawned_ids):
             m = self.w.actor(mid)
             if isinstance(m, Monster) and m.alive:
                 self.w.remove_actor(mid)
+                removed += 1
         self.spawned_ids.clear()
         self.guard_ids.clear()
+        print(f"[siege] 清场完毕: 移除 {removed} 只活动怪")
 
     # ---- 刷怪 / 锁定守卫 ---------------------------------------------------
 
@@ -239,6 +247,7 @@ class Siege:
         if t is None:
             print(f"[siege] 找不到怪物模板 {wave.name}，跳过本批")
             return
+        spawned = 0
         for _ in range(wave.count):
             if self._alive_count() >= self.cfg["max_alive"]:
                 break
@@ -251,6 +260,10 @@ class Siege:
             m.no_respawn = True
             self.spawned_ids.add(m.id)
             self.w.broadcast_entity_add(m)
+            spawned += 1
+        print(f"[siege] 批次 {self.wave_index + 1}/{len(self.waves)} 刷怪: "
+              f"{wave.name} 计划={wave.count} 实际={spawned} "
+              f"@({wave.x},{wave.y})±{wave.radius} 存活合计={self._alive_count()}")
 
     def _spawn_due_waves(self, now: int) -> None:
         elapsed = now - self.started_ms
@@ -336,6 +349,7 @@ class Siege:
         sub = args[1].lower() if len(args) > 1 else "status"
         now = now_ms()
         w = self.w
+        print(f"[siege] GM 命令: @攻城 {sub} by {getattr(p, 'name', '?')}")
         if sub in ("start", "开始", "开"):
             if self.phase == "running":
                 w.send_system(p, "[怪物攻城] 活动已在进行中。")
