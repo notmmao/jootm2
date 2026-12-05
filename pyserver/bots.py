@@ -290,7 +290,9 @@ class Bot:
         mgr = self.manager.service.autopilot
         pilot = mgr.get(self.p)
         if pilot is None or not pilot.active:
-            mgr.enable(self.p, normalize_preset(self.cfg.get("preset") or "safe"))
+            mgr.enable(self.p, normalize_preset(self.cfg.get("preset") or "safe",
+                                                allow_internal=True),
+                       allow_internal=True)
             pilot = mgr.get(self.p)
             if pilot is not None:
                 pilot.avoid_real_targets = True

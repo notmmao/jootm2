@@ -184,7 +184,7 @@ def main() -> int:
 
             print("\n=== 设定计划 / 服务端回读 ===")
             page.fill("#afkMinutes", "60")
-            page.select_option("#afkPreset", "efficient")
+            page.check("#afkIgnoreDc")   # 2026-12-05：三档收敛，改用无视 DC 开关
             page.click("#afkSetBtn")
             page.wait_for_function(
                 "document.querySelector('#afkSetBtn').textContent === '取消计划'",
@@ -196,6 +196,9 @@ def main() -> int:
                   json.dumps(last, ensure_ascii=False)[:120])
             check("服务端回读 plan 不为空",
                   isinstance(last.get("plan"), dict) and last["plan"].get("minutes", 0) >= 10,
+                  json.dumps(last.get("plan"), ensure_ascii=False))
+            check("服务端回读 plan.ignoreDc=true",
+                  isinstance(last.get("plan"), dict) and last["plan"].get("ignoreDc") is True,
                   json.dumps(last.get("plan"), ensure_ascii=False))
             check("面板按钮已切换为「取消计划」", True)
 

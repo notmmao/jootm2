@@ -158,7 +158,7 @@ def main() -> int:
 
         print("\n=== 4. 再点一次才恢复 + 策略档白名单 ===")
         srv._autopilot(s, {"type": "autopilot", "action": "on", "preset": "safe"})
-        check("显式再开恢复托管", pilot.active and pilot.preset == "safe")
+        check("显式再开恢复托管", pilot.active and pilot.preset == DEFAULT_PRESET)
         progress_before = (p.level, p.exp, pilot.kills)
         end = advance(srv, 80, start=end + 6000)
         # 升级会让 exp 归零重算，单看 exp 会误判；用 (等级,经验,击杀) 综合判断
@@ -401,6 +401,31 @@ def main() -> int:
         tgt_old = pilot7._choose_target(w7, p7, cfg_old, route7, _now_ms())
         check("低 dc_cap 仍会过滤黑野猪", tgt_old is None,
               f"tgt={getattr(tgt_old, 'name', None)}")
+
+        # === 15b. 单档收敛 + 无视怪物 DC 开关（2026-12-05 用户拍板）=====
+        from pyserver.autopilot import normalize_preset, PRESETS as _PRESETS
+        check("玩家侧只有一个公开档",
+              [k for k, v in _PRESETS.items() if not v.get("hidden")] == [DEFAULT_PRESET])
+        check("Bot 内部 safe 档保留",
+              normalize_preset("safe", allow_internal=True) == "safe")
+        check("旧档名全部归一到均衡",
+              all(normalize_preset(x) == DEFAULT_PRESET
+                  for x in ("safe", "balanced", "efficient", "安全", "均衡", "效率")))
+        check("状态回包只暴露一档",
+              len(srv.autopilot.state_dict(p7, None, "safe")["presets"]) == 1)
+        cfg_ign = dict(cfg_old, ignore_monster_dc=True)
+        tgt_ign = pilot7._choose_target(w7, p7, cfg_ign, route7, _now_ms())
+        check("无视DC后低cap也能选中黑野猪", tgt_ign is not None
+              and tgt_ign.id == boar.id, f"tgt={getattr(tgt_ign, 'name', None)}")
+        far_ign = pilot7._nearest_monster(w7, p7, cfg_ign, _now_ms(), route7)
+        check("无视DC后兜底索敌也放行", far_ign is not None and far_ign.id == boar.id)
+        boar.x, boar.y = p7.x + 2, p7.y
+        check("无视DC后威胁判定同口径",
+              pilot7._nearby_threat(w7, p7, cfg_ign, _now_ms()))
+        boar.x, boar.y = p7.x + 4, p7.y
+        pilot7.ignore_monster_dc = True
+        check("开关由 adjust_cfg 注入决策内核",
+              pilot7.adjust_cfg(cfg_old)["ignore_monster_dc"] is True)
 
         # === 16. 残血怪补刀优先（2026-11-29 用户反馈）====================
         print("\n=== 16. 残血怪补刀优先 ===")

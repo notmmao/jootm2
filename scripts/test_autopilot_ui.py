@@ -163,6 +163,26 @@ def main() -> int:
                   "挖肉" in page.inner_text("#autoPilotStatus"),
                   page.inner_text("#autoPilotStatus"))
 
+            print("\n=== 「无视怪物 DC」勾选框（2026-12-05 新开关）===")
+            page.wait_for_selector("#autoPilotIgnoreDc", state="visible", timeout=5000)
+            check("无视DC勾选框已渲染", True)
+            check("档位下拉已移除（只留均衡档）",
+                  page.locator("#autoPilotPreset").count() == 0)
+            page.check("#autoPilotIgnoreDc")
+            page.wait_for_timeout(300)
+            check("勾选后状态条显示无视怪DC",
+                  "无视怪DC" in page.inner_text("#autoPilotStatus"),
+                  page.inner_text("#autoPilotStatus"))
+            check("勾选已持久化到 localStorage",
+                  page.evaluate("localStorage.getItem('jootm2.autopilotIgnoreDc')") == "1")
+            check("服务端已收到无视DC开关",
+                  api(base, "/api/autopilot")["pilots"][0]["ignoreDc"] is True)
+            page.uncheck("#autoPilotIgnoreDc")
+            page.wait_for_timeout(300)
+            check("取消勾选后恢复按DC选怪文案",
+                  "按DC选怪" in page.inner_text("#autoPilotStatus"),
+                  page.inner_text("#autoPilotStatus"))
+
             print("\n=== 手动接管 / 恢复 / 关闭 ===")
             page.evaluate("document.activeElement && document.activeElement.blur()")
             page.keyboard.press("1")       # 游戏动作键 → 立即接管
@@ -176,6 +196,7 @@ def main() -> int:
                 "document.querySelector('#autoPilotStatus').textContent.includes('托管中')",
                 timeout=10000)
             check("按 P 恢复托管", True)
+            page.wait_for_timeout(700)   # 避开前端 600ms 连点去抖
             page.keyboard.press("p")
             page.wait_for_function(
                 "document.querySelector('#autoPilotStatus').style.display === 'none'",

@@ -2542,7 +2542,8 @@ class OfflineAgentManager:
 
     # ---- 在线配置入口（WS `afk` 消息） ---------------------------------
 
-    def request_start(self, p, minutes: int, preset: str) -> tuple[bool, str, dict]:
+    def request_start(self, p, minutes: int, preset: str,
+                      ignore_dc: bool = False) -> tuple[bool, str, dict]:
         """在线时配置离线修炼计划；下线瞬间生效。"""
         cfg = self.service.config
         info = self.state_info(p)
@@ -2554,13 +2555,15 @@ class OfflineAgentManager:
         minutes = int(minutes)
         key = normalize_preset(preset)
         clipped = min(minutes, info["balance"], info["dailyRemaining"])
-        p.afk_plan = {"minutes": clipped, "preset": key}
+        p.afk_plan = {"minutes": clipped, "preset": key,
+                      "ignoreDc": bool(ignore_dc)}
         info = self.state_info(p)
         note = ""
         if clipped < minutes:
             note = f"（原计划 {minutes} 分钟，受余额/今日额度限制缩减）"
+        dc_note = "，无视怪物DC" if ignore_dc else ""
         return True, (f"已设定离线修炼计划：下线后自动修炼 {clipped} 分钟"
-                      f"（{PRESETS[key]['name']}档）{note}。"), info
+                      f"（{PRESETS[key]['name']}档{dc_note}）{note}。"), info
 
     def _validate_start(self, p, info: dict, minutes: int) -> tuple[bool, str]:
         """在线配置阶段的全部门禁；返回 (ok, 拒绝原因)。
@@ -2695,6 +2698,7 @@ class OfflineAgentManager:
         p.session.player_name = p.name
         p.afk_offline = True
         pilot = OfflinePilot(self, p.id, preset=plan.get("preset", DEFAULT_PRESET),
+                             ignore_monster_dc=bool(plan.get("ignoreDc", False)),
                              started_at=now_ms(),
                              exp_start=p.exp, level_start=p.level,
                              max_exp_start=p.max_exp, gold_start=p.gold,

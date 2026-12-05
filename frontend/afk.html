@@ -185,10 +185,10 @@ async function refresh() {
         $('afkBanner').className = 'banner' + (run ? '' : ' idle');
         $('afkBanner').textContent = run
             ? `● ${d.charName}（Lv${run.level}）正在修炼中 · ${run.map} · ${run.status || '进行中'}${d.plan ? '（下次下线还有 ' + d.plan.minutes + ' 分钟计划待生效）' : ''}`
-            : (d.plan ? `○ ${d.charName} 未在修炼，但有 ${d.plan.minutes} 分钟待生效计划（${d.plan.preset}档）——下次下线自动开始，可点下方按钮取消。`
+            : (d.plan ? `○ ${d.charName} 未在修炼，但有 ${d.plan.minutes} 分钟待生效计划（均衡档）——下次下线自动开始，可点下方按钮取消。`
                       : `${d.charName} 当前未在修炼，也没有待生效计划。`);
         if (run) {
-            const presetName = ({safe: '安全', balanced: '均衡', efficient: '效率'})[run.preset] || run.preset;
+            const presetName = '均衡';   // 2026-12-05 起三档收敛为唯一档
             $('afkRunning').innerHTML = kv([
                 ['已修炼', fmtMin(run.elapsedMin) || '不足 1 分钟'],
                 ['剩余时长', fmtMin(run.remaining)],

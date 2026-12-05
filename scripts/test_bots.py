@@ -156,7 +156,7 @@ def main() -> int:
 
             # 打怪 Bot：AutoPilot 刚驱动过移动时，漫游不得再插一脚（双驱动=一直走）
             fighter = next(b for b in bots if b.p.name == "打怪丙")
-            srv.autopilot.enable(fighter.p, "safe")
+            srv.autopilot.enable(fighter.p, "safe", allow_internal=True)
             pilot = srv.autopilot.get(fighter.p)
             pilot.last_move_at = t
             fighter.last_move_at = 0
@@ -184,7 +184,8 @@ def main() -> int:
             srv.tick()
         pilot = srv.autopilot.get(fight.p)
         check("打怪 Bot 自动挂载 AutoPilot", pilot is not None)
-        check("策略档为 safe", pilot is not None and pilot.preset == "safe")
+        check("策略档为 safe", pilot is not None and pilot.preset == "safe",
+              f"preset={pilot.preset if pilot else None}")
         check("avoid_real_targets 开启", pilot is not None and pilot.avoid_real_targets)
         # Bot 必须像同级真人一样学过基础技能，否则命中点只有 DEF_HIT=5，
         # 打怪大量 MISS，看上去就是「被打不还手」（用户 2026-11-18 反馈）。

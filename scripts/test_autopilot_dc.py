@@ -107,10 +107,16 @@ def main() -> int:
         cs = mage_s.adjust_cfg(PRESETS["safe"])
         check("安全档法师 cap 低于红野猪", cs["dc_cap"] < 18,
               f"cap={cs['dc_cap']:.1f}")
-        mage_e = AutoPilot(srv.autopilot, p.id, preset="efficient")
-        ce = mage_e.adjust_cfg(PRESETS["efficient"])
-        check("效率档法师 cap 高于均衡档", ce["dc_cap"] > cm["dc_cap"],
-              f"balanced={cm['dc_cap']:.1f} efficient={ce['dc_cap']:.1f}")
+        # 三档已收敛：用 server.properties 系数覆盖验证「容忍线可上调」，
+        # 不再依赖已删除的 efficient 档。
+        tuning_high = {"balanced": {"base": 22, "hp_ref": 150, "hp_factor": 0.055,
+                                    "ac_factor": 0.3, "potion_bonus": 3,
+                                    "lo": 22, "hi": 42}}
+        shim_high = SimpleNamespace(config=replace(cfg, autopilot_dc_tuning=tuning_high),
+                                    world=w)
+        ce = dynamic_dc_cap(p, "balanced", shim_high, w)
+        check("配置覆盖可上调 DC 容忍线", ce > cm["dc_cap"],
+              f"balanced={cm['dc_cap']:.1f} tuned={ce:.1f}")
 
         tuning = {"balanced": {"base": 18, "hpFactor": 0, "acFactor": 0,
                                "potionBonus": 0, "hi": 18}}

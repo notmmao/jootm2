@@ -160,7 +160,7 @@ def main() -> int:
         ws.send({"type": "autopilot", "action": "status"})
         st = wait_msg(ws, "autopilotState")
         check("未开启时状态为 off", st is not None and not st.get("active"))
-        check("回包带三档策略", st is not None and len(st.get("presets", [])) == 3)
+        check("回包只带一个公开档", st is not None and len(st.get("presets", [])) == 1)
         st = send_and_wait(ws, {"type": "autopilot", "action": "on",
                                 "preset": "balanced"},
                            lambda m: m.get("active") is True)
@@ -189,8 +189,8 @@ def main() -> int:
         check("再次点击可恢复", st is not None)
         st = send_and_wait(ws, {"type": "autopilot", "action": "preset",
                                 "preset": "safe"},
-                           lambda m: m.get("preset") == "safe")
-        check("切换为安全档", st is not None)
+                           lambda m: m.get("preset") == "balanced")
+        check("旧安全档归一为均衡档", st is not None)
 
         print("\n=== 4. 关闭 / 断线即停 / 重登不恢复 ===")
         st = send_and_wait(ws, {"type": "autopilot", "action": "off"},

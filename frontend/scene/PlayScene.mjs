@@ -777,7 +777,7 @@ export class PlayScene extends Scene {
         // 执行逻辑全在服务端，这里只发消息并展示状态回包。
         this._auto = {
             active: false, paused: false, preset: this._loadAutoPreset(),
-            noButch: this._loadAutoNoButch(),
+            noButch: this._loadAutoNoButch(), ignoreDc: this._loadAutoIgnoreDc(),
             status: '', reason: '', route: '', kills: 0, presetNames: {},
             maint: null,
         };
@@ -818,25 +818,11 @@ export class PlayScene extends Scene {
             + `display:none;flex-direction:column;gap:${TP ? 8 : 5}px;padding:6px;box-sizing:border-box;`
             + 'background:rgba(12,12,12,.92);border:1px solid #8a7a4a;';
         this._autoMenuEl = autoMenu;
-        this._autoSel = document.createElement('select');
-        this._autoSel.id = 'autoPilotPreset';
-        this._autoSel.style.cssText = `width:${TP ? 110 : 78}px;height:${A_H - 4}px;box-sizing:border-box;`
-            + 'font-family:SimSun,serif;'
-            + `font-size:${TP ? 15 : 12}px;color:#ffe9a8;`
-            + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;';
-        for (const [id, label] of [['safe', '安全'], ['balanced', '均衡'],
-                                   ['efficient', '效率']]) {
-            const opt = document.createElement('option');
-            opt.value = id; opt.textContent = label;
-            this._autoSel.appendChild(opt);
-        }
-        this._autoSel.value = this._auto.preset;
-        this._autoSel.title = '托管策略档';
-        this._autoSel.addEventListener('change', () => this._changeAutoPreset(this._autoSel.value));
+        // 2026-12-05 用户拍板：安全/均衡/效率三档收敛为唯一的均衡档，
+        // 不再给玩家选择；下方用独立开关控制是否无视怪物 DC。
         const presetRow = document.createElement('div');
         presetRow.style.cssText = `display:flex;align-items:center;gap:6px;height:${A_H}px;color:#ffe9a8;`;
-        presetRow.appendChild(document.createTextNode('档位'));
-        presetRow.appendChild(this._autoSel);
+        presetRow.appendChild(document.createTextNode('档位：均衡'));
         autoMenu.appendChild(presetRow);
         // 「不挖肉」独立勾选框：覆盖档位默认（安全/均衡默认挖肉、效率默认不挖）。
         const noButchLabel = document.createElement('label');
@@ -856,6 +842,22 @@ export class PlayScene extends Scene {
         noButchLabel.appendChild(this._autoNoButch);
         noButchLabel.appendChild(document.createTextNode('不挖肉'));
         autoMenu.appendChild(noButchLabel);
+
+        // 「无视怪物 DC」独立开关：勾选后选怪不再被怪物攻击下限过滤，什么怪都会打。
+        // 与离线修炼共用同一偏好（localStorage），但各自发自己的消息。
+        const ignoreDcLabel = document.createElement('label');
+        ignoreDcLabel.id = 'autoPilotIgnoreDcLabel';
+        ignoreDcLabel.style.cssText = noButchLabel.style.cssText;
+        ignoreDcLabel.title = '勾选后无视怪物的最小攻击(DC)，任何怪都会打；死亡风险自负';
+        this._autoIgnoreDc = document.createElement('input');
+        this._autoIgnoreDc.id = 'autoPilotIgnoreDc';
+        this._autoIgnoreDc.type = 'checkbox';
+        this._autoIgnoreDc.checked = this._auto.ignoreDc;
+        this._autoIgnoreDc.style.cssText = this._autoNoButch.style.cssText;
+        this._autoIgnoreDc.addEventListener('change', () => this._changeIgnoreDc(this._autoIgnoreDc.checked));
+        ignoreDcLabel.appendChild(this._autoIgnoreDc);
+        ignoreDcLabel.appendChild(document.createTextNode('无视怪物DC'));
+        autoMenu.appendChild(ignoreDcLabel);
 
         // 「离线」入口：打开/关闭离线修炼面板（docs/OFFLINE-AFK-PROTOCOL.md）。
         // 不占快捷键；执行逻辑全在服务端，前端只发 afk 三动作并渲染回包。
@@ -968,12 +970,13 @@ export class PlayScene extends Scene {
     // 硬约束：托管实例只存在于服务端内存、绑真人会话；断线即停且不落库。
     // 前端只保存「上次选了哪一档」这个偏好，重进游戏永远是未开启状态。
     _loadAutoPreset() {
-        try { return localStorage.getItem('jootm2.autopilotPreset') || 'balanced'; }
-        catch { return 'balanced'; }
+        // 三档已收敛为一档；旧存档里残留的 safe/efficient 一律不再读取。
+        return 'balanced';
     }
 
     _saveAutoPreset(key) {
-        try { localStorage.setItem('jootm2.autopilotPreset', key); } catch { /* 隐私模式 */ }
+        // 保留方法兼容调用点，档位已固定，无需再写 localStorage。
+        void key;
     }
 
     _loadAutoNoButch() {
@@ -983,6 +986,16 @@ export class PlayScene extends Scene {
 
     _saveAutoNoButch(on) {
         try { localStorage.setItem('jootm2.autopilotNoButch', on ? '1' : '0'); }
+        catch { /* 隐私模式 */ }
+    }
+
+    _loadAutoIgnoreDc() {
+        try { return localStorage.getItem('jootm2.autopilotIgnoreDc') === '1'; }
+        catch { return false; }
+    }
+
+    _saveAutoIgnoreDc(on) {
+        try { localStorage.setItem('jootm2.autopilotIgnoreDc', on ? '1' : '0'); }
         catch { /* 隐私模式 */ }
     }
 
@@ -1024,7 +1037,8 @@ export class PlayScene extends Scene {
         let sent;
         if (turningOn) {
             sent = this.conn.send('autopilot', { action: 'on', preset: this._auto.preset,
-                                                 noButch: this._auto.noButch });
+                                                 noButch: this._auto.noButch,
+                                                 ignoreDc: this._auto.ignoreDc });
         } else {
             sent = this.conn.send('autopilot', { action: 'off' });
         }
@@ -1061,11 +1075,22 @@ export class PlayScene extends Scene {
         this._renderAuto();
     }
 
+    _changeIgnoreDc(on) {
+        if (!this._auto) return;
+        this._auto.ignoreDc = !!on;
+        this._saveAutoIgnoreDc(this._auto.ignoreDc);
+        // 未开启托管时只存偏好，下次开启时随 on 消息一并下发。
+        if (this._auto.active) {
+            this.conn.send('autopilot', { action: 'option', ignoreDc: this._auto.ignoreDc });
+        }
+        this._renderAuto();
+    }
+
     _changeAutoPreset(key) {
         if (!this._auto) return;
-        this._auto.preset = key;
-        this._saveAutoPreset(key);
-        if (this._auto.active) this.conn.send('autopilot', { action: 'preset', preset: key });
+        this._auto.preset = 'balanced';
+        this._saveAutoPreset(this._auto.preset);
+        if (this._auto.active) this.conn.send('autopilot', { action: 'preset', preset: this._auto.preset });
         this._renderAuto();
     }
 
@@ -1086,6 +1111,7 @@ export class PlayScene extends Scene {
         a.paused = !!msg.paused;
         a.preset = msg.preset || a.preset;
         a.noButch = !!msg.noButch;
+        a.ignoreDc = !!msg.ignoreDc;
         a.status = msg.status || '';
         a.reason = msg.reason || '';
         a.route = msg.route || '';
@@ -1099,6 +1125,7 @@ export class PlayScene extends Scene {
         if (msg.ok === false && msg.reason) this._log(`[托管] ${msg.reason}`, '#c04040');
         this._saveAutoPreset(a.preset);
         this._saveAutoNoButch(a.noButch);
+        this._saveAutoIgnoreDc(a.ignoreDc);
         this._renderAuto();
     }
 
@@ -1107,8 +1134,8 @@ export class PlayScene extends Scene {
         if (!a || !this._autoBtn || !this._autoStatusEl) return;
         this._autoBtn.textContent = a.active ? '停止 [P]' : '托管 [P]';
         this._autoBtn.style.color = a.active ? '#ffd0d0' : '#ffe9a8';
-        this._autoSel.value = a.preset;
         if (this._autoNoButch) this._autoNoButch.checked = a.noButch;
+        if (this._autoIgnoreDc) this._autoIgnoreDc.checked = a.ignoreDc;
         const maintOn = !!(a.maint && a.maint.running);
         const cleanOn = maintOn && a.maint.mode === 'clean';
         if (this._maintBtn) {
@@ -1123,7 +1150,9 @@ export class PlayScene extends Scene {
         const name = a.presetNames[a.preset] || fallback[a.preset] || a.preset;
         let text = '';
         if (a.active) {
-            text = `托管中 · ${name}档 · ${a.noButch ? '不挖肉' : '挖肉'} · ${a.status || '搜索中'} · 手动操作自动接管`;
+            text = `托管中 · ${name}档 · ${a.noButch ? '不挖肉' : '挖肉'}`
+                + ` · ${a.ignoreDc ? '无视怪DC' : '按DC选怪'}`
+                + ` · ${a.status || '搜索中'} · 手动操作自动接管`;
         } else if (a.paused) {
             text = `托管已暂停 · ${a.reason || '手动接管'} · 按 P 恢复`;
         }
@@ -1211,21 +1240,7 @@ export class PlayScene extends Scene {
 
         const presetRow = document.createElement('div');
         presetRow.style.cssText = 'padding:4px 10px 0 10px;display:flex;align-items:center;gap:6px;';
-        presetRow.appendChild(document.createTextNode('策略档：'));
-        const sel = document.createElement('select');
-        sel.id = 'afkPreset';
-        sel.style.cssText = `width:${TP ? 96 : 78}px;height:${RH - 4}px;box-sizing:border-box;`
-            + 'font-family:SimSun,serif;'
-            + `font-size:${FS}px;color:#ffe9a8;`
-            + 'background:rgba(16,16,16,.75);border:1px solid #8a7a4a;';
-        for (const [id, label] of [['safe', '安全'], ['balanced', '均衡'],
-                                   ['efficient', '效率']]) {
-            const opt = document.createElement('option');
-            opt.value = id; opt.textContent = label;
-            sel.appendChild(opt);
-        }
-        sel.value = (this._auto && this._auto.preset) || 'balanced';   // 复用托管三档的默认偏好
-        presetRow.appendChild(sel);
+        presetRow.appendChild(document.createTextNode('策略档：均衡'));
         presetRow.appendChild(document.createTextNode('修炼分钟：'));
         const minutes = document.createElement('input');
         minutes.id = 'afkMinutes';
@@ -1240,6 +1255,26 @@ export class PlayScene extends Scene {
         minutes.addEventListener('keydown', (e) => e.stopPropagation());
         presetRow.appendChild(minutes);
         p.appendChild(presetRow);
+
+        // 「无视怪物 DC」开关：与在线托管共用同一偏好，随 afk start 消息下发。
+        const dcLabel = document.createElement('label');
+        dcLabel.id = 'afkIgnoreDcLabel';
+        dcLabel.style.cssText = `padding:4px 10px 0 10px;display:flex;align-items:center;`
+            + `gap:6px;font-size:${FS}px;color:#ffe9a8;cursor:pointer;`;
+        dcLabel.title = '勾选后离线修炼无视怪物最小攻击(DC)，什么怪都会打';
+        const dcBox = document.createElement('input');
+        dcBox.id = 'afkIgnoreDc';
+        dcBox.type = 'checkbox';
+        dcBox.checked = this._loadAutoIgnoreDc();
+        dcBox.style.cssText = 'margin:0;accent-color:#8a7a4a;cursor:pointer;'
+            + (TP ? 'width:20px;height:20px;' : '');
+        dcBox.addEventListener('change', () => {
+            this._saveAutoIgnoreDc(dcBox.checked);
+            if (this._auto) this._auto.ignoreDc = dcBox.checked;
+        });
+        dcLabel.appendChild(dcBox);
+        dcLabel.appendChild(document.createTextNode('无视怪物DC（什么怪都打）'));
+        p.appendChild(dcLabel);
 
         const btnRow = document.createElement('div');
         btnRow.style.cssText = 'padding:6px 10px 0 10px;';
@@ -1284,7 +1319,8 @@ export class PlayScene extends Scene {
         const mapSpan = document.getElementById('afkMap');
         const reason = document.getElementById('afkReason');
         const setBtn = document.getElementById('afkSetBtn');
-        const sel = document.getElementById('afkPreset');
+        const dcBox = document.getElementById('afkIgnoreDc');
+        if (dcBox) dcBox.checked = this._loadAutoIgnoreDc();
         if (!bal || !setBtn) return;
         if (st) {
             bal.textContent = `${st.balance} / ${st.poolCap} 分钟`;
@@ -1294,7 +1330,9 @@ export class PlayScene extends Scene {
             const allowed = st.excludedMaps ? !st.excludedMaps.includes(m.name) : true;
             mapSpan.textContent = `${m.title}（${allowed ? '允许离线修炼' : '禁止离线修炼'}）`;
             mapSpan.style.color = allowed ? '#ffe9a8' : '#d06060';
-            if (sel) sel.value = (st.plan && st.plan.preset) || sel.value;
+            if (dcBox && st.plan && typeof st.plan.ignoreDc === 'boolean') {
+                dcBox.checked = !!st.plan.ignoreDc;
+            }
             if (st.plan && st.plan.minutes) {
                 const mi = document.getElementById('afkMinutes');
                 if (mi && document.activeElement !== mi) mi.value = st.plan.minutes;
@@ -1313,13 +1351,14 @@ export class PlayScene extends Scene {
             this.conn.send('afk', { action: 'stop' });
             return;
         }
-        const sel = document.getElementById('afkPreset');
         const mi = document.getElementById('afkMinutes');
+        const dcBox = document.getElementById('afkIgnoreDc');
         const minutes = mi ? Math.floor(Number(mi.value) || 0) : 240;
         this.conn.send('afk', {
             action: 'start',
             minutes,
-            preset: (sel && sel.value) || 'balanced',
+            preset: 'balanced',
+            ignoreDc: !!(dcBox && dcBox.checked),
         });
     }
 

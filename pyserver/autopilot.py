@@ -157,33 +157,32 @@ KITE_STRONG_HP = 200
 FINISH_WOUNDED_BONUS = 4.0        # score *= 1 + bonus*(1 - hp/max_hp)
 FINISH_FOCUS_MS = 6_000           # 受伤目标锁定时长，每次续选刷新
 
-# ---- 默认策略档（管理员预置，玩家只选档）--------------------------------
+# ---- 唯一策略档（2026-12-05 用户拍板：三档收敛为一档）--------------------
+# 保留 balanced 的参数（原默认档）：允许高 3 级怪、血线 55% 喝药、会挖肉。
+# 旧的 safe/efficient 只作为别名归一，不再出现在前端档位选择与状态回包中，
+# 老存档/旧消息里的档位名仍可加载，不会被 KeyError 打断。
 PRESETS: dict[str, dict] = {
-    "safe": {
-        "name": "安全", "level_delta": 0, "sight": 9, "loot_sight": 6,
-        "potion_hp": 0.70, "retreat_hp": 0.42,
-        "max_target_dc": 12,
-        "pickup_min_price": 0, "thrust": False, "butch": True,
-        "desc": "只打不高于自身等级的怪，血线 70% 喝药、法师蓝不够放技能才喝，顺手挖肉赚钱",
-    },
     "balanced": {
         "name": "均衡", "level_delta": 3, "sight": 12, "loot_sight": 8,
         "potion_hp": 0.55, "retreat_hp": 0.28,
         "max_target_dc": 18,
         "pickup_min_price": 0, "thrust": True, "butch": True,
-        "desc": "默认档，允许高 3 级的怪，血线 55% 喝药、法师蓝不够放技能才喝，顺手挖肉赚钱",
+        "desc": "唯一档：允许高 3 级的怪，血线 55% 喝药、法师蓝不够放技能才喝，顺手挖肉赚钱",
     },
-    "efficient": {
-        "name": "效率", "level_delta": 8, "sight": 12, "loot_sight": 10,
-        "potion_hp": 0.45, "retreat_hp": 0.20,
-        "max_target_dc": 26,
-        "pickup_min_price": 50, "thrust": True, "butch": False,
-        "desc": "接受高 8 级的怪、只捡值钱物品，法师蓝不够放技能才喝，不挖肉专注升级",
+    # AI Bot 专用内部档：不出现在前端选择/状态回包，避免本次单档收敛
+    # 悄悄改变机器人玩家的行为（Bot 使用 safe 参数已稳定运行多周）。
+    "safe": {
+        "name": "安全", "level_delta": 0, "sight": 9, "loot_sight": 6,
+        "potion_hp": 0.70, "retreat_hp": 0.42,
+        "max_target_dc": 12,
+        "pickup_min_price": 0, "thrust": False, "butch": True,
+        "hidden": True,
+        "desc": "内部档：AI Bot 专用，玩家不可选",
     },
 }
 DEFAULT_PRESET = "balanced"
-PRESET_ALIASES = {"安全": "safe", "均衡": "balanced", "效率": "efficient",
-                  "safe": "safe", "balanced": "balanced", "efficient": "efficient"}
+PRESET_ALIASES = {"安全": "balanced", "均衡": "balanced", "效率": "balanced",
+                  "safe": "balanced", "balanced": "balanced", "efficient": "balanced"}
 
 # ---- 动态 DC 容忍线（2026-11-29）----------------------------------------
 # 旧版 max_target_dc 是写死硬线：红野猪 DC18 刚好能打，黑野猪 DC20 在任何等级
@@ -192,12 +191,10 @@ PRESET_ALIASES = {"安全": "safe", "均衡": "balanced", "效率": "efficient",
 # config/server.properties 的 autopilot.dcTuning 可用 JSON 覆盖任一档任一系数：
 #   autopilot.dcTuning={"balanced":{"base":18,"hpFactor":0.04,"hi":32}}
 DC_TUNING: dict[str, dict] = {
-    "safe": {"base": 14, "hp_ref": 150, "hp_factor": 0.020,
-             "ac_factor": 0.1, "potion_bonus": 1, "lo": 12, "hi": 20},
     "balanced": {"base": 18, "hp_ref": 150, "hp_factor": 0.040,
                  "ac_factor": 0.2, "potion_bonus": 2, "lo": 18, "hi": 32},
-    "efficient": {"base": 22, "hp_ref": 150, "hp_factor": 0.055,
-                  "ac_factor": 0.3, "potion_bonus": 3, "lo": 22, "hi": 42},
+    "safe": {"base": 14, "hp_ref": 150, "hp_factor": 0.020,
+             "ac_factor": 0.1, "potion_bonus": 1, "lo": 12, "hi": 20},
 }
 
 
@@ -244,6 +241,22 @@ def dynamic_dc_cap(p, preset: str, srv=None, w=None) -> float:
     except (TypeError, ValueError, KeyError, AttributeError):
         return float(DC_TUNING.get(preset, DC_TUNING[DEFAULT_PRESET])["base"])
 
+
+def _dc_over(cfg: dict, dc: float) -> bool:
+    """怪模板攻击下限 dc 是否超过容忍线。
+
+    2026-12-05 用户开关「无视怪物 DC」勾选后恒 False（什么怪都会打），
+    选怪/威胁判定/补刀锁/追击共用这一处口径。注意只放开 DC 这一条硬过滤，
+    AVOID_NAMES、血牛+高等级打不动、拉黑与 Bot 不抢真人目标仍照常生效。
+    """
+    if bool(cfg.get("ignore_monster_dc")):
+        return False
+    try:
+        cap = float(cfg.get("dc_cap", cfg.get("max_target_dc", 0)))
+    except (TypeError, ValueError):
+        return False
+    return float(dc or 0) > cap
+
 # 按等级段的练级路线：只用于选怪加权与 HUD 建议，不做跨图自动导航
 # （一期保持简单：托管只打当前地图，买卖/换图仍由玩家自己做）。
 ROUTES: tuple[dict, ...] = (
@@ -278,9 +291,12 @@ MANUAL_TYPES = frozenset({
 })
 
 
-def normalize_preset(value: Any) -> str:
-    key = PRESET_ALIASES.get(str(value).strip()) if value is not None else None
-    return key or DEFAULT_PRESET
+def normalize_preset(value: Any, allow_internal: bool = False) -> str:
+    """玩家输入一律归一到唯一公开档；Bot 内部调用可显式保留隐藏档。"""
+    raw = str(value).strip() if value is not None else None
+    if allow_internal and raw in PRESETS:
+        return raw
+    return PRESET_ALIASES.get(raw) or DEFAULT_PRESET
 
 
 def route_for(level: int) -> dict:
@@ -1072,6 +1088,7 @@ class AutoPilot:
     player_id: int
     preset: str = DEFAULT_PRESET
     no_butch: bool = False          # 用户独立开关：勾选后任何档位都不挖肉
+    ignore_monster_dc: bool = False # 用户独立开关：勾选后无视怪模板 dc 下限，什么怪都会打
     bag_full_stop_override: int | None = None  # 满包停机覆写：None=按配置；
                                                # 离线代理固定 1（v1 回退停机）
     active: bool = True
@@ -1146,6 +1163,8 @@ class AutoPilot:
                 srv.world.actor(self.player_id), self.preset, srv, srv.world)
         except Exception:
             adjusted["dc_cap"] = float(cfg.get("max_target_dc", 0))
+        # 开关随 cfg 下发到全部选怪判定，避免逐个调用点改签名。
+        adjusted["ignore_monster_dc"] = self.ignore_monster_dc
         return adjusted
 
     def on_disabled(self, reason: str) -> None:
@@ -2010,7 +2029,6 @@ class AutoPilot:
         移动权，不构成「丢下怪去捡钱」。
         """
         sight = max(2, int(cfg.get("sight", 9)))
-        dc_cap = cfg.get("dc_cap", cfg.get("max_target_dc", 0))
         for a in w.nearby(p.map, p.x, p.y, sight):
             if not isinstance(a, Monster) or not a.alive or a.master_id >= 0:
                 continue
@@ -2024,7 +2042,7 @@ class AutoPilot:
                 continue
             if self.avoid_real_targets and self._held_by_real(w, a, p):
                 continue
-            if t.dc > dc_cap:
+            if _dc_over(cfg, t.dc):
                 continue
             if t.hp > max(120, p.max_hp * 5) and max(1, t.level) > p.level + 10:
                 continue
@@ -2188,8 +2206,8 @@ class AutoPilot:
         return best
 
     def _choose_target(self, w, p, cfg, route, now: int):
-        # 动态 DC 线由 adjust_cfg 注入；直接调用（测试/内部）时用档位硬线兜底。
-        dc_cap = cfg.get("dc_cap", cfg.get("max_target_dc", 0))
+        # DC 容忍线由 adjust_cfg 注入 cfg；「无视怪物 DC」开关经同一个
+        # _dc_over 判定，直接调用（测试/内部）时用档位硬线兜底。
         # 补刀锁定只在目标仍可打时成立。怪死了/走远/被拉黑/被真人抢走
         # （Bot）就立刻解锁，不然会抱着残血目标空转。
         if self.focus_id:
@@ -2198,7 +2216,7 @@ class AutoPilot:
                     or ft.template is None or ft.map is not p.map
                     or p.distance_to(ft) > cfg["sight"] + 2
                     or self.unreachable.get(ft.id, 0) > now
-                    or ft.template.dc > dc_cap
+                    or _dc_over(cfg, ft.template.dc)
                     or now >= self.focus_until
                     or (self.avoid_real_targets and self._held_by_real(w, ft, p))):
                 self.focus_id = 0
@@ -2216,7 +2234,7 @@ class AutoPilot:
                    and now < self.focus_until)
         if (isinstance(cached, Monster) and cached.alive and cached.master_id < 0
                 and cached.map is p.map
-                and cached.template is not None and cached.template.dc <= dc_cap
+                and cached.template is not None and not _dc_over(cfg, cached.template.dc)
                 and p.distance_to(cached) <= cfg["sight"] + 2
                 and self.unreachable.get(cached.id, 0) <= now
                 and (focused or now - self.last_scan_at < 600)):
@@ -2252,8 +2270,8 @@ class AutoPilot:
             # 不能硬过滤——否则新手开托管会一只怪都选不到，直到熔断停机。
             # 动态 DC 线（2026-11-29）：随角色血量/防御/回血药变化，
             # 不再按等级段路线额外 +10——两套口径会互相打架。路线命中
-            # 仍保留下面的 1.5 倍选怪加权。
-            if t.dc > dc_cap:
+            # 仍保留下面的 1.5 倍选怪加权。勾选「无视怪物 DC」后这里放行。
+            if _dc_over(cfg, t.dc):
                 continue
             if t.hp > max(120, p.max_hp * 5) and lv > p.level + 10:
                 continue
@@ -2299,7 +2317,7 @@ class AutoPilot:
                 continue
             t = a.template
             # 与 _choose_target 共用同一条动态 DC 线（route 参数保留兼容）。
-            if t.dc > cfg.get("dc_cap", cfg.get("max_target_dc", 0)):
+            if _dc_over(cfg, t.dc):
                 continue
             if t.hp > max(120, p.max_hp * 5) and max(1, t.level) > p.level + 10:
                 continue
@@ -2697,13 +2715,15 @@ class AutoPilotManager:
         self.disable(p, "角色死亡，托管已停止")
 
     def enable(self, p, preset=None, now: int | None = None,
-               no_butch: bool | None = None) -> tuple[bool, str]:
+               no_butch: bool | None = None,
+               ignore_monster_dc: bool | None = None,
+               allow_internal: bool = False) -> tuple[bool, str]:
         if p is None or p.session is None:
             return False, "角色不在线"
         if getattr(p, "dead", False) or not p.alive:
             return False, "角色已死亡，请重新登录"
         stamp = now_ms() if now is None else now
-        key = normalize_preset(preset)
+        key = normalize_preset(preset, allow_internal=allow_internal)
         pilot = self._pilots.get(p.id)
         if pilot is None:
             pilot = AutoPilot(self, p.id, preset=key, started_at=stamp,
@@ -2712,6 +2732,8 @@ class AutoPilotManager:
         pilot.preset = key
         if no_butch is not None:
             pilot.no_butch = bool(no_butch)
+        if ignore_monster_dc is not None:
+            pilot.ignore_monster_dc = bool(ignore_monster_dc)
         pilot.active = True
         pilot.reason = ""
         pilot.path.clear()
@@ -2804,6 +2826,7 @@ class AutoPilotManager:
             "preset": pilot.preset if pilot else key,
             "presetName": PRESETS[pilot.preset if pilot else key]["name"],
             "noButch": bool(pilot.no_butch) if pilot else False,
+            "ignoreDc": bool(pilot.ignore_monster_dc) if pilot else False,
             "status": pilot.status if pilot else ("已暂停" if reason else "未开启"),
             "reason": reason or (pilot.reason if pilot else ""),
             "kills": pilot.kills if pilot else 0,
@@ -2811,7 +2834,7 @@ class AutoPilotManager:
             "level": p.level if p is not None else 0,
             "route": route_for(p.level if p is not None else 1)["note"],
             "presets": [{"id": k, "name": v["name"], "desc": v["desc"]}
-                        for k, v in PRESETS.items()],
+                        for k, v in PRESETS.items() if not v.get("hidden")],
             # 维护状态（独立于托管）：前端据此渲染「修装备」「清理背包」进度。
             "maint": ({"running": drv.maint is not None, "status": drv.status,
                        "mode": drv.maint.mode if drv.maint else ""}
@@ -2851,6 +2874,7 @@ class AutoPilotManager:
                 continue
             out.append({"name": p.name, "level": p.level, "active": pilot.active,
                         "preset": pilot.preset, "noButch": pilot.no_butch,
+                        "ignoreDc": pilot.ignore_monster_dc,
                         "status": pilot.status,
                         "kills": pilot.kills, "exp": p.exp,
                         "map": p.map.name if p.map else "",

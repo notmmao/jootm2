@@ -634,6 +634,8 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         raw = msg.get("preset")
         preset = normalize_preset(raw) if raw is not None else None
         no_butch = (bool(msg.get("noButch")) if "noButch" in msg else None)
+        # 「无视怪物 DC」与档位解耦：勾选后任何怪的攻击下限都不再过滤。
+        ignore_dc = (bool(msg.get("ignoreDc")) if "ignoreDc" in msg else None)
         cur = self.autopilot.get(p)
         if action in ("off", "stop") or (action == "toggle" and cur is not None
                                          and cur.active):
@@ -667,15 +669,16 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             self.autopilot.push_state(p)
             return
         if action == "option":
-            # 运行中即时切换「不挖肉」开关，不动档位/其他状态
+            # 运行中即时切换独立开关（不挖肉 / 无视怪物 DC），不动档位。
             if cur is not None:
                 if no_butch is not None:
-                    cur.no_butch = no_butch
-                cur.set_status(
-                    f"已关闭挖肉 · 专注练级" if cur.no_butch
-                    else f"已开启挖肉 · 顺手赚钱", now_ms(), force=True)
-                self.world.send_system(
-                    p, "[托管] 已切换为" + ("不挖肉" if cur.no_butch else "挖肉") + "模式。")
+                    cur.no_butch = bool(no_butch)
+                if ignore_dc is not None:
+                    cur.ignore_monster_dc = ignore_dc
+                texts = ["不挖肉" if cur.no_butch else "挖肉",
+                         "无视怪物DC" if cur.ignore_monster_dc else "按DC选怪"]
+                cur.set_status("已切换 · " + " · ".join(texts), now_ms(), force=True)
+                self.world.send_system(p, "[托管] 已切换为" + "、".join(texts) + "。")
             self.autopilot.push_state(p)
             return
         if action == "preset":
@@ -691,7 +694,8 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             return
         # action == on / toggle（当前未开启）
         key = preset or (cur.preset if cur else DEFAULT_PRESET)
-        ok, why = self.autopilot.enable(p, key, no_butch=no_butch)
+        ok, why = self.autopilot.enable(p, key, no_butch=no_butch,
+                                        ignore_monster_dc=ignore_dc)
         if not ok:
             self.autopilot.push_state(p, preset=key, reason=why, ok=False)
 
@@ -703,8 +707,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         action = str(msg.get("action") or "info").lower()
         if action == "start":
             minutes = _int(msg, "minutes", 0)
-            ok, why, info = self.afk.request_start(p, minutes,
-                                                   str(msg.get("preset") or DEFAULT_PRESET))
+            ok, why, info = self.afk.request_start(
+                p, minutes, str(msg.get("preset") or DEFAULT_PRESET),
+                ignore_dc=bool(msg.get("ignoreDc", False)))
             session.send_json({"type": "afkState", "ok": ok, "reason": why,
                                "action": "start", **info})
             if ok:
@@ -1550,11 +1555,11 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                     ok, why = True, "托管已暂停"
                     self.autopilot.pause(p)
                 elif action == "preset":
-                    preset = str(data.get("preset") or DEFAULT_PRESET)
+                    preset = normalize_preset(data.get("preset") or DEFAULT_PRESET)
                     pilot = self.autopilot.get(p)
                     if pilot is not None:
                         pilot.preset = preset
-                        ok, why = True, f"已切换托管档位：{preset}"
+                        ok, why = True, f"已切换托管档位：{PRESETS[preset]['name']}"
                     else:
                         ok, why = False, "托管未开启"
                 else:
