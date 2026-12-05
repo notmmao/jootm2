@@ -8,6 +8,9 @@ services:
       - "8080:8080"
     environment:
       JOOTM2_HOST: 0.0.0.0
+      # 周末双倍、节假日与怪物攻城均用 datetime.now() 判定，容器默认 UTC
+      # 会让活动窗口整体后移 8 小时（攻城 14:00-16:00 实为北京 22:00-24:00）。
+      TZ: Asia/Shanghai
     volumes:
       - ./data:/app/data
       # mod 不进镜像：deploy_image.sh 用 scp 上传 mods/，这里挂进容器。
