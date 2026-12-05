@@ -119,3 +119,10 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - `service.py handle_admin`：status 新增 `mods` 字段 = 启动时实际生效的 ModSet（加载顺序原样），每项 `{id, name, version}` 取自 mod.json，运维核对线上内容包不再需要翻容器日志。纯增量：既有消费方（bench/deploy_image/e2e 脚本）只判 200 或读旧字段，无断言冲突。
 - 验证：本地 8107 实测返回 5 项（ddtl-sample/chenchen/chenchen5/wagon/shiwang-gate，含中文名与版本）；回归 `test_pyserver` 152/0、`test_tick_systems` 190/1（洞蛆1 既有）、`test_hole_gate` 15/0。线上生效需随下次 `deploy_image.sh` 部署（本轮未提交未部署）。
 
+## §264 线上时区修正 + 托管/离线单档与无视 DC 开关（2026-12-05，用户要求）
+- **时区根因与修正**：容器 `/etc/localtime`→Etc/UTC 且无 TZ，mod 攻城与周末双倍/节假日均用 `datetime.now()`， UTC 判定使攻城 14:00–16:00 实为北京 22:00–24:00；周末双倍在 UTC 周六/日为北京周六 08:00–周一 08:00（北京周六 00–08 不生效、周一 00–08 多送）。`docker-compose.yml` 的 `jootm2.environment` 加 `TZ: Asia/Shanghai`（本地与线上文件均已改，`docker compose config` 已确认）。**未重建容器**（用户要求先别重启）；注意 `docker compose restart` 不更新环境变量，必须 `docker compose up -d` / `deploy_image.sh` 才生效。
+- **攻城可观测性**：`mods/monster-siege/logic/siege.py` 补 `[siege]` 活动开始（自动/强制、地图、窗口、服务器时间）、每批刷怪（计划/实际/存活）、结束、清场移除数、GM 命令五类日志；此前只有游戏内广播。已 scp 线上，同样待重建生效。`test_mod_siege` 45/0。
+- **三档收敛为一档**：公开档只剩 `balanced`（原默认「均衡」参数）；`safe` 保留为 `hidden=True` 的**内部档**供 AI Bot 使用（`bots.py` 显式 `allow_internal=True`，避免单档收敛悄悄改变 Bot 行为），`efficient` 删除。`normalize_preset()` 把旧名/旧档全部归一到 balanced（新增 `allow_internal` 仅供 Bot）；`state_dict.presets` 过滤 hidden，前端托管菜单与离线面板的两处下拉移除、固定显示「均衡」，afk.html 同样固定。
+- **无视怪物 DC 开关**：`AutoPilot.ignore_monster_dc` 经 `adjust_cfg()` 注入 cfg，新增 `_dc_over()` 统一五处判定（选怪、缓存目标、补刀锁、威胁判定、兜底索敌）；勾选后怪模板 `dc` 不再被 `dc_cap` 过滤，但 AVOID_NAMES / 血牛+高等级 / 拉黑 / Bot 不抢真人目标等过滤照常。托管 `on`/`option` 消息带 `ignoreDc`，离线 `plan` 存 `ignoreDc` 并在 `promote()` 传给 OfflinePilot；前端两处勾选框共用 `localStorage jootm2.autopilotIgnoreDc` 偏好。边界：`afk_sessions` 表未加列，服务重启后从 DB 恢复的旧会话会回默认（不无视 DC）。
+- **验证**：`test_autopilot` 74/0、`test_autopilot_dc` 20/0、`test_autopilot_ws` 16/0、`test_bots` 29/0、`test_afk_offline` 57/0、`test_afk_maintain` 53/0、`test_afk_supply` 101/0、`test_pyserver` 152/0、`test_tick_systems` 190/1（既有）、`test_all_messages` 既有失败不变；Playwright `test_autopilot_ui` 19/0、`test_afk_ui` 14/0（新增 plan.ignoreDc 回读断言）。`test_autopilot_ui` 顺带加了 700ms 等待避开前端 600ms 连点去抖。全部未提交、未部署。
+
