@@ -1280,6 +1280,14 @@ class Monster(Actor):
     # 教主/幻影蜘蛛召唤的随从（原版 AddCreatureSysop 不入 MonGen 重生记录，
     # 死了就没了）：kill_monster 见此标志不排重生。
     no_respawn: bool = False
+    # **mod 专用**保底伤害（原版无此机制，2026-12-05 用户拍板）：怪物攻城的
+    # 攻城怪打「守卫型」目标（util.GUARD_RACES，比奇城弓箭护卫 race112 AC30）
+    # 时，原版公式 ``DC掷点 − AC`` 恒 ≤ 0 → 走 noDamage 分支，守卫 2000 HP
+    # 一点都掉不了，攻城永远打不动城。monster-siege mod 给自家刷的怪置
+    # ``siege_min_damage = guard_min_damage``（默认 3），``_ranged_damage``
+    # 只在「自己 >0 且目标是守卫」这一隔离分支里返回 ``max(该值, raw)``。
+    # 默认 0 = 不开保底，野怪/召唤物/守卫互殴行为与改动前逐字节一致。
+    siege_min_damage: int = 0
 
     def __post_init__(self) -> None:
         # 原版 ``m_dwFightExp`` 是**实例**字段（MonInitialize 取 Monster.DB.Exp，
@@ -4274,12 +4282,22 @@ class GameWorld(WorldExtra):
         （``ObjBase.pas:22470 StruckDamage``），``TSpitSpider.SpitAttack`` 也先
         ``if nDamage <= 0 then Exit`` 才发飞矢。旧实现套了 ``max(1, …)``，让
         DC=1 的鸡也能稳定打掉 1 点血，看起来就是「鸡会攻击人」。
+
+        **唯一的例外**（mod 专用，非原版）：``m.siege_min_damage > 0`` 且目标是
+        守卫型怪（``util.GUARD_RACES``）时保底 ``siege_min_damage``。原版弓箭
+        护卫 race112 AC30、HP2000，而攻城怪 DC 上限 15~28，公式恒 ≤ 0 →
+        攻城怪一只都打不动守卫。保底只对本服攻城活动刷出的怪生效（字段默认 0），
+        野怪、召唤物、守卫打怪、玩家伤害公式全部不受影响。
         """
         if isinstance(target, Player):
             ac = target.combat.get("acMax", 0)
         else:
             ac = target.template.ac if target is not None and target.template else 0
-        return m.roll_attack() - ac
+        raw = m.roll_attack() - ac
+        if (m.siege_min_damage > 0 and isinstance(target, Monster)
+                and target.race in GUARD_RACES):
+            return max(int(m.siege_min_damage), raw)
+        return raw
 
     def _ranged_attack(self, m: Monster, target: Actor, now: int) -> None:
         """广播飞矢，按距离延迟结算伤害（原版 SendDelayMsg）。"""

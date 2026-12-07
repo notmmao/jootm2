@@ -106,6 +106,10 @@ class Siege:
             "start_min": 14 * 60, "end_min": 16 * 60,
             "map": "0", "max_alive": 160,
             "cleanup": True, "announce": True, "force": False,
+            # 攻城怪打守卫的保底伤害（原版无此机制，见 world._ranged_damage）：
+            # 弓箭护卫 AC30/HP2000，攻城怪 DC 上限远小于 30，公式恒 ≤0 → 守卫
+            # 一点血都掉不了。默认 3 = 每次命中至少 3 点，钳制 1~20。
+            "guard_min_damage": 3,
         }
         path = self.config_dir / "schedule.txt"
         for line in _config_lines(path):
@@ -136,6 +140,12 @@ class Siege:
                 cfg[k] = v or "0"
             elif k == "maxalive":
                 cfg["max_alive"] = _as_int(v, cfg["max_alive"], 1, 500)
+            elif k == "guard_min_damage":
+                # 保底伤害一律钳到 1~20（写 0 也会被抬到 1：想让攻城怪完全
+                # 打不动守卫就别开这个活动，或把 guard_min_damage 写坏成明文
+                # 也照样回落默认 3——这里不提供「0=关闭」语义，避免看似关闭
+                # 实则 1 点的隐藏状态）。坏值回落默认 3。
+                cfg["guard_min_damage"] = _as_int(v, cfg["guard_min_damage"], 1, 20)
         return cfg
 
     @staticmethod
@@ -258,6 +268,9 @@ class Siege:
                                       respawn_interval_ms=-1, allow_elite=False)
             # 一次性活动怪：死透也不补刷；活动结束由 _cleanup 统一移除
             m.no_respawn = True
+            # 打守卫的保底伤害（原版公式 DC−AC 对 AC30 的弓箭护卫恒 ≤0，
+            # 不加保底守卫永远掉不了血）。只标在本 mod 刷的怪身上。
+            m.siege_min_damage = self.cfg.get("guard_min_damage", 3)
             self.spawned_ids.add(m.id)
             self.w.broadcast_entity_add(m)
             spawned += 1

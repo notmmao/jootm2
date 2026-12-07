@@ -184,6 +184,51 @@ if tpl is not None:
     siege2._assign_guards()
     check("守卫死亡不锁", raider.target_id != guard.id)
 
+# ---- 5b) 攻城怪打守卫的保底伤害（P2）------------------------------------
+print("[guard dmg]")
+check("保底伤害默认 3", siege2.cfg.get("guard_min_damage") == 3,
+      str(siege2.cfg.get("guard_min_damage")))
+check("活动怪带保底标记", all((m := w.actor(mid)) is not None
+                              and m.siege_min_damage == 3
+                              for mid in siege2.spawned_ids))
+for name, raw, want in (("上限", "99", 20), ("下限", "0", 1), ("坏值", "abc", 3)):
+    alt = s.Siege(srv, write_cfg(tmp / f"cmd{raw}", BASE_SCHEDULE
+                                 + f"guard_min_damage={raw}\n", BASE_WAVES))
+    check(f"保底伤害{name}钳制", alt.cfg["guard_min_damage"] == want,
+          str(alt.cfg["guard_min_damage"]))
+
+g2 = w._spawn_monster(gm, tpl, 340, 275, respawn_interval_ms=-1, allow_elite=False)
+marked = w.actor(next(iter(siege2.spawned_ids)))
+for _ in range(40):                     # 攻城怪贴脸砍守卫 40 拍
+    marked.next_attack_at = 0
+    marked.x, marked.y = 340, 276
+    marked.target_id = g2.id
+    w._monster_ai(marked, now_ms() + _ * 400)
+check("攻城怪打守卫掉血（保底生效）", g2.hp <= 2000 - 3, f"{g2.hp}")
+check("保底即 _ranged_damage 下界",
+      min(w._ranged_damage(marked, g2) for _ in range(20)) >= 3,
+      str([w._ranged_damage(marked, g2) for _ in range(3)]))
+
+plain = w._spawn_monster(gm, marked.template, 340, 277,
+                         respawn_interval_ms=-1, allow_elite=False)
+plain.no_respawn = True
+check("野怪默认不带保底标记", plain.siege_min_damage == 0)
+hp_before = g2.hp
+for _ in range(40):                     # 同名未标记怪打同一守卫
+    plain.next_attack_at = 0
+    plain.x, plain.y = 340, 277
+    plain.target_id = g2.id
+    w._monster_ai(plain, now_ms() + _ * 400)
+check("未标记同名怪打守卫仍 0 伤", g2.hp == hp_before, f"{hp_before} -> {g2.hp}")
+
+nf = w._spawn_monster(gm, w.monster_templates["刀卫"], 350, 280,
+                      respawn_interval_ms=-1, allow_elite=False)
+nf.no_respawn = True
+check("非守卫目标不吃保底", nf.race not in GUARD_RACES
+      and max(w._ranged_damage(marked, nf) for _ in range(20)) <= 0)
+for mid in (g2.id, plain.id, nf.id):
+    w.remove_actor(mid)
+
 # ---- 6) 清场 / GM -------------------------------------------------------
 print("[cleanup+gm]")
 siege2._stop(now_ms())
