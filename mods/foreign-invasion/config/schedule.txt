@@ -17,6 +17,8 @@ countdownSeconds=60
 ; 自带音频坑：默认 bgm 留空 + sfx 用编号 = 不发 URL、前端零额外下载。
 ; 启用 BGM：把 MP3 放进本 mod 的 assets/ 目录，这里填文件名（如 invasion-v1.mp3）。
 ; 启用音效：sfx 填数字 = 原版编号表；填 assets/ 里的文件名（.mp3/.wav）= 自带素材。
+; 文件名支持中文与空格（如 bgm=星辰 大海.mp3），下发时自动做百分号编码，
+; 服务端会解码还原，无需手动转义；路径穿越（../、/、\）与 ? # 仍会被拒绝。
 ; 服务端下发 /resources/mods/foreign-invasion/assets/<文件名>，前端直接播放，
 ; 不经过 audio_map.json。换素材必须改文件名加版本后缀（mp3 是 immutable 一年缓存）。
 bgm=

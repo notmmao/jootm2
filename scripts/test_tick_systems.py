@@ -423,9 +423,16 @@ def test_ai_targeting(w, p):
     base_t = next(iter(w.monster_templates.values()))
     guard_t = replace(base_t, name="守卫测试怪", race=20, dc=1, maxDc=1,
                       hp=100, level=1, walkSpeed=800, attackSpeed=1000)
-    guard = Monster(id=w.new_id(), name=guard_t.name, x=p.x + 2, y=p.y,
+    # 2026-12-08：守卫改为主动攻击视野内野怪（用户拍板），所以测「对玩家
+    # 的仇恨判定」时要保证守卫附近没有别的野怪，否则会被野怪抢走目标。
+    # 做法：临时把守卫 + 玩家挪到本图一块远离前文刷怪点的空地，测完恢复
+    # 玩家坐标（其余用例仍用原地图、原坐标，互不干扰）。
+    old_px, old_py = p.x, p.y
+    gx, gy = 30, 30   # 地图角落，前文所有测试怪都在玩家出生点附近
+    p.x, p.y = gx, gy - 1
+    guard = Monster(id=w.new_id(), name=guard_t.name, x=gx, y=gy,
                     hp=100, max_hp=100, level=1, race=20, template=guard_t,
-                    spawn_x=p.x + 2, spawn_y=p.y)
+                    spawn_x=gx, spawn_y=gy)
     w.add_actor(guard, p.map)
     now = now_ms()
     p.pk_point = 0
@@ -516,6 +523,11 @@ def test_ai_targeting(w, p):
     if weak.map is not None:
         weak.map.remove(weak.id)
     p.combat["acMax"] = 0
+    # 测试守卫留在场上会影响后续全 tick 用例（主动打野怪），清掉。
+    w.actors.pop(guard.id, None)
+    if guard.map is not None:
+        guard.map.remove(guard.id)
+    p.x, p.y = old_px, old_py
 
 
 def test_summon(w, p, sess):

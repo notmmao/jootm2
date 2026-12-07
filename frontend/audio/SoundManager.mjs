@@ -520,7 +520,12 @@ class SoundManager {
      */
     setBgmUrl(url, opts = {}) {
         if (!url || typeof url !== 'string') return false;
-        this.bgmKey = opts.key || this.bgmKey || 'event';
+        // 2026-12-07 23:35 坑：旧代码 `opts.key || this.bgmKey || 'event'`
+        // 会沿用主场景的 bgmKey='play'，于是 _startBgm 判定 timed=true、
+        // loop=false，挂上原版 46 秒周期重播定时器——mod 的长曲播一小段
+        // 就被掐断从头播（用户实测「BGM 没播完就重播」）。活动专属曲必须
+        // 用独立 key，走 loop 无缝循环；回落主场景仍由 setBgm('play') 管。
+        this.bgmKey = opts.key || 'event';
         this._bgmUrlOverride = url;
         this._bgmFallbackOverride = opts.fallbackUrl || null;
         if (!this.mapReady || !this.enabled || !this.unlocked) return true;
@@ -968,9 +973,15 @@ class SoundManager {
                 }
                 break;
             case 'eventCountdown':
-                // 倒计时阶段只做静默预取；真正的播放等 eventBgm 到达。
-                if (msg.bgmUrl) this.preloadBgmUrl(msg.bgmUrl);
-                else if (msg.bgm) this.preloadBgm(msg.bgm);
+                // 2026-12-07 用户指令：BGM 在倒计时就直接播放，不要预加载。
+                // setBgmUrl 内部有「同 URL 不重播 + paused 才 play」幂等保护，
+                // 开战 eventBgm 再带同一 URL 不会掐断重头。
+                if (msg.bgmUrl) {
+                    console.info('[sound] 倒计时 BGM 起播:', msg.bgmUrl,
+                                 'ready=', this.mapReady, 'unlocked=', this.unlocked,
+                                 'enabled=', this.enabled);
+                    this.setBgmUrl(msg.bgmUrl, msg);
+                } else if (msg.bgm) this.setBgm(msg.bgm);
                 break;
             case 'eventBgm':
                 // url 优先（mod 自带素材）；key=null → 回落主场景曲 play（活动结束）。

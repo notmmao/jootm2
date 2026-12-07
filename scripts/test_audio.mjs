@@ -208,6 +208,40 @@ ck('全局点击：普通按钮 103 / data-sfx=108 药品格', () => {
         closest: () => ({ dataset: { sfx: '108' } }), parentElement: null }) });
     assert.ok(lastUrl().endsWith('/108.mp3'));
 });
+// 2026-12-07 23:35 用户实测「BGM 没播完就重播 + 倒计时没声音」：
+// ①倒计时阶段 eventCountdown.bgmUrl 直接播放（不再静默预取）；
+// ②活动曲用独立 key，绝不沿用主场景 play 触发 46 秒周期重播；
+// ③开战 eventBgm 带同 URL 幂等，不掐断重头。
+ck('倒计时 eventCountdown.bgmUrl 直接播放（不预取）', () => {
+    sound.lastAt.clear();
+    FakeAudio.played.length = 0;
+    sound._onMessage({ type: 'eventCountdown', bgmUrl: '/resources/mods/monster-siege/assets/siege-v1.mp3' });
+    assert.equal(sound.bgmKey, 'event');
+    assert.equal(sound.bgmAudio.loop, true);        // 独立 key → loop，非 play 的 timed 重播
+    assert.equal(sound._bgmReplayTimer, null);      // 无 46 秒重播定时器
+    assert.equal(lastUrl(), '/resources/mods/monster-siege/assets/siege-v1.mp3');
+});
+ck('倒计时来自 play 场景也不沿用 key（防 46 秒掐断重播）', () => {
+    sound.setBgm('play');                          // 先切回主场景 timed 模式
+    assert.equal(sound.bgmKey, 'play');
+    assert.equal(sound.bgmAudio.loop, false);
+    sound._onMessage({ type: 'eventBgm', url: '/resources/mods/x.mp3', key: null });
+    assert.equal(sound.bgmKey, 'event');
+    assert.equal(sound.bgmAudio.loop, true);
+    assert.equal(sound._bgmReplayTimer, null);
+});
+ck('开战 eventBgm 同 URL 幂等，不掐断倒计时已播的曲', () => {
+    sound.lastAt.clear();
+    const before = FakeAudio.played.length;
+    sound._onMessage({ type: 'eventBgm', url: '/resources/mods/x.mp3', key: null });
+    assert.equal(FakeAudio.played.length, before);  // 同 URL 不重新 play
+    assert.equal(sound.bgmAudio.paused, false);
+});
+ck('eventBgm key=null 无 url → 回落主场景 play（timed 恢复）', () => {
+    sound._onMessage({ type: 'eventBgm', key: null });
+    assert.equal(sound.bgmKey, 'play');
+    assert.equal(sound.bgmAudio.loop, false);
+});
 ck('status() 调试字段齐全', () => {
     const s = sound.status();
     for (const k of ['enabled', 'unlocked', 'mapReady', 'fallback', 'bgmKey',

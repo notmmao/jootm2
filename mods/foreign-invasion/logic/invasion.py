@@ -20,6 +20,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from pyserver.gamedata import read_lines
 from pyserver.world import Player, now_ms
@@ -37,14 +38,15 @@ ASSETS_PREFIX = f"/resources/mods/{MOD_ID}/assets/"
 
 
 def _asset_url(name: Any) -> str | None:
-    """assets/ 下的文件名 → 可下发 URL；路径穿越/空格/非 ASCII 名一律拒绝。"""
+    """assets/ 下的文件名 → 可下发 URL；拒绝路径穿越/URL 保留字符/控制字符，
+    中文与空格名允许并做百分号编码（服务端静态路由会 unquote 还原）。"""
     if not isinstance(name, str) or not name:
         return None
-    if any(c in name for c in ("/", "\\", "?", "#", " ", "..")):
+    if any(c in name for c in ("/", "\\", "?", "#", "..")):
         return None
-    if not all(c.isascii() and (c.isalnum() or c in "_-.") for c in name):
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in name):
         return None
-    return ASSETS_PREFIX + name
+    return ASSETS_PREFIX + quote(name, safe="")
 
 
 class InvasionLog:
@@ -290,6 +292,8 @@ class Invasion:
             "boss_potions": [["强效金创药", 10]],
             "anchors": [], "revive_ms": 300_000, "respawn_radius": 12,
             "detect": 8, "wander": 20, "potion_hp": 0.45,
+            "spawn_spacing": 2,
+            "priority_event_tag": "",   # 优先攻击的活动怪标记（如 monster-siege）
             "sanctuary": [], "lines": {},
         }
         for line in _config_lines(self.config_dir / "invaders.txt"):
@@ -319,6 +323,12 @@ class Invasion:
                 cfg["revive_ms"] = _as_int(v, cfg["revive_ms"], 1_000, 3_600_000)
             elif k == "respawnradius":
                 cfg["respawn_radius"] = _as_int(v, cfg["respawn_radius"], 0, 40)
+            elif k == "spawnspacing":
+                cfg["spawn_spacing"] = _as_int(v, cfg["spawn_spacing"], 0, 10)
+            elif k == "priorityeventtag":
+                # 通用活动标记：视野内带此 event_tag 的怪优先打、暂停打真人。
+                # 空 = 关闭。保留原样字符串（mod id 区分大小写）。
+                cfg["priority_event_tag"] = v
             elif k == "detectrange":
                 cfg["detect"] = _as_int(v, cfg["detect"], 1, 12)
             elif k == "wanderradius":
@@ -342,6 +352,11 @@ class Invasion:
                         pass
             elif k.startswith("line."):
                 event = k[5:]
+                # k 已被 lower()，驼峰事件名要还原，否则 say_event("eventFight")
+                # 查不到 line.eventFight→已 lower 成 eventfight 的 key，台词永不播。
+                # 只映射已知驼峰名，避免改动 spot/low/retreat 等既有小写事件。
+                if event == "eventfight":
+                    event = "eventFight"
                 if event and v:
                     cfg["lines"].setdefault(event, []).append(v)
         if not cfg["anchors"]:
@@ -483,8 +498,10 @@ class Invasion:
             "job": 0, "level": inv["boss_level"] if boss else 28 + (idx % 3),
             "sex": 0, "hair": 0, "map": anchor["map"],
             "x": anchor["x"], "y": anchor["y"],
-            "spawnRadius": anchor["radius"], "wanderRadius": inv["wander"],
+            "spawnRadius": anchor["radius"], "spawnSpacing": inv["spawn_spacing"],
+            "wanderRadius": inv["wander"],
             "detectRange": inv["detect"], "potionHp": inv["potion_hp"],
+            "priorityEventTag": inv["priority_event_tag"],
             "reviveDelayMs": inv["revive_ms"],
             "respawn": {"map": anchor["map"], "x": anchor["x"],
                         "y": anchor["y"], "radius": inv["respawn_radius"]},

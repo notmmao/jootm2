@@ -15,6 +15,7 @@ import sys
 import tempfile
 from datetime import datetime, timedelta
 from pathlib import Path
+from urllib.parse import unquote
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
@@ -136,6 +137,24 @@ def main() -> int:
               and inv.inv["anchors"][0]["count"] == 1)
         check("禁区解析", inv.inv["sanctuary"] == [{"map": "0", "x": 289, "y": 618, "r": 12}])
         check("台词按事件分组", inv.inv["lines"]["spot"] == ["发现 {name}"])
+        check("活动怪联动默认关闭", inv.inv["priority_event_tag"] == "",
+              str(inv.inv.get("priority_event_tag")))
+        # 自定义 priorityEventTag 必须透传到 bot 配置，且 eventFight 台词分组可选。
+        tagged = load_invasion("taggedcfg")
+        tagged_inv = tagged.Invasion(srv, write_cfg(
+            tmp / "tagged",
+            BASE_SCHEDULE,
+            BASE_INVADERS.replace("sanctuary=0 289 618 12",
+                                  "sanctuary=0 289 618 12\npriorityEventTag=monster-siege\n"
+                                  "line.eventFight=先办了{name}")))
+        check("priorityEventTag 解析", tagged_inv.inv["priority_event_tag"] == "monster-siege")
+        check("eventFight 台词分组", tagged_inv.inv["lines"].get("eventFight") == ["先办了{name}"])
+        bot_cfg = tagged_inv._bot_cfg("光头帮单测", tagged_inv.inv["anchors"][0],
+                                      boss=False, idx=0)
+        check("priorityEventTag 透传 bot cfg",
+              bot_cfg.get("priorityEventTag") == "monster-siege"
+              and bot_cfg["lines"].get("eventFight") == ["先办了{name}"],
+              str(bot_cfg.get("priorityEventTag")))
         check("默认药不是小量",
               "强效金创药" in (ROOT / "mods" / "foreign-invasion" / "config"
                              / "invaders.txt").read_text(encoding="utf-8"))
@@ -307,8 +326,11 @@ def main() -> int:
         check("合法文件名生成 URL",
               mod._asset_url("invasion-v1.mp3") == prefix + "invasion-v1.mp3")
         check("路径穿越被拒绝", mod._asset_url("../evil.mp3") is None)
-        check("空格与非 ASCII 名被拒绝",
-              mod._asset_url("a b.mp3") is None and mod._asset_url("入侵.mp3") is None)
+        cn_url = mod._asset_url("入侵 预告.mp3")
+        check("中文与空格名生成 percent-encoded URL",
+              mod._asset_url("a b.mp3") == prefix + "a%20b.mp3"
+              and cn_url is not None and cn_url.startswith(prefix)
+              and "%20" in cn_url and "%E5%85%A5%E4%BE%B5" in cn_url, str(cn_url))
 
         audio_cfg = write_cfg(
             tmp / "audio-cfg",
@@ -322,7 +344,7 @@ def main() -> int:
         bad_audio = write_cfg(
             tmp / "bad-audio",
             BASE_SCHEDULE.replace("bgm=\nsfx=100",
-                                  "bgm=../evil.mp3\nsfx=中文.wav"))
+                                  "bgm=../evil.mp3\nsfx=a?b.wav"))
         bad_inv = mod.Invasion(srv, bad_audio)
         check("非法音频名回落默认值",
               bad_inv.cfg["bgm"] == "" and bad_inv.cfg["sfx"] == 100,
@@ -357,6 +379,24 @@ def main() -> int:
         fbs = [m for m in events if m.get("type") == "eventBgm"]
         check("收场回落消息不带 url",
               len(fbs) == 1 and "url" not in fbs[0], str(fbs))
+
+        # 端到端：用户真实文件名（中文+空格+下划线）配进 schedule →
+        # eventBgm.url 必须是百分号编码，且 unquote 还原成原文件名。
+        real_bgm = "_人类文明的征途将是星辰大海_-_S_T_A_Y_Delta Heavy Tribute__.mp3"
+        real_inv = mod.Invasion(srv, write_cfg(
+            tmp / "real-bgm",
+            BASE_SCHEDULE.replace("bgm=\nsfx=100", "bgm=" + real_bgm + "\nsfx=100")))
+        check("真实中文/空格 BGM 名被接受", real_inv.cfg["bgm"] == real_bgm,
+              str(real_inv.cfg["bgm"]))
+        events.clear()
+        real_inv._event_bgm(None, mod._asset_url(real_inv.cfg["bgm"]))
+        real_bgs = [m for m in events if m.get("type") == "eventBgm"]
+        check("真实文件名下发 encoded url 且 unquote 还原",
+              len(real_bgs) == 1
+              and real_bgs[0].get("url", "").startswith(prefix)
+              and "%20" in real_bgs[0].get("url", "")
+              and unquote(real_bgs[0]["url"]) == prefix + real_bgm,
+              str(real_bgs))
 
         events.clear()
         legacy_inv = mod.Invasion(srv, write_cfg(tmp / "legacy-cfg"))

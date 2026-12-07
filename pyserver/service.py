@@ -33,8 +33,8 @@ from .version import load_version
 from .weapon_upgrade import BODYLUCKUNIT
 from . import weekend, holiday, auth_token
 from .mod_logic import ModLogic
-from .world import (BAG_SIZE, GameWorld, Monster, Player, SIGHT_RANGE, direction_toward,
-                    encode, normalize_exp, now_ms)
+from .world import (BAG_SIZE, GameWorld, Monster, Player, SIGHT_RANGE,
+                    direction_toward, encode, normalize_exp, now_ms)
 from .world_extra import (BODY_LEATHERY, BUTCH_INTERVAL_MS, BUTCH_WEAR_MAX,
                           BUTCH_WEAR_MIN, CORPSE_MS)
 
@@ -521,16 +521,23 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         p.recompute(world)
         if 12 in p.skills:
             p.long_hit_on = True       # 刺杀剑术登录自动开启（ObjBase.pas）
-        # 原版 UsrEngn.pas:576-600：登录时 m_Abil.HP <= 0（上次死亡）会
-        # ClearStatusTime、按 PK 状态切 home/红名死亡地图，落点
+        # 落点沿用原版 UsrEngn.pas:576-600：按 PK 状态切 home/红名死亡地图，
         # ``m_nHomeX - 2 + Random(5)``，并把 HP := 14（不是满血复活）。
         # 正常登录则沿用存档 HP/MP（原版 HP 是持久化的），只钳到上限。
+        # 攻城活动的「复活点避战场」不改这里：活动期间由 mod 设置临时复活点
+        # （world.event_revive_points），活动结束清除，非活动期零影响。
         if p.hp <= 0:
             p.dead = False
             p.alive = True          # 与 m_boDeath 一并复位，否则复活后仍是「目标不可选」
+            # 活动临时复活点优先（mod 在传送时登记、结束时清除；存 GameWorld
+            # 不随重登新建的 Player 丢失）。非活动期此表为空，完全走原版分支。
+            event_rv = world.event_revive_point(p.name)
             # 原版 UsrEngn.pas:576-600 + ObjBase.pas:3170-3177：红名（PKLevel>=2）
             # 复活到红名村 BADMANHOMEMAP='3' / (845,674)，落点同样 ±2 随机。
-            if p.pk_point >= RED_NAME_PK_POINT:
+            if event_rv is not None:
+                home = world.get_or_load_map(event_rv[0]) or world.default_map
+                hx, hy = event_rv[1], event_rv[2]
+            elif p.pk_point >= RED_NAME_PK_POINT:
                 home = world.get_or_load_map("3") or world.default_map
                 hx, hy = 845, 674
             else:

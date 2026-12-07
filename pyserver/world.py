@@ -1292,6 +1292,10 @@ class Monster(Actor):
     # 只在「自己 >0 且目标是守卫」这一隔离分支里返回 ``max(该值, raw)``。
     # 默认 0 = 不开保底，野怪/召唤物/守卫互殴行为与改动前逐字节一致。
     siege_min_damage: int = 0
+    # 通用「活动归属标记」（核心不含任何活动名）：mod 给自己刷的怪打上
+    # event_tag = mod_id，其他系统（如 invader Bot 的 priorityEventTag）据此
+    # 识别「活动怪」。默认空串 = 普通怪，行为与改动前逐字节一致。
+    event_tag: str = ""
 
     def __post_init__(self) -> None:
         # 原版 ``m_dwFightExp`` 是**实例**字段（MonInitialize 取 Monster.DB.Exp，
@@ -1505,6 +1509,12 @@ class GameWorld(WorldExtra):
         # 回城卷/死亡回城回的就是这个动态家点；ObjBase.pas:13103-13121）
         self.start_points = parse_start_points(config.envir_dir / "StartPoint.txt")
         self._home_check: dict[int, int] = {}   # player_id -> 上次检查时刻
+        # 活动临时复活点（通用能力，mod 通过它把参与者复活到安全区）：
+        # 角色名 -> (map_id, x, y)。存在 GameWorld 而非 Player 上——玩家死亡后
+        # 是重登复活、新建 Player 对象，挂在玩家身上的标记会丢。复活分支
+        # （service.enterGame）优先查此表，活动结束由 mod 清除，非活动期为空
+        # 则完全走原版 home 逻辑，零全局影响。
+        self.event_revive_points: dict[str, tuple[str, int, int]] = {}
 
         self.available_maps = scan_available_maps(config.map_dir, config.mods)
         # 磁盘文件名大小写不统一（d710.map / D701.map），MapInfo.txt 里的
@@ -2651,6 +2661,27 @@ class GameWorld(WorldExtra):
         for aid in [k for k in cache if k not in alive]:
             cache.pop(aid, None)
 
+    # -- 活动临时复活点（通用能力，mod 专用）------------------------------
+
+    def set_event_revive(self, name: str, map_id: str, x: int, y: int) -> None:
+        """给角色设活动复活点；死亡重登时 service.enterGame 优先用它。
+
+        不涉及存档、不影响 home 字段：活动结束 ``clear_event_revive`` 后
+        该角色下一次死亡立即回到原版 home 逻辑。
+        """
+        self.event_revive_points[name] = (str(map_id), int(x), int(y))
+
+    def clear_event_revive(self, name: str) -> None:
+        self.event_revive_points.pop(name, None)
+
+    def clear_all_event_revives(self) -> int:
+        n = len(self.event_revive_points)
+        self.event_revive_points.clear()
+        return n
+
+    def event_revive_point(self, name: str) -> tuple[str, int, int] | None:
+        return self.event_revive_points.get(name)
+
     # -- 玩家状态：回血 / buff / 毒 ---------------------------------------
 
     def check_home_pos(self, p: Player, now: int) -> None:
@@ -2912,10 +2943,23 @@ class GameWorld(WorldExtra):
                     and t is not None and t.alive and m.map is t.map):
                 if isinstance(t, Player):
                     self._apply_hit_to_player(m, t, h["damage"])
-                elif isinstance(t, Monster) and t.master_id >= 0:
-                    # 召唤物吃远程伤害：通用怪打怪结算
+                elif isinstance(t, Monster) and (t.master_id >= 0
+                                                 or t.race in GUARD_RACES
+                                                 or m.race in GUARD_RACES):
+                    # 召唤物/守卫吃远程伤害：通用怪打怪结算。守卫放开
+                    # master_id 限制——攻城怪（master_id<0）的延迟飞矢
+                    # 必须能打到弓箭守卫并记仇，否则守卫永远不还击。
+                    # 反向同理：弓箭守卫射出的飞矢（m.race in GUARD_RACES）
+                    # 落地必须能扣攻城野怪的血，否则只看到箭、守卫打不死人。
+                    # 只对守卫相关的两条路径放开，野怪互殴／普通怪打野怪
+                    # 仍维持原状（master_id<0 的怪不吃远程伤害）。
                     t.hp = max(0, t.hp - h["damage"])
                     self._send_hits(m, t, h["damage"])
+                    if t.race in GUARD_RACES:
+                        # TAnimalObject.Struck(hiter) → SetTargetCreat(hiter)
+                        # （ObjBase.pas:2795，docs/handoff/archive-2026-11-b.md:250）
+                        t.last_hiter_id = m.id
+                        t.target_id = m.id
                     if t.hp <= 0:
                         self.kill_monster(t, now, None)
         self.combat_state["pending_ranged"] = keep
@@ -3186,6 +3230,26 @@ class GameWorld(WorldExtra):
                     return      # 守卫站桩：走完上面分支即止
                 # 普通怪打召唤物继续走下方通用近战/远程分支（原版 TMonster 的
                 # AttackTarget 对宠物/骷髅同样 _Attack 结算，ObjBase.pas:22240）
+            if t.race == 94:
+                # 电僵尸 TLightingZombi.Run（ObjMon.pas:957-996）：abs<6 才
+                # 放闪电（本服 AGGRO_RANGE=8、RANGED_ATTACK_RANGE=7 均比
+                # 原版的 5 格宽，这里按原版手写 5，不放飞斧）。冷却沿用
+                # attackSpeed；走位仍复用远程怪的保持距离逻辑。
+                if d <= 5:
+                    if now >= m.next_attack_at:
+                        m.next_attack_at = now + attack_ms
+                        self._monster_lightning_attack(m, target, now)
+                    if (not is_guard and d <= RANGED_KEEP_AWAY
+                            and now >= m.next_move_at and random.random() < 0.33):
+                        m.next_move_at = now + walk_ms
+                        if self.try_move(m, (m.dir + 4) & 7):
+                            self.broadcast_move(m)
+                elif (not is_guard and d <= RANGED_CHASE_RANGE
+                      and now >= m.next_move_at):
+                    m.next_move_at = now + walk_ms
+                    if self._walk_toward(m, target.x, target.y):
+                        self.broadcast_move(m)
+                return
             if t.race in RANGED_RACES:
                 if d <= RANGED_ATTACK_RANGE:
                     if now >= m.next_attack_at:
@@ -3231,9 +3295,15 @@ class GameWorld(WorldExtra):
                         if isinstance(target, Player):
                             self._apply_hit_to_player(m, target, dmg)
                         else:
-                            # 召唤物挨打：原版通用怪打怪结算（守卫分支同款）
+                            # 召唤物/守卫挨打：原版通用怪打怪结算（守卫分支同款）
                             target.hp = max(0, target.hp - dmg)
                             self._send_hits(m, target, dmg)
+                            if isinstance(target, Monster) and target.race in GUARD_RACES:
+                                # 野怪近战打中守卫同样走 Struck → SetTargetCreat：
+                                # 攻城怪贴脸砍弓箭守卫后，守卫下一拍 IsProperTarget
+                                # 第①条命中，射箭还击（ObjMon2.pas:795 / :881）。
+                                target.last_hiter_id = m.id
+                                target.target_id = m.id
                             if target.hp <= 0:
                                 self.kill_monster(target, now, None)
             elif (now >= m.next_move_at and not is_guard):
@@ -3267,7 +3337,17 @@ class GameWorld(WorldExtra):
             if a is m or not getattr(a, "alive", False):
                 continue
             if isinstance(a, Monster):
-                if a.master_id < 0 or a.hidden or a.stone:
+                if a.master_id < 0:
+                    # 攻城 mod 刷的怪（siege_min_damage>0）打守卫时必须把
+                    # 守卫纳入溅射目标：原版 IsProperTarget 没有 m_Master
+                    # 排除项，弓箭护卫 race112 是合法目标（ObjMon.pas:865
+                    # TCowKingMonster.Attack → HitHit2）。守卫同样 master_id<0，
+                    # 旧实现在这里被整体过滤，教主连溅射列表都进不去。
+                    # 只对 mod 攻城怪放开守卫，其他 Boss / 野怪互殴逐字节不变。
+                    if not (getattr(m, "siege_min_damage", 0) > 0
+                            and a.race in GUARD_RACES):
+                        continue
+                if a.hidden or a.stone:
                     continue
             elif not isinstance(a, Player):
                 continue
@@ -3617,6 +3697,15 @@ class GameWorld(WorldExtra):
             if magpwr > 0:
                 d2 = mag_struck_damage(a, magpwr, now)
             dmg = d1 + d2
+            # 攻城怪打守卫的保底（与 _ranged_damage 同款隔离分支）：沃玛教主
+            # 走 HitHit2(pwr/2, pwr/2)，两段各自减 AC30/MAC30 恒 ≤0，原本
+            # 完全绕过 _ranged_damage 的 siege_min_damage，导致保底调到 20
+            # 教主仍打不动弓箭护卫。只对 mod 刷的怪（字段>0）+ 守卫生效，
+            # 野怪互殴/祖玛教主/玩家伤害逐字节不变。原版对半拆保持不变。
+            floor = int(getattr(m, "siege_min_damage", 0) or 0)
+            if (floor > 0 and isinstance(a, Monster)
+                    and a.race in GUARD_RACES):
+                dmg = max(floor, dmg)
             if dmg <= 0:
                 continue
             if isinstance(a, Player):
@@ -4216,14 +4305,13 @@ class GameWorld(WorldExtra):
             # 召唤物也在仇恨名单里（原版 TAnimalObject.SearchTarget 的
             # IsProperTarget 含宠物/骷髅——道士宝宝顶怪时怪会转火宝宝）。
             # 弓箭守卫（GUARD_RACES 的 112/20 系）额外过敌我判定，对应原版
-            # TArcherGuard.Run 每拍重扫时逐个 IsProperTarget（ObjMon2.pas:941-954）。
+            # TArcherGuard.Run 每拍重扫时逐个 IsProperTarget（ObjMon2.pas:862-870）。
             return cur
-        # 候选集 = 同图玩家 + 有主召唤物（与旧「扫全图 actors」逐分支等价：
-        # 旧循环里野怪 master_id<0 一律 continue，非玩家非召唤物也 continue）。
+        # 候选集 = 同图玩家 + 有主召唤物（+ 弓箭守卫的敌对野怪，见下方）。
         # 旧实现每扫描复制整图实体列表（800+ 项）再逐个 isinstance：剖析里
-        # 6 万次调用复制了 5000 万项。现在走 GameMap.players/summons 索引，
-        # 候选恒为个位数。守卫的「打怪」分支在函数开头 SUPER_GUARD_RACES
-        # 独立段里，不走这里。
+        # 6 万次调用复制了 5000 万项。现在常规候选走 GameMap.players/summons
+        # 索引，恒为个位数；野怪只在守卫扫描时按距离过滤后遍历 actors。
+        # 大刀守卫的「打怪」分支在函数开头 SUPER_GUARD_RACES 独立段，不走这里。
         best, best_d = None, 1 << 30
         gm = m.map
         if gm is None:
@@ -4247,33 +4335,67 @@ class GameWorld(WorldExtra):
             d = a.distance_to(m)
             if d <= AGGRO_RANGE and d < best_d:
                 best, best_d = a, d
+        if is_guard:
+            # 弓箭守卫（race 20/112；大刀守卫已在函数开头独立返回）的候选
+            # 还包括**无主野怪**：TArcherGuard.Run 扫的是全部 VisibleActors
+            # （ObjMon2.pas:862-870），IsProperTarget 非城堡分支没有 m_Master
+            # 排除项（:795-803），攻城怪（master_id=-1，mod 刷的野怪）打过
+            # 守卫或锁定守卫后必须能被选中。
+            # 2026-12-08 用户拍板（与原版不一致，见 HANDOFF-MODS.md）：
+            # 守卫改为**主动攻击视野内有威胁的无主野怪**，不用等挨打/被锁定。
+            # 原版三条件仍保留为 OR 分支（还击行为不退化），但静止的攻城怪
+            # 也会被主动锁定。排除项：
+            #   - 有主召唤物（gm.summons 分支，仍按原版三条件，避免城里的
+            #     守卫主动打玩家宝宝）；
+            #   - race<80 的非怪实体、GUARD_RACES（守卫同类 + race112 的
+            #     栗子树摆设）、exp<=1 的摆设（练功师/沙巴克城门城墙）；
+            #   - 潜地/石化目标。
+            # 只走 _resolve_target 的 MON_SCAN_MS 节流路径，且先用距离过滤
+            # 再判敌我；守卫数量少（比奇城几只），不在每 tick 的
+            # _acquire_target 里全图扫。
+            for a in gm.actors.values():
+                if a is m or not isinstance(a, Monster) or not a.alive:
+                    continue
+                if a.master_id >= 0:
+                    continue            # 有主召唤物已由 gm.summons 覆盖
+                d = a.distance_to(m)
+                if d > AGGRO_RANGE or d >= best_d:
+                    continue
+                if self._guard_hostile_summon(m, a):
+                    best, best_d = a, d
+                    continue
+                at = a.template
+                if (at is None or a.race < 80 or a.race in GUARD_RACES
+                        or a.hidden or a.stone or at.hp <= 0 or at.exp <= 1):
+                    continue
+                best, best_d = a, d
         return best
 
     @staticmethod
     def _guard_hostile(m: Monster, p: Player) -> bool:
-        # TGuardUnit.IsProperTarget（ObjMon2.pas:875-878）：①m_LastHiter=对象
+        # TGuardUnit.IsProperTarget（ObjMon2.pas:795-803）：①m_LastHiter=对象
         # ②其当前目标指向 112 守卫（简化为还击）③PKLevel>=2 —— PKLevel =
         # PkPoint div 100（ObjBase.pas:2236），>=2 即深红名 pk_point>=200。
         return p.id == m.last_hiter_id or p.pk_point >= RED_NAME_PK_POINT
 
     def _guard_hostile_summon(self, m: Monster, a: Monster) -> bool:
-        """弓箭守卫对**有主召唤物**的敌我判定。
+        """弓箭守卫对**有主召唤物 / 无主野怪**的敌我判定。
 
-        原版 TArcherGuard.Run 扫全部 VisibleActors（ObjMon2.pas:941-954），
-        对召唤怪同样走 TGuardUnit.IsProperTarget 非城堡分支（:875-881），
-        没有 m_Master 排除项。逐条对照：
-        ① :875 ``m_LastHiter = BaseObject`` → 召唤物打过守卫，守卫还击；
-        ② :876-877 ``BaseObject.m_TargetCret.m_btRaceServer = 112`` →
-           召唤物当前锁定弓箭守卫（RC_ARCHERGUARD=112，Common/Grobal2.pas:1106）；
-        ③ :878 ``BaseObject.PKLevel >= 2`` → 对召唤物永不成立：原版杀人记 PK
-           时把 m_LastHiter 改指向主人（ObjBase.pas:20894-20899），召唤物自身
+        原版 TArcherGuard.Run 扫全部 VisibleActors（ObjMon2.pas:862-870），
+        对召唤怪和野怪同样走 TGuardUnit.IsProperTarget 非城堡分支
+        （:795-803），没有 m_Master 排除项。逐条对照：
+        ① :795 ``m_LastHiter = BaseObject`` → 对象打过守卫，守卫还击；
+        ② :798-800 ``BaseObject.m_TargetCret.m_btRaceServer = 112`` →
+           对象当前锁定弓箭守卫（RC_ARCHERGUARD=112，Common/Grobal2.pas:1106）；
+        ③ :802 ``BaseObject.PKLevel >= 2`` → 对召唤物/野怪永不成立：原版杀人记
+           PK 时把 m_LastHiter 改指向主人（ObjBase.pas:20894-20899），召唤物自身
            PkPoint 恒 0，本服 Monster 亦无 pk_point 字段；
-        ④ :879-881 ``m_boStoneMode`` → 石化/潜地（hidden，如卡住地形的食人花
+        ④ :806 ``m_boStoneMode`` → 石化/潜地（hidden，如卡住地形的食人花
            潜地态）不是目标。
-        结论：守卫**不会主动攻击静止的召唤物**（与原版一致，用户问题里的
-        "当前不会"本身符合原版），但被打、或被锁定、或主动锁守卫的召唤物
-        会被还击——此前本服扫描分支把召唤物整体排除（``not is_guard``），
-        骷髅只要没恰好命中守卫一次，守卫就永远不还手。
+        结论：守卫**不会主动攻击静止的召唤物/野怪**（与原版一致，用户问题里的
+        "当前不会"本身符合原版），但被打、或被锁定、或主动锁守卫的对象
+        会被还击——此前本服扫描分支把召唤物和野怪整体排除（``not is_guard``
+        / ``master_id<0``），攻城怪打掉守卫血也永远不还手。
         """
         if a.hidden or a.stone:
             return False
@@ -4305,6 +4427,60 @@ class GameWorld(WorldExtra):
                 and target.race in GUARD_RACES):
             return max(int(m.siege_min_damage), raw)
         return raw
+
+    def _monster_lightning_attack(self, m: Monster, target: Actor,
+                                  now: int) -> None:
+        """电僵尸（race 94）专用：原版 ``TLightingZombi.LightingAttack``。
+
+        ``ObjMon.pas:938-955``：发 ``RM_LIGHTING`` 闪电特效，然后沿朝向
+        1..9 格调 ``MagPassThroughMagic(sx,sy,tx,ty,dir,pwr,TRUE)``：逐格
+        ``GetMovingObject``、命中闸门 ``Random(10) >= m_nAntiMagic``、伤害
+        走 ``GetMagStruckDamage``（只减 MAC 不除 1.2），undeadattack=TRUE
+        让每个目标固定 ×1.5（不是累乘）。本服此前所有远程怪共用
+        ``flyAxe`` 飞斧 + 单体延迟 DC−AC，特效与伤害模型都与原版不符。
+        """
+        d = direction_toward(m.x, m.y, target.x, target.y, m.dir)
+        m.dir = d
+        self.broadcast_around(
+            m.map, {"type": "lightning", "attackerId": m.id,
+                    "dir": d, "x": m.x, "y": m.y},
+            m.x, m.y, SIGHT_RANGE)
+        dx, dy = direction_delta(d)
+        pwr = delphi_round(m.roll_attack() * 1.5)   # 每个目标同一 pwr，不累乘
+        for step in range(1, 10):
+            x, y = m.x + dx * step, m.y + dy * step
+            if not (m.map.inside(x, y) and m.map.can_walk(x, y)):
+                break
+            a = None
+            for cand in self.nearby(m.map, x, y, 0):
+                if cand is m or not cand.alive or not isinstance(cand, (Monster, Player)):
+                    continue
+                # 与 _find_target_at 同口径：同格有怪优先怪，玩家兜底。
+                # 否则同格玩家会挡住后面的怪，测试与实战都表现为「漏打」。
+                if isinstance(cand, Monster):
+                    a = cand
+                    break
+                if a is None:
+                    a = cand
+            if a is None:
+                continue
+            anti = int(a.combat.get("antiMagic", 1)) if isinstance(a, Player) else 1
+            if random.randrange(10) < anti:
+                continue
+            dmg = mag_struck_damage(a, pwr)
+            if dmg <= 0:
+                continue
+            a.hp = max(0, a.hp - dmg)
+            self._send_hits(m, a, dmg)
+            if isinstance(a, Monster) and a.race in GUARD_RACES:
+                # 原版 Struck → SetTargetCreat，守卫挨打后还击
+                a.last_hiter_id = m.id
+                a.target_id = m.id
+            if a.hp <= 0:
+                if isinstance(a, Player):
+                    self.kill_player(a, m)
+                else:
+                    self.kill_monster(a, now, None)
 
     def _ranged_attack(self, m: Monster, target: Actor, now: int) -> None:
         """广播飞矢，按距离延迟结算伤害（原版 SendDelayMsg）。"""

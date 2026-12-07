@@ -149,7 +149,10 @@ class Bot:
         self.potion_hp = _span_float(cfg.get("potionHp"), INVADER_DEFAULT_POTION_HP)
         self.sanctuary = [s for s in (cfg.get("sanctuary") or [])
                           if isinstance(s, dict)] if isinstance(cfg.get("sanctuary"), list) else []
-        self.invader_target: Player | None = None
+        # 通用「优先活动目标」标记（mod 配 priorityEventTag，核心不含活动名）：
+        # 视野内有带此 event_tag 的活动怪时优先打怪、暂停打真人，怪没了自动回落。
+        self.priority_event_tag = str(cfg.get("priorityEventTag") or "")
+        self.invader_target: Player | Monster | None = None
         self.invader_target_name = ""
         self.last_invader_scan_at = 0
         self.last_invader_attack_at = 0
@@ -369,11 +372,28 @@ class Bot:
                 continue
         return False
 
-    def _find_invader_target(self) -> Player | None:
+    def _find_invader_target(self) -> Player | Monster | None:
         p = self.p
         w = self.manager.service.world
         if p.map is None:
             return None
+        # ① 活动怪优先（通用 event_tag，核心不含活动名）：视野内带指定标记的
+        # 活怪优先于真人，让入侵者遇到攻城怪时「先打怪」。活动怪不受 sanctuary
+        # 限制——攻城会把 bot 一起传进城中心，而那里正是配置的禁区。
+        if self.priority_event_tag:
+            best_m: Monster | None = None
+            best_md = 10 ** 9
+            for a in w.nearby(p.map, p.x, p.y, self.detect_range):
+                if not isinstance(a, Monster) or not a.alive or getattr(a, "dead", False):
+                    continue
+                if getattr(a, "event_tag", "") != self.priority_event_tag:
+                    continue
+                d = max(abs(p.x - a.x), abs(p.y - a.y))
+                if d < best_md:
+                    best_m, best_md = a, d
+            if best_m is not None:
+                return best_m
+        # ② 回落：真人目标（和平/同队/等级压制与 sanctuary 照原版闸门）
         best: Player | None = None
         best_d = 10 ** 9
         for a in w.nearby(p.map, p.x, p.y, self.detect_range):
@@ -390,8 +410,15 @@ class Bot:
                 best, best_d = a, d
         return best
 
-    def _invader_step(self, now: int, target: Player | None = None,
-                      away_from: Player | None = None) -> None:
+    def _invader_step(self, now: int, target: Player | Monster | None = None,
+                      away_from: Player | Monster | None = None) -> None:
+        """走一步：8 方向按「接近/远离目标」打分后逐个试探。
+
+        旧实现只算一个方向，前方被墙或活物占住就直接 return —— 多个 bot
+        追同一玩家时后者全卡在原地，逃跑时追兵堵住正后方也永久卡死。
+        打分相同（如目标在正上方时的三个方向）用随机数打散，避免所有 bot
+        走同一条路互相堵。
+        """
         p = self.p
         gm = p.map
         if gm is None or now - self.last_invader_move_at < WALK_INTERVAL_MS:
@@ -399,18 +426,35 @@ class Bot:
         if now_ms() - getattr(p, "map_change_at", 0) < 350:
             return
         if away_from is not None:
-            tx, ty = p.x + (p.x - away_from.x), p.y + (p.y - away_from.y)
+            vx, vy = p.x - away_from.x, p.y - away_from.y
+            # 与追兵完全重合（同格）时没有「远离」方向，退化成随机脱身。
+            if vx == 0 and vy == 0:
+                vx, vy = random.choice((0, 1, -1)), random.choice((0, 1, -1))
         elif target is not None:
-            tx, ty = target.x, target.y
+            vx, vy = target.x - p.x, target.y - p.y
         else:
             ax, ay = self.anchor
-            tx, ty = ax, ay
-        d = direction_toward(p.x, p.y, tx, ty, random.randrange(8))
-        dx, dy = direction_delta(d)
-        if not _walkable(gm, p.x + dx, p.y + dy):
+            vx, vy = ax - p.x, ay - p.y
+        candidates = sorted(
+            range(8),
+            key=lambda d: (-(direction_delta(d)[0] * vx
+                             + direction_delta(d)[1] * vy),
+                           random.random()),
+        )
+        if away_from is not None:
+            # 逃跑优先真正拉开距离的方向；被堵死时再退回侧向/任意可走格，
+            # 否则「后面有人」= 永远站着不动。
+            widening = [d for d in candidates
+                        if direction_delta(d)[0] * vx + direction_delta(d)[1] * vy > 0]
+            if widening:
+                candidates = widening
+        for d in candidates:
+            dx, dy = direction_delta(d)
+            if not _walkable(gm, p.x + dx, p.y + dy):
+                continue
+            self.last_invader_move_at = now
+            self.manager.service._move(p.session, {"type": "move", "dir": d, "run": False})
             return
-        self.last_invader_move_at = now
-        self.manager.service._move(p.session, {"type": "move", "dir": d, "run": False})
 
     def _tick_invader(self, now: int) -> None:
         p = self.p
@@ -424,7 +468,10 @@ class Bot:
                 self.invader_target = t
                 if t is not None:
                     self.invader_target_name = t.name
-                    self.say_event("spot", name=t.name)
+                    # 活动怪（event_tag 命中）走 eventFight 台词事件，真人走 spot。
+                    # 事件名由 mod 配置决定；没配就不说话，核心不含活动名。
+                    is_event = isinstance(t, Monster) and bool(self.priority_event_tag)
+                    self.say_event("eventFight" if is_event else "spot", name=t.name)
         t = self.invader_target
         if t is not None and (not t.alive or getattr(t, "dead", False)
                               or t.map is not p.map or p.distance_to(t) > self.detect_range + 4):
@@ -450,7 +497,10 @@ class Bot:
             return
         self.retreat_until = 0
         d = p.distance_to(t)
-        if d <= 2:
+        if d <= 1:
+            # 服务端 _attack 对玩家只有 dist<=1 才结算（handlers_combat.py:374-380）；
+            # dist==2 需要 long_hit_on，Bot 默认关闭 —— 2 格挥刀全是空挥，
+            # 表现就是「走到 2 格站着不动」。与 _tick_defense 的 d<=1 口径一致。
             if now - self.last_invader_attack_at >= attack_interval_ms(p.level):
                 self.last_invader_attack_at = now
                 self.manager.service._attack(p.session, {"type": "attack", "targetId": t.id})
@@ -543,15 +593,42 @@ class BotManager:
         if defs:
             print(f"[bot] 已生成 {len(self._bots)}/{len(defs)} 个 AI Bot")
 
+    def _free_spaced(self, game_map, cx: int, cy: int, radius: int,
+                     spacing: int) -> tuple[int, int] | None:
+        """据点半径内找空位，并与同图已有 bot 至少隔 spacing 格（切比雪夫）。
+
+        外服入侵按据点一次刷 3 人，纯 ``_free_near`` 随机撒点会让 3 只挤在
+        同一小片（视觉上像同一格）。spacing=2 即不允许相邻，仍允许同一据点
+        有多只，满足「同一个地方尽量只刷一只」的观感。重试耗尽退回普通
+        寻位，绝不让活动因为找不到完美落点而少人。
+        """
+        r = max(0, radius)
+        for _ in range(80):
+            x = cx + (random.randint(-r, r) if r > 0 else 0)
+            y = cy + (random.randint(-r, r) if r > 0 else 0)
+            if not game_map.can_walk(x, y) or game_map.occupied(x, y):
+                continue
+            if any(b.p.map is game_map and b.p.alive
+                   and max(abs(b.p.x - x), abs(b.p.y - y)) < spacing
+                   for b in self._bots.values()):
+                continue
+            return x, y
+        return self.service.world._free_near(game_map, cx, cy, r)
+
     def _spawn(self, w, cfg: dict) -> Player | None:
         name = str(cfg.get("name") or "").strip()
         gm = w.get_or_load_map(str(cfg.get("map") or "0"))
         if not name or gm is None:
             print(f"[bot] 跳过无效配置: {cfg.get('name')}")
             return None
-        pos = w._free_near(gm, int(cfg.get("x") or gm.width // 2),
-                           int(cfg.get("y") or gm.height // 2),
-                           int(cfg.get("spawnRadius") or 6))
+        cx = int(cfg.get("x") or gm.width // 2)
+        cy = int(cfg.get("y") or gm.height // 2)
+        radius = int(cfg.get("spawnRadius") or 6)
+        spacing = _span_int(cfg.get("spawnSpacing"), 0, 0, 10)
+        if spacing > 0:
+            pos = self._free_spaced(gm, cx, cy, radius, spacing)
+        else:
+            pos = w._free_near(gm, cx, cy, radius)
         if pos is None:
             print(f"[bot] {name} 找不到可站立坐标（map={gm.name}）")
             return None

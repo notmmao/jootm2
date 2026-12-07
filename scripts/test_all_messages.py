@@ -836,8 +836,10 @@ def run_success_paths() -> int:
               bool(chars) and all(set(("map", "x", "y")) <= set(c) for c in chars),
               results)
 
-        # 第 13 轮 25：死亡存档（HP<=0）重登，原版 UsrEngn.pas:576-600
-        # 回出生点附近并给 HP := 14，不是满血、也不是留在死亡地图。
+        # 第 13 轮 25：死亡存档（HP<=0）重登，落点/HP 全沿用原版
+        # UsrEngn.pas:576-600（回出生点 ±2、HP:=14，无无敌）。满血+10s 无敌
+        # 因影响全局已于 2026-12-08 撤销；攻城活动改用「活动期临时复活点」
+        # （world.event_revive_points），下一个用例单独验证。
         rec = service.db.find_character(p.name)
         if rec is not None:
             rec = dict(rec)
@@ -849,9 +851,40 @@ def run_success_paths() -> int:
                       {"type": "noticeOk", "name": p.name}):
                 service.on_message(s3, json.dumps(m, ensure_ascii=False))
             p3 = service.find_by_session(s3)
-            check("死亡存档重登：回出生点且 HP=14（原版 UsrEngn）",
+            check("死亡存档重登：回出生点 + HP=14（原版 UsrEngn，无全局无敌）",
                   p3 is not None and p3.hp == 14 and not p3.dead
                   and p3.map.name == p3.home_map, results)
+            # 测试隔离：重登出的角色留在世界里会干扰后面的守卫索敌/Bot 还手
+            # 用例（多测试共用同一 world），用完即移出。
+            w.remove_player(p3) if hasattr(w, "remove_player") else w.players_by_name.pop(p3.name, None)
+
+        # 第 25 轮 25b：活动期临时复活点（2026-12-08 用户拍板，替代全局无敌）。
+        # 死亡重登新建 Player 对象，标记必须存在 GameWorld 才能跨重登生效；
+        # 活动结束清除后立即回原版 home。非活动期该表为空 = 零全局影响。
+        check("非活动期无复活点覆盖（零全局影响）",
+              not w.event_revive_points, results)
+        w.set_event_revive(p.name, "0", 289, 618)
+        check("活动复活点登记按角色名存在 GameWorld",
+              w.event_revive_point(p.name) == ("0", 289, 618), results)
+        if rec is not None:
+            rec = dict(rec)
+            rec["hp"] = 0
+            rec["home_map"], rec["home_x"], rec["home_y"] = "0", 334, 266
+            service.db.update_character(rec)
+            s4 = FakeSession()
+            for m in ({"type": "login", "username": p.name, "password": "test12345"},
+                      {"type": "enterGame", "name": p.name},
+                      {"type": "noticeOk", "name": p.name}):
+                service.on_message(s4, json.dumps(m, ensure_ascii=False))
+            p4 = service.find_by_session(s4)
+            # 复活落点取 (289,618)±2，绝不在原版 home (334,266) 附近；HP 仍 14。
+            check("活动期死亡重登：复活到活动点而非 home，HP=14",
+                  p4 is not None and p4.hp == 14 and p4.map.name == "0"
+                  and max(abs(p4.x - 289), abs(p4.y - 618)) <= 2, results)
+            w.remove_player(p4) if hasattr(w, "remove_player") else w.players_by_name.pop(p4.name, None)
+        check("清除后复活点覆盖消失（活动结束恢复原版）",
+              w.clear_all_event_revives() == 1 and not w.event_revive_points
+              and w.event_revive_point(p.name) is None, results)
 
         # 第 20 轮：TDigOutZombi（race 95）出土特效（ObjMon.pas:1193-1260）
         # （前面 backToSelect 已把 p 移出世界，这里重新注册回来）

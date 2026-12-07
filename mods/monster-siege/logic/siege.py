@@ -28,11 +28,13 @@
 from __future__ import annotations
 
 import json
+import random
 import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
+from urllib.parse import quote
 
 from pyserver.gamedata import read_lines
 from pyserver.util import AGGRO_RANGE, GUARD_RACES
@@ -51,14 +53,15 @@ ASSETS_PREFIX = f"/resources/mods/{MOD_ID}/assets/"
 
 
 def _asset_url(name: Any) -> str | None:
-    """assets/ 下的文件名 → 可下发 URL；路径穿越/空格/非 ASCII 名一律拒绝。"""
+    """assets/ 下的文件名 → 可下发 URL；拒绝路径穿越/URL 保留字符/控制字符，
+    中文与空格名允许并做百分号编码（服务端静态路由会 unquote 还原）。"""
     if not isinstance(name, str) or not name:
         return None
-    if any(c in name for c in ("/", "\\", "?", "#", " ", "..")):
+    if any(c in name for c in ("/", "\\", "?", "#", "..")):
         return None
-    if not all(c.isascii() and (c.isalnum() or c in "_-.") for c in name):
+    if any(ord(c) < 0x20 or 0x7F <= ord(c) <= 0x9F for c in name):
         return None
-    return ASSETS_PREFIX + name
+    return ASSETS_PREFIX + quote(name, safe="")
 
 
 @dataclass(frozen=True, slots=True)
@@ -221,7 +224,10 @@ class Siege:
         self.waves: list[Wave] = []
         self.phase = "idle"
         self.forced = False          # GM @攻城 start 置位
+        self.forced_until = 0        # 强制场次跨窗口保护截止（now_ms）
         self.suppress = False        # GM @攻城 stop 后本窗口内不再自动开
+        self.countdown_until = 0     # 倒计时截止 now_ms（GM start 也走同一阶段）
+        self.gm_pending_start = False  # GM 倒计时结束后以 forced 开局
         self.teleport_pending = False
         self.started_ms = 0
         self.wave_index = 0
@@ -257,7 +263,18 @@ class Siege:
             # 传到现场。teleport 依赖 countdown 进入倒计时来置 pending。
             "notice": True, "countdown": True, "teleport": True,
             "notice_lead_min": 5, "countdown_sec": 60,
-            "teleport_map": "0", "teleport_x": 289, "teleport_y": 618,
+            # 比奇城中心守卫附近；StartPoint.txt 第一条 (289,618) 是南门出生点，
+            # 离战场约 360 格，不能当传送落点。
+            "teleport_map": "0", "teleport_x": 334, "teleport_y": 266,
+            # 2026-12-07 用户拍板废弃避让：拉远刷怪点会让传送到落点的玩家
+            # 「看不到怪」（视野 ±11×±9 格），波次中心回到落点附近。
+            # 本项保留作对照：默认 0 = 关闭；>0 才按格数避让复活点/传送落点。
+            "spawn_safe_radius": 0,
+            # 2026-12-08 用户拍板：满血+无敌影响全局，撤销；改为活动期间
+            # 给参与者设「临时复活点」，死亡重登复活到安全区、不碰原版 HP=14。
+            # 默认比奇南门 StartPoint (0,289,618)：离战场 (334,266) 约 360 格，
+            # 无怪、安全。revive=0 可关闭（走原版 home，可能复活即被秒）。
+            "revive": True, "revive_map": "0", "revive_x": 289, "revive_y": 618,
             # BGM key 留空 = 不发消息、不下载任何新素材（坑已挖好，运维自填）。
             "bgm": "", "sfx": 100,
             "log": True, "log_dir": str(_DEFAULT_LOG_DIR),
@@ -269,7 +286,7 @@ class Siege:
             key, value = line.split("=", 1)
             k, v = key.strip().lower(), value.strip()
             if k in ("enabled", "force", "cleanup", "announce", "notice",
-                     "countdown", "teleport", "log"):
+                     "countdown", "teleport", "revive", "log"):
                 cfg[k] = _as_bool(v, cfg[k])
             elif k == "days":
                 try:
@@ -302,6 +319,15 @@ class Siege:
                 cfg["teleport_x"] = _as_int(v, cfg["teleport_x"], 0, 1000)
             elif k == "teleporty":
                 cfg["teleport_y"] = _as_int(v, cfg["teleport_y"], 0, 1000)
+            elif k == "spawnsaferadius":
+                # 0 = 关闭避让（严格 >0 判定），上限 20 防止整张图都刷不出怪。
+                cfg["spawn_safe_radius"] = _as_int(v, cfg["spawn_safe_radius"], 0, 20)
+            elif k == "revivemap":
+                cfg["revive_map"] = v or "0"
+            elif k == "revivex":
+                cfg["revive_x"] = _as_int(v, cfg["revive_x"], 0, 1000)
+            elif k == "revivey":
+                cfg["revive_y"] = _as_int(v, cfg["revive_y"], 0, 1000)
             elif k == "bgm":
                 vv = v.strip()
                 cfg["bgm"] = (vv if vv.lower().endswith((".mp3", ".wav", ".ogg"))
@@ -365,6 +391,18 @@ class Siege:
                        teleport=self.cfg["teleport"], bgm=self.cfg["bgm"] or None)
 
     # ---- 时间窗口 ---------------------------------------------------------
+
+    def _forced_window_ms(self) -> int:
+        """GM 强制场次按配置窗口时长运行，避免下一拍就被非窗口分支清场。"""
+        try:
+            start = int(self.cfg.get("start_min") or 0)
+            end = int(self.cfg.get("end_min") or 0)
+        except (TypeError, ValueError):
+            return 1_800_000
+        span = end - start
+        if span <= 0:
+            span += 24 * 60             # 跨午夜窗口
+        return max(1, span) * 60_000
 
     def in_window(self, now: datetime | None = None) -> bool:
         """按服务器本地时间判定是否落在配置的星期 + 时段内。"""
@@ -434,9 +472,12 @@ class Siege:
                                       "id": MOD_ID,
                                       "seconds": 0, "cancel": True})
         self.teleport_pending = False
+        self.countdown_until = 0
+        self.gm_pending_start = False
 
     def _begin_countdown(self, now: int, secs: int) -> None:
         self.phase = "countdown"
+        self.countdown_until = now + secs * 1000
         bgm = self.cfg.get("bgm") or ""
         bgm_url = _asset_url(bgm) if bgm else None
         msg: dict[str, Any] = {
@@ -444,20 +485,30 @@ class Siege:
             "label": "怪物攻城", "title": "怪物攻城", "seconds": secs,
         }
         if bgm_url:
-            # 客户端仅**预取**这首曲子（60 秒窗口内下完），不在倒计时阶段播放；
-            # 避免开战瞬间与实时请求抢带宽。没配置就没有这个字段、零下载。
+            # 2026-12-07 用户指令：倒计时阶段**直接播放** BGM，不做静默预取。
+            # 前端 setBgmUrl 幂等（同 URL 不重播），开战 eventBgm 带同一 URL
+            # 不会掐断；没配置就没有这个字段、零下载。
             msg["bgmUrl"] = bgm_url
+        # 通用 hint：客户端在倒计时大字下方常驻显示，不随 3 秒飘字消失。
+        # 文案由服务端按配置生成，前端不含任何活动名判断。
         if self.cfg.get("teleport"):
             self.teleport_pending = True
+            msg["hint"] = (f"倒计时结束后将全员传送至比奇城战场 "
+                           f"({self.cfg['teleport_map']}:{self.cfg['teleport_x']},"
+                           f"{self.cfg['teleport_y']})，死亡角色不传送。")
+        else:
+            msg["hint"] = "倒计时结束后活动开始，请做好准备。"
         if self.cfg.get("announce"):
             self.w.broadcast_all(msg)
             self.w.broadcast_all({"type": "systemMessage",
-                                  "text": f"[怪物攻城] 距活动开始还有 {secs} 秒，即将传送至比奇城。"})
+                                  "text": f"[怪物攻城] 距活动开始还有 {secs} 秒，即将传送至比奇城战场。"})
         self.log.event("countdown_start", seconds=secs, bgm=bgm_url or None,
                        teleport_pending=self.teleport_pending)
 
     def _prestart(self, now: int, dt: datetime) -> None:
         """窗口未到时的预告 / 倒计时推进（每 500ms 调，消息只发一次）。"""
+        if self.gm_pending_start:
+            return                             # GM 手动倒计时自己管阶段
         if self.cfg.get("force"):
             return
         secs = self._seconds_to_start(dt)
@@ -516,6 +567,12 @@ class Siege:
                                reason=f"{type(e).__name__}: {e}",
                                player=getattr(p, "name", "?"))
                 continue
+            # 活动临时复活点：被送进战场的玩家死亡重登时复活到安全区，
+            # 不碰原版 HP:=14（用户 2026-12-08 拍板撤销全局满血+无敌）。
+            if self.cfg.get("revive"):
+                self.w.set_event_revive(p.name, str(self.cfg["revive_map"]),
+                                        int(self.cfg["revive_x"]),
+                                        int(self.cfg["revive_y"]))
             moved += 1
         self.log.event("teleport", count=moved, map=map_id, x=x, y=y)
         print(f"[siege] 倒计时结束：传送 {moved} 名玩家 → {map_id}({x},{y})")
@@ -556,6 +613,9 @@ class Siege:
         self._cancel_countdown()
         self.phase = "running"
         self.forced = forced
+        # GM 强制开启时不在排期窗口内，靠 forced_until 撑过一个完整窗口时长，
+        # 且 on_tick 的非窗口分支不得清场/重播预告（与外服入侵坑⑦同款）。
+        self.forced_until = now + self._forced_window_ms() if forced else 0
         self.suppress = False
         self.started_ms = now
         self.wave_index = 0
@@ -575,7 +635,7 @@ class Siege:
         bgm = self.cfg.get("bgm") or ""
         bgm_url = _asset_url(bgm) if bgm else None
         if bgm_url:
-            self._event_bgm(None, bgm_url)   # 倒计时已预取，这里只切播放
+            self._event_bgm(None, bgm_url)   # 倒计时已在播；同 URL 幂等，不掐断
         self.log.event("start", forced=forced, waves=len(self.waves),
                        bgm=bgm_url or None)
 
@@ -586,6 +646,11 @@ class Siege:
             removed = self._cleanup()
         self.stats["cleanup"] = removed
         if was_running:
+            # 撤销活动临时复活点：活动结束后所有人死亡立即回到原版 home，
+            # 不残留「活动期复活到南门」的全局影响。
+            cleared = self.w.clear_all_event_revives()
+            if cleared:
+                print(f"[siege] 清除活动临时复活点 {cleared} 人")
             self._settle(now, removed)
             if _asset_url(self.cfg.get("bgm")):
                 self._event_bgm(None)  # null → 客户端回落主场景曲 play
@@ -595,6 +660,7 @@ class Siege:
         self._cancel_countdown()
         self.phase = "idle"
         self.forced = False
+        self.forced_until = 0
         self.log.event("stop", was_running=was_running, cleanup=removed)
 
     def _settle(self, now: int, removed: int) -> None:
@@ -619,11 +685,27 @@ class Siege:
     def _cleanup(self) -> int:
         """活动结束清场：只移除实体，不发掉落，不写经验（玩家打死的另算）。"""
         removed = 0
-        for mid in list(self.spawned_ids):
-            m = self.w.actor(mid)
-            if isinstance(m, Monster) and m.alive:
-                self.w.remove_actor(mid)
-                removed += 1
+        # 按通用 event_tag 扫地图实体，而不是只遍历 spawned_ids——后者可能因
+        # 索引回收/热重载/中途加入而失真，漏清的活怪会永久留在战场上。
+        gm = self.w.get_or_load_map(self.cfg["map"])
+        if gm is not None:
+            tagged = [a.id for a in list(gm.actors.values())
+                      if isinstance(a, Monster) and a.alive
+                      and getattr(a, "event_tag", "") == MOD_ID]
+            # 索引里还有、但已不在本图实体表的也一并移除（跨图残留兜底）。
+            tagged_ids = set(tagged)
+            tagged += [mid for mid in self.spawned_ids if mid not in tagged_ids]
+            for mid in tagged:
+                m = self.w.actor(mid)
+                if isinstance(m, Monster) and m.alive:
+                    self.w.remove_actor(mid)
+                    removed += 1
+        else:
+            for mid in list(self.spawned_ids):
+                m = self.w.actor(mid)
+                if isinstance(m, Monster) and m.alive:
+                    self.w.remove_actor(mid)
+                    removed += 1
         self.spawned_ids.clear()
         self._spawned_at.clear()
         self._monster_was_alive.clear()
@@ -671,7 +753,12 @@ class Siege:
                 self.log.event("kill", monster=m.name, killer_id=kid,
                                x=m.x, y=m.y)
             # 老尸体不必常驻内存：记完 5 分钟后丢掉索引。
-            if now - self._spawned_at.get(mid, now) > 300_000:
+            # 坑（2026-12-07 用户实测「怪没杀完就出战报」）：这里必须只回收
+            # 死怪。旧代码不判 alive，活怪刷出满 5 分钟就被踢出 spawned_ids，
+            # _alive_count 随之误报 0 → 提前自动结算；_cleanup 又只遍历
+            # spawned_ids，活怪实体就永久残留场上。活怪在整个活动期内必须
+            # 一直留在索引里，只有死透的尸体才按 5 分钟回收。
+            if not m.alive and now - self._spawned_at.get(mid, now) > 300_000:
                 self.spawned_ids.discard(mid)
                 self._spawned_at.pop(mid, None)
                 self._monster_was_alive.pop(mid, None)
@@ -694,6 +781,47 @@ class Siege:
         return sum(1 for mid in self.spawned_ids
                    if isinstance((m := self.w.actor(mid)), Monster) and m.alive)
 
+    def _safe_points(self, map_id: str) -> list[tuple[int, int]]:
+        """本图需要避让的点：StartPoint.txt 全部登记复活点 + 活动传送落点。
+
+        复活点取自核心 ``world.start_points``（由 StartPoint.txt 解析），不在本
+        mod 里硬编码坐标——GM 改出生点 / 换目标图后自动生效。死亡登录落点
+        home±2 来自这些登记点（service.py login + world.check_home_pos），玩家
+        上线 HP 只有 14，刷怪贴脸就会出现「复活即被秒」。传送落点同理：活动
+        一开始全服都站在那儿，也是事实上的玩家聚集点。两者都纳入避让。
+        切比雪夫距离与 world.Actor.distance_to / AGGRO_RANGE 同口径。
+        """
+        pts: list[tuple[int, int]] = []
+        for sp in getattr(self.w, "start_points", ()):
+            if str(getattr(sp, "map_id", "")) == str(map_id):
+                pts.append((int(sp.x), int(sp.y)))
+        if str(self.cfg.get("teleport_map")) == str(map_id):
+            pts.append((int(self.cfg["teleport_x"]), int(self.cfg["teleport_y"])))
+        # 去重且保持顺序，便于日志/测试核对
+        return list(dict.fromkeys(pts))
+
+    def _free_spawn_pos(self, gm, cx: int, cy: int, radius: int,
+                        safe_points: list[tuple[int, int]],
+                        safe_radius: int) -> tuple[int, int] | None:
+        """在 ``(cx,cy)±radius`` 内找一个不贴复活点的可走空格。
+
+        最多摇 80 次（约等于 ``_free_near`` 的 50 次再加余量）：命中安全点
+        邻域就重摇，兼顾「有空位」与「不贴脸」。全被占用/不可走/安全区铺满
+        时返回 None，由调用方跳过这一只；调用方另有「避让失败可回退普通刷
+        怪」的兜底，避免整批刷不出导致活动空场。
+        """
+        r = max(0, radius)
+        for _ in range(80):
+            x = cx + (random.randint(-r, r) if r > 0 else 0)
+            y = cy + (random.randint(-r, r) if r > 0 else 0)
+            if not (gm.can_walk(x, y) and not gm.occupied(x, y)):
+                continue
+            if any(max(abs(x - sx), abs(y - sy)) <= safe_radius
+                   for sx, sy in safe_points):
+                continue
+            return x, y
+        return None
+
     def _spawn_wave(self, wave: Wave) -> None:
         gm = self.w.get_or_load_map(self.cfg["map"])
         t = self.w.monster_templates.get(wave.name)
@@ -705,11 +833,25 @@ class Siege:
             print(f"[siege] 找不到怪物模板 {wave.name}，跳过本批")
             self.log.event("wave_skipped", wave=wave.name, reason="template missing")
             return
+        # 复活点避让：默认 8 格（= AGGRO_RANGE，刚上线不在索敌圈内）。
+        # 波次中心本身若被安全区盖住，_free_spawn_pos 会在半径内重摇；半径
+        # 太小（如教主 ±3）完全找不到时才回退普通刷怪，防止整批刷不出。
+        safe_radius = int(self.cfg.get("spawn_safe_radius", 0))
+        safe_points = (self._safe_points(str(self.cfg["map"]))
+                       if safe_radius > 0 else [])
+        avoided = 0
         spawned = 0
         for _ in range(wave.count):
             if self._alive_count() >= self.cfg["max_alive"]:
                 break
-            pos = self.w._free_near(gm, wave.x, wave.y, wave.radius)
+            pos = (self._free_spawn_pos(gm, wave.x, wave.y, wave.radius,
+                                        safe_points, safe_radius)
+                   if safe_radius > 0 else None)
+            if pos is None:
+                # 安全区铺满 / 半径太小：回退普通落点，不让活动空场。
+                pos = self.w._free_near(gm, wave.x, wave.y, wave.radius)
+            else:
+                avoided += 1
             if pos is None:
                 continue
             m = self.w._spawn_monster(gm, t, pos[0], pos[1],
@@ -719,6 +861,17 @@ class Siege:
             # 打守卫的保底伤害（原版公式 DC−AC 对 AC30 的弓箭护卫恒 ≤0，
             # 不加保底守卫永远掉不了血）。只标在本 mod 刷的怪身上。
             m.siege_min_damage = self.cfg.get("guard_min_damage", 3)
+            # 通用活动标记：核心不知道活动名，只按 event_tag 区分活动怪。
+            # 其他系统（如 invader Bot 的 priorityEventTag）据此优先打活动怪。
+            # 2026-12-07 23:35 坑：event_tag 是**未部署核心改动**新增的 slot，
+            # 线上只 scp mod 未重建镜像时 Monster 无此字段。slots dataclass
+            # 上硬赋值会抛 AttributeError → _spawn_wave 中断 → spawned_ids
+            # 空 → 误判「怪全灭」立刻结算清场，表现为「不刷怪」。这里兜底，
+            # 旧核心降级为不打标（invader 联动失效），但刷怪照常。
+            try:
+                m.event_tag = MOD_ID
+            except AttributeError:
+                pass
             self.spawned_ids.add(m.id)
             self._spawned_at[m.id] = now_ms()
             self._monster_was_alive[m.id] = True
@@ -726,10 +879,12 @@ class Siege:
             spawned += 1
         print(f"[siege] 批次 {self.wave_index + 1}/{len(self.waves)} 刷怪: "
               f"{wave.name} 计划={wave.count} 实际={spawned} "
-              f"@({wave.x},{wave.y})±{wave.radius} 存活合计={self._alive_count()}")
+              f"@({wave.x},{wave.y})±{wave.radius} 避让={avoided} "
+              f"存活合计={self._alive_count()}")
         self.log.event("wave_spawn", wave=wave.name, planned=wave.count,
                        spawned=spawned, alive=self._alive_count(),
-                       wave_index=self.wave_index + 1)
+                       wave_index=self.wave_index + 1, avoided=avoided,
+                       safe_radius=safe_radius)
 
     def _spawn_due_waves(self, now: int) -> None:
         elapsed = now - self.started_ms
@@ -797,7 +952,8 @@ class Siege:
         self.last_tick_ms = now
         dt = datetime.now()
         active = self.in_window(dt)
-        if not active:
+        forced_hold = now < self.forced_until
+        if not active and not forced_hold:
             self.suppress = False              # 新窗口到来时恢复自动开启
             if self.phase == "running":
                 self._stop(now)
@@ -805,17 +961,32 @@ class Siege:
             # 否则每 500ms 都会被重置成 idle 再重新播一次倒计时。
             self._prestart(now, dt)
             return
-        if self.suppress:
+        if self.suppress and not forced_hold:
             return                             # GM 手动停，本窗口内不再自动开
         if self.phase != "running":
+            # GM start 的倒计时自行走秒；倒计时未到不得被窗口判定提前开局。
+            # 自动场次的 countdown_until 只是记录用，开局仍由 in_window 驱动，
+            # 不受此限制（否则窗口一到但真实时间未过 60 秒会被卡住）。
+            if self.gm_pending_start and self.countdown_until > now:
+                return
             if self.teleport_pending:
                 self._teleport_all(now)
                 self.teleport_pending = False
-            self._start(now, forced=bool(self.cfg.get("force")))
+            self._start(now, forced=self.gm_pending_start
+                        or bool(self.cfg.get("force")))
         self._refresh_guards(now)
         self._spawn_due_waves(now)
         self._assign_guards()
         self._poll_stats(now)
+        # 全部批次已刷完且活动怪全灭 → 立即结算收场，不再空场挂到窗口结束。
+        # _stop 内部会 _settle 全服战报并发 eventBgm(key=None) 让前端回落
+        # 主场景曲；suppress 置位防止同一窗口被重新拉起，非窗口分支会自动
+        # 复位（与 GM stop 同款）。forced_hold 也由 _stop 清零。
+        if (self.wave_index >= len(self.waves)
+                and self._alive_count() == 0):
+            self.suppress = True
+            self._stop(now)
+            return
 
     def on_gm(self, p, args: list[str]) -> bool:
         if not args or args[0].lower() not in ("攻城", "siege"):
@@ -829,8 +1000,19 @@ class Siege:
         if sub in ("start", "开始", "开"):
             if self.phase == "running":
                 w.send_system(p, "[怪物攻城] 活动已在进行中。")
+            elif self.cfg.get("countdown") and int(self.cfg.get("countdown_sec") or 0) > 0:
+                # 2026-12-07 用户实测：GM start 直接跳 running 看不到倒计时。
+                # 现在与自动场次同款走 countdown 阶段（发 eventCountdown +
+                # bgmUrl，倒计时归零才开局/传送），forced_until 覆盖整段
+                # 倒计时+窗口，避免非窗口分支把阶段清掉。
+                secs = int(self.cfg["countdown_sec"])
+                self.suppress = False
+                self.forced_until = now + secs * 1000 + self._forced_window_ms()
+                self.gm_pending_start = True
+                self._begin_countdown(now, secs)
+                w.send_system(p, f"[怪物攻城] {secs} 秒倒计时后强制开始。")
             else:
-                self._start(now, forced=True)  # GM 手动开不自动传送
+                self._start(now, forced=True)  # countdown=0 保持原直跳行为
                 w.send_system(p, f"[怪物攻城] 已强制开始，共 {len(self.waves)} 批。")
         elif sub in ("stop", "结束", "停"):
             if self.phase == "idle":
@@ -844,10 +1026,25 @@ class Siege:
             w.send_system(p, "[怪物攻城] 配置已重载。")
         elif sub in ("status", "状态", "info"):
             s = self.stats
+            # 2026-12-08 坑：15 只沃玛勇士刷在东门 (649,646) 离主战场 400+
+            # 格，玩家杀完城里的怪以为全灭，但其实还有活怪 → 结算一直不触发。
+            # 状态附加最近 3 只活怪名字+坐标，一句 GM 命令即可定位漏怪。
+            alive_monsters = [m for mid in self.spawned_ids
+                              if isinstance((m := w.actor(mid)), Monster) and m.alive]
+            leftovers = " ".join(f"{m.name}({m.x},{m.y})" for m in alive_monsters[:3])
             w.send_system(p, f"[怪物攻城] 阶段={self.phase} 批次={self.wave_index}/{len(self.waves)} "
-                             f"存活={self._alive_count()} 守卫={len(self.guard_ids)} "
+                             f"存活={len(alive_monsters)} 守卫={len(self.guard_ids)} "
+                             f"漏怪={leftovers or '无'} "
                              f"击杀={s['kills']} 阵亡={s['deaths']} "
                              f"参与={len(s['participants'])} 窗口={self.in_window()} "
+                             f"传送={self.cfg['teleport']} "
+                             f"落点={self.cfg['teleport_map']}({self.cfg['teleport_x']},"
+                             f"{self.cfg['teleport_y']}) "
+                             f"避让={self.cfg['spawn_safe_radius']}格 "
+                             f"复活点={'开' if self.cfg['revive'] else '关'}"
+                             f"{self.cfg['revive_map']}({self.cfg['revive_x']},"
+                             f"{self.cfg['revive_y']}) "
+                             f"登记={len(self.w.event_revive_points)}人 "
                              f"日志={self.log.path or '未落盘'}")
         else:
             w.send_system(p, "用法: @攻城 start | stop | status | reload")

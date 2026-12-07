@@ -68,6 +68,10 @@ def login(srv, session, name):
 
 
 def main() -> int:
+    # 漫游/逃跑/生成都含随机决策，固定种子让断言可复现——否则 200 tick 窗口
+    # 内某 bot 恰好一直在休息期或走回锚点，「全部漫游离开锚点」会随机 FAIL。
+    import random as _random
+    _random.seed(20261207)
     results: list[tuple[str, bool, str]] = []
 
     def check(name, cond, detail=""):
@@ -290,6 +294,165 @@ def main() -> int:
         print("\n=== 6. reload 重建 ===")
         srv.bots.rebuild()
         check("reload 后仍是 3 个 Bot", len(srv.bots.all()) == 3)
+
+        print("\n=== 7. invader 攻击距离：2 格空挥修复 ===")
+        import pyserver.bots as bots_mod
+        from pyserver.util import direction_delta
+        gm = w.get_or_load_map("0")
+        spot = None
+        for yy in range(100, 600):
+            for xx in range(100, 600):
+                if all(gm.can_walk(xx + dx, yy + dy)
+                       for dx in (0, 1, 2) for dy in (0, 1)):
+                    spot = (xx, yy)
+                    break
+            if spot:
+                break
+        check("比奇省找到连续可走空地", spot is not None, str(spot))
+        if spot:
+            inv = srv.bots.spawn({
+                "name": "入侵单测甲", "mode": "invader", "map": "0",
+                "x": spot[0], "y": spot[1], "spawnRadius": 2, "detectRange": 8,
+                "respawn": {"map": "0", "x": spot[0], "y": spot[1], "radius": 2},
+            })
+            check("动态 invader 生成成功", inv is not None)
+            if inv is not None:
+                bot = srv.bots._bots[inv.id]
+                bx, by = inv.x, inv.y
+                human = login(srv, FakeSession(), "InvadeTarget")
+                human.map, human.x, human.y = gm, bx + 2, by
+                bot.invader_target = human
+                bot.invader_target_name = human.name
+                bot.last_invader_scan_at = 10 ** 12   # 禁止重扫换目标
+                bot.retreat_until = 0
+                bot.last_invader_attack_at = 0
+                bot.last_invader_move_at = 0
+                inv.map_change_at = 0
+                attacks: list[dict] = []
+                moves: list[dict] = []
+                orig_attack, orig_move = srv._attack, srv._move
+                srv._attack = lambda s, m: attacks.append(m)
+                srv._move = lambda s, m: moves.append(m)
+                try:
+                    bot._tick_invader(now_ms())
+                    check("距 2 格不出手、继续贴近",
+                          not attacks and len(moves) == 1,
+                          f"atk={len(attacks)} move={len(moves)}")
+                    human.x, human.y = bx + 1, by
+                    bot.last_invader_attack_at = 0
+                    bot._tick_invader(now_ms() + 700)
+                    check("贴到 1 格才挥刀", len(attacks) == 1
+                          and attacks[0].get("targetId") == human.id,
+                          f"atk={len(attacks)}")
+                finally:
+                    srv._attack, srv._move = orig_attack, orig_move
+                srv.bots.despawn(inv)
+
+        print("\n=== 8. invader 逃跑：后方被堵会绕开 ===")
+        if spot:
+            inv = srv.bots.spawn({
+                "name": "入侵单测乙", "mode": "invader", "map": "0",
+                "x": spot[0], "y": spot[1], "spawnRadius": 2, "detectRange": 8,
+                "respawn": {"map": "0", "x": spot[0], "y": spot[1], "radius": 2},
+            })
+            check("逃跑测试 invader 生成", inv is not None)
+            if inv is not None:
+                bot = srv.bots._bots[inv.id]
+                bx, by = inv.x, inv.y
+                chaser = login(srv, FakeSession(), "InvadeChaser")
+                chaser.map, chaser.x, chaser.y = gm, bx, by - 1   # 追兵在正上方
+                moves: list[dict] = []
+                orig_move = srv._move
+                orig_walkable = bots_mod._walkable
+                srv._move = lambda s, m: moves.append(m)
+                bots_mod._walkable = lambda g, x, y: not (x == bx and y == by + 1)
+                try:
+                    for _ in range(8):
+                        bot.last_invader_move_at = 0
+                        bot._invader_step(now_ms(), away_from=chaser)
+                    check("正后方被占仍连续移动（不卡死）", len(moves) == 8,
+                          f"moves={len(moves)}")
+                    check("逃跑方向均在拉开距离",
+                          all(direction_delta(m["dir"])[1] > 0 for m in moves),
+                          str([direction_delta(m["dir"]) for m in moves]))
+                finally:
+                    srv._move, bots_mod._walkable = orig_move, orig_walkable
+                srv.bots.despawn(inv)
+
+        print("\n=== 9. 同据点生成间距 ===")
+        if spot:
+            bx, by = spot
+            spawned: list = []
+            try:
+                for i in range(6):
+                    p = srv.bots.spawn({
+                        "name": f"间距单测{i}", "mode": "invader", "map": "0",
+                        "x": bx, "y": by, "spawnRadius": 4,
+                        "spawnSpacing": 2, "detectRange": 1,
+                    })
+                    if p is not None:
+                        spawned.append(p)
+                gaps = [max(abs(a.x - b.x), abs(a.y - b.y))
+                        for i, a in enumerate(spawned) for b in spawned[i + 1:]]
+                check("带 spawnSpacing 生成 6 只", len(spawned) == 6,
+                      f"got={len(spawned)}")
+                check("同据点 bot 互不相邻", bool(gaps) and min(gaps) >= 2,
+                      f"min_gap={min(gaps) if gaps else None}")
+            finally:
+                for p in spawned:
+                    srv.bots.despawn(p)
+            check("动态 bot 全部清理，不污染 reload", len(srv.bots.all()) == 3,
+                  f"got={len(srv.bots.all())}")
+
+        print("\n=== 10. invader 优先打活动怪（通用 event_tag）与喊话 ===")
+        if spot:
+            from pyserver.world import Monster as _Monster, Player as _Player
+            bx, by = spot
+            inv = srv.bots.spawn({
+                "name": "活动联动单测", "mode": "invader", "map": "0",
+                "x": bx, "y": by, "spawnRadius": 2, "detectRange": 8,
+                "priorityEventTag": "test-event",
+                "respawn": {"map": "0", "x": bx, "y": by, "radius": 2},
+                "lines": {"eventFight": ["停手，先办了{name}！"],
+                          "spot": ["发现你啦{name}"]},
+            })
+            check("活动联动 invader 生成", inv is not None)
+            if inv is not None:
+                bot = srv.bots._bots[inv.id]
+                tpl = w.monster_templates.get("沃玛战士") or next(
+                    (t for t in w.monster_templates.values() if t), None)
+                # 造一只带标记的活动怪贴身，一只真人更近；活动怪应胜出。
+                evt_m = w._spawn_monster(gm, tpl, bx + 1, by, allow_elite=False)
+                evt_m.event_tag = "test-event"
+                evt_m.hp = evt_m.max_hp = 100000
+                human = login(srv, FakeSession(), "EventBystander")
+                human.map, human.x, human.y = gm, bx, by  # 同格真人（距离更近）
+                said: list[str] = []
+                orig_say = srv.bots.say
+                srv.bots.say = lambda name, text: said.append(text) or True
+                try:
+                    tgt = bot._find_invader_target()
+                    check("活动怪优先于更近的真人", tgt is evt_m,
+                          f"target={getattr(tgt, 'name', None)}")
+                    bot.last_invader_scan_at = 0
+                    bot._tick_invader(now_ms())
+                    check("切到活动怪喊 eventFight（非 spot）",
+                          any("先办了" in s for s in said)
+                          and not any("发现你啦" in s for s in said),
+                          str(said))
+                    # 怪没了（标记清空=活动结束）应回落真人
+                    evt_m.event_tag = ""
+                    bot.last_invader_scan_at = 0
+                    bot.invader_target = None
+                    tgt2 = bot._find_invader_target()
+                    # 场上可能有前面用例遗留的其他真人，回落到任一真人均算正确。
+                    check("活动怪消失后回落真人",
+                          isinstance(tgt2, _Player) and not getattr(tgt2, "is_bot", False),
+                          f"target={getattr(tgt2, 'name', None)}")
+                finally:
+                    srv.bots.say = orig_say
+                    srv.bots.despawn(inv)
+                    w.remove_actor(evt_m.id)
 
     finally:
         db.close()

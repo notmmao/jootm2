@@ -2812,6 +2812,26 @@ export class PlayScene extends Scene {
                 }
                 break;
             }
+            case 'lightning': {
+                // 电僵尸 RM_LIGHTING（ObjMon.pas:944）：沿朝向放贯穿闪电。
+                // 复用疾光电影 jgdy 的 magic.wil 970+Dir16*10 帧（玩家技能
+                // 已是同款素材）；伤害由服务端 MagPassThrough 逐格结算，
+                // 前端只播射线，不模拟命中。
+                const a = this.entities.get(msg.attackerId);
+                if (a) {
+                    if (msg.dir !== undefined) a.dir = msg.dir;
+                    a._action = 'attack'; a._actionAt = Date.now();
+                }
+                const def = FX_FRAMES.jgdy;
+                const dir16 = (msg.dir ?? 0) * 2;
+                this._spawnFx({
+                    kind: 'beam', lib: def.lib,
+                    base: def.base + dir16 * (def.dirStride || 10),
+                    frames: def.frames, ft: def.ft,
+                    sx: msg.x, sy: msg.y, dir16,
+                });
+                break;
+            }
             case 'heartSpike': {
                 // 赤月恶魔地刺（RM_NORMALEFFECT/NE_HEARTPALP → UseNormalEffect，
                 // ClMain.pas:2188）：目标脚下 mon14 410 起 6 帧×120ms 地刺，
@@ -3541,11 +3561,17 @@ export class PlayScene extends Scene {
         // 自家宝宝（召唤/诱惑，masterId=自己）：原版 DrawMiniMap 按名字括号
         // 匹配主人后画调色板 252 蓝点（PlayScn.pas:867-874），本服按 masterId
         // 判归属；他人宝宝与野怪仍红（用户 2026-11-30 #9）。
+        // 守卫（race 11/12/20/112）：用户 2026-12-08 拍板——守卫小地图不再
+        // 画红点，与真正的攻城怪区分。用黄点（与 NPC 同色，都是友方设施）。
+        // 三项与原版不一致的定制（守卫去 AC / 主动打怪 / 小地图不红）见
+        // HANDOFF-MODS.md；race 由服务端 entity brief_json 下发。
         const petDot = paletteFill(252) || '#4a7bff';
+        const guardDot = '#e5c07b';
         for (const e of this.entities.values()) {
             if (e.id === p.id || e.alive === false) continue;
             if (e.type === 'monster') {
-                dot(e.x, e.y, e.masterId === p.id ? petDot : '#f87171');
+                dot(e.x, e.y, GUARD_RACES.has(e.race) ? guardDot
+                    : (e.masterId === p.id ? petDot : '#f87171'));
             } else if (e.type === 'npc') {
                 dot(e.x, e.y, '#e5c07b');
             } else {
@@ -4688,6 +4714,19 @@ export class PlayScene extends Scene {
         }
         const deadline = Date.now() + secs * 1000;
         const label = String(msg.title || msg.label || '事件');
+        // 数字大字 + 服务端下发的常驻说明（如「结束传送至比奇城战场」）。
+        // 说明只建一次，render 每 200ms 只改数字，避免反复重建 DOM。
+        el.replaceChildren();
+        const numEl = document.createElement('div');
+        el.appendChild(numEl);
+        const hint = String(msg.hint || '');
+        if (hint) {
+            const hintEl = document.createElement('div');
+            hintEl.style.cssText = 'font-size:14px;color:#f2e4c0;margin-top:6px;'
+                + 'text-shadow:1px 1px 0 #000;letter-spacing:1px;';
+            hintEl.textContent = hint;
+            el.appendChild(hintEl);
+        }
         const render = () => {
             const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
             if (left <= 0) {
@@ -4698,7 +4737,7 @@ export class PlayScene extends Scene {
             }
             const m = Math.floor(left / 60);
             const s = left % 60;
-            el.textContent = `${label} ${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+            numEl.textContent = `${label} ${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
             el.style.display = 'block';
         };
         render();
