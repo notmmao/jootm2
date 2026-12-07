@@ -56,10 +56,12 @@ def drop_chip(icon_src: str, name: str, raw: str, qty: int, key: str,
 
 
 def table(headers: list[str], rows: list[str], row_attr: bool = True,
-          extra_attrs: str = '') -> str:
+          extra_attrs: str = '', numeric_headers: bool = False) -> str:
+    """numeric_headers=True 时所有表头按数值列右对齐（用于整表都是数值的列）。"""
     ths = []
     for idx, h in enumerate(headers):
-        cls = 'wico' if (idx == 0 and h == '') else ('num' if h in NUM_HEAD else '')
+        cls = ('num' if numeric_headers else
+               'wico' if (idx == 0 and h == '') else ('num' if h in NUM_HEAD else ''))
         ths.append('<th data-k="' + E(h) + '"'
                    + (f' class="{cls}"' if cls else '') + '>' + E(h) + '</th>')
     rtag = ' data-row' if row_attr else ''

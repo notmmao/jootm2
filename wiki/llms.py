@@ -314,8 +314,9 @@ def md_summons(d: Data) -> str:
         L += [md_table(['经验等级', '名字颜色', '本级更多经验', 'HP上限', 'MP', 'DC',
                         'AC/MAC', '升下一级阈值'], _slave_levels(t)), '']
     L += ['## 经验阈值速查', '',
-          '单次升级阈值 = 100 + 宝宝自身等级 × 15 + 本级 more（火炬 ObjBase.pas:3676）。'
-          '宝宝每击杀一只怪获得「该怪等级」点经验（不是怪的 Exp 字段）。', '']
+          '单次升级阈值 NextExp = 100 + 宝宝**模板等级** × 15 + 本级 more'
+          '（火炬 ObjBase.pas:3674-3676）。宝宝每击杀一只怪获得「该怪等级」点经验'
+          '（不是怪的 Exp 字段）；累加后严格大于 NextExp 才升级，单次击杀最多升一级，余量结转。', '']
     from pyserver.util import SLAVE_UP_EXP
     rows = []
     for beast_level in (5, 15, 32, 50, 60):

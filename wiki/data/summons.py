@@ -15,14 +15,17 @@ SLAVE_SUMMONS = (
     ('神兽', '召唤神兽', '道士 30 号技能；与骷髅共用同一召唤池，满级 3 → 7 级'),
 )
 SLAVE_RULE_ROWS = [
-    ['等级上限', 'slave_make_level × 2 + 1',
-     'make_level = 施法技能等级（0~3）；满级 3 → 7 级。火炬无「7 级」字面，为公式推导值', 'same'],
+    ['等级上限', 'lv < slave_make_level × 2 + 1 才能继续升；上限 = 技能等级 × 2 + 1',
+     '火炬 ObjBase.pas:3684 的升级守卫条件；make_level = 施法技能等级（0~3），满级 3 → 7 级。'
+     '火炬无「7 级」字面，为公式推导值', 'same'],
     ['初始经验等级', '召唤时 = 技能等级',
      '火炬 ObjBase.pas:5991-5992 SlaveExpLevel := slevel；满级技能起手 3 级，2026-12-07 还原', 'same'],
-    ['单次获经验', '+ 被击杀怪物等级',
-     '宝宝击杀时 slave_exp += killed.level（火炬 GainSlaveExp 同口径）', 'same'],
-    ['本级升级阈值', '100 + 宝宝等级 × 15 + more',
-     '火炬 ObjBase.pas:3676 `Abil.Level`（召唤兽自身模板 Lv）；more = 0/0/50/100/200/300/600；2026-12-07 还原', 'same'],
+    ['单次获经验', 'slave_exp += killed.level；若 slave_exp > NextExp：slave_exp −= NextExp，经验等级 +1',
+     '火炬 ObjBase.pas:3681-3689 GainSlaveExp：严格「>」而非「≥」；单次击杀只升一级，'
+     '余量结转不循环补升；升级后 RecalcAbilitys + ChangeNameColor。本服 world.py:4106-4111 同口径', 'same'],
+    ['本级升级阈值', 'NextExp = 100 + 召唤兽模板 Lv × 15 + SLAVE_UP_EXP[lv]',
+     '火炬 ObjBase.pas:3674-3676 的 `Abil.Level` 是召唤兽**自身模板等级**，不是被杀怪等级；'
+     'lv = 当前经验等级；more = 0/0/50/100/200/300/600；2026-12-07 还原', 'same'],
     ['白骷髅系 DC 加成', 'Round(3 × (0.3 + lv×0.1) × lv)',
      'race 100/113/114 专用；lv = 经验等级。Round = floor(x+0.5) Java 舍入', 'same'],
     ['白骷髅系 HP', '基础HP + Round(基础HP × (0.3+lv×0.1)) × lv',

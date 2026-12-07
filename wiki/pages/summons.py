@@ -52,7 +52,7 @@ def _slave_stat_table(t: dict[str, str]) -> str:
     for row in _slave_levels(t):
         cells = ''.join('<td class="num">' + str(v) + '</td>' for v in row[:7])
         rows.append('<tr data-row>' + cells + '<td>' + E(str(row[7])) + '</td></tr>')
-    return table(SLAVE_STAT_HEADERS, rows)
+    return table(SLAVE_STAT_HEADERS, rows, numeric_headers=True)
 
 
 def page_summons(d: Data, out: Path) -> None:
@@ -83,8 +83,9 @@ def page_summons(d: Data, out: Path) -> None:
 
     parts.extend([
         '<h2>经验阈值速查</h2>',
-        '<p class="sub">单次升级阈值 = 100 + 宝宝自身等级 × 15 + 本级 more（火炬 ObjBase.pas:3676）。'
-        '宝宝每击杀一只怪获得「该怪等级」点经验（不是怪的 Exp 字段）。下表按宝宝模板等级列出各级阈值：</p>',
+        '<p class="sub">单次升级阈值 NextExp = 100 + 宝宝<b>模板等级</b> × 15 + 本级 more'
+        '（火炬 ObjBase.pas:3674-3676）。宝宝每击杀一只怪获得「该怪等级」点经验（不是怪的 Exp 字段）；'
+        '累加后<b>严格大于</b> NextExp 才升级，单次击杀最多升一级，余量结转。下表按宝宝模板等级列出各级阈值：</p>',
     ])
     exp_rows = []
     for beast_level in (5, 15, 32, 50, 60):
@@ -94,7 +95,7 @@ def page_summons(d: Data, out: Path) -> None:
                         + ''.join('<td class="num">' + v + '</td>' for v in vals) + '</tr>')
     parts.append('<div class="tblscroll">' + table(
         ['宝宝模板等级', '→1级'] + ['→' + str(x) + ' 级' for x in range(2, 8)],
-        exp_rows) + '</div>')
+        exp_rows, numeric_headers=True) + '</div>')
     parts.append('<p class="sub">阈值只由<b>宝宝自身模板等级</b>决定，与被杀怪等级无关；'
                  '宝宝每击杀一只怪获得「该怪等级」点经验，累加越过阈值即升一级（一级一级升，'
                  '多余经验结转）。变异骷髅模板 Lv15 → 阈值 325/325/375/425/525/625/925；'
