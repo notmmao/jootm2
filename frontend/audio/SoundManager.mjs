@@ -266,6 +266,9 @@ class SoundManager {
         this.bgmKey = null;
         this._bgmUrl = null;
         this._bgmReplayTimer = null;    // 原版 46 秒周期重播主场景音乐
+        // 活动 BGM 预取池：倒计时阶段静默下载，开战只切播放不抢带宽。
+        // url -> HTMLAudioElement，只存少量 key，避免长时间挂机时无限增长。
+        this._bgmPreloads = new Map();
         this.selfId = null;
         this.stepFlip = false;
         this._lastMovePos = null;   // 自己上一次移动消息的坐标：纯转向/被挡（坐标没变）不播脚步
@@ -539,6 +542,33 @@ class SoundManager {
         this.bgmAudio.play().catch(() => {});
     }
 
+    /**
+     * 活动 BGM 预取（通用能力，不含任何活动判断）：倒计时阶段服务端带
+     * ``bgm=key`` 下发，这里静默下载并缓存 Audio 元素，**不播放**。
+     * 关键：预取放在倒计时而不是开战瞬间，且 URL 只取一次——带宽窄的服务器
+     * 宁可慢慢填缓存，也不能让同一字节下两遍或与实时请求抢通道。
+     */
+    preloadBgm(key) {
+        if (!key || !this.enabled || this.fallback || !this.mapReady) return false;
+        const entry = this.bgm[key];
+        if (!entry || !entry.mp3) {
+            console.warn('[sound] 活动 BGM key 未在 audio_map.json 登记:', key);
+            return false;
+        }
+        const url = this.base + this.audioDir + entry.mp3;
+        if (this._bgmPreloads.has(url)) return true;
+        if (this._bgmPreloads.size >= 4) {
+            const oldest = this._bgmPreloads.keys().next().value;
+            this._bgmPreloads.get(oldest)?.pause();
+            this._bgmPreloads.delete(oldest);
+        }
+        const a = new Audio();
+        a.preload = 'auto';
+        a.src = url;
+        this._bgmPreloads.set(url, a);
+        return true;
+    }
+
     // ---- 开关 / 音量 -----------------------------------------------------
 
     toggle() {
@@ -589,6 +619,7 @@ class SoundManager {
             stats: this.stats,
             bgmKey: this.bgmKey,
             bgmPlaying: !!(this.bgmAudio && !this.bgmAudio.paused),
+            bgmPreloaded: this._bgmPreloads.size,
             volume: this.volume,
             bgmVolume: this.bgmVolume,
             voices: this.voices.size,
@@ -883,6 +914,18 @@ class SoundManager {
                 // 原版「物品落地 / 丢弃」没有任何 PlaySound 调用点（s_drop_stonepiece 在
                 // Actor.pas:3521 是被注释掉的）。旧实现播 92（砸石头声）属自造，去掉。
                 // 金币入袋的音由 _gold() 按 SM_GOLDCHANGED 规则播 106。
+                break;
+            case 'eventNotice':
+                // 通用活动公告音效：服务端给编号，前端复用已转换的 MP3。
+                if (msg.sfx) this.play(msg.sfx, { gap: 400, key: 'eventNotice' });
+                break;
+            case 'eventCountdown':
+                // 倒计时阶段只做静默预取；真正的播放等 eventBgm 到达。
+                if (msg.bgm) this.preloadBgm(msg.bgm);
+                break;
+            case 'eventBgm':
+                // key=null → 回落主场景曲 play（活动结束）。
+                this.setBgm(msg.key || 'play');
                 break;
             case 'spaceMove':
                 this.play(SFX.spaceMoveIn, { gap: 300 });

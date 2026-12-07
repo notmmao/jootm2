@@ -4,12 +4,16 @@
 运行: D:/Python310/python.exe scripts/test_mod_siege.py
 
 覆盖：mod 逻辑加载器（异常隔离/路径越界）、窗口判定、批次刷怪、守卫锁定、
-GM 命令、结束清场、TXT 坏配置容错。不写库、不联网、不改线上。
+GM 命令、结束清场、TXT 坏配置容错；预告/倒计时阶段机、到点传送（含死亡
+玩家排除、托管路径复位）、轮询结算统计、通用事件消息与 mod 自有 JSONL 日志。
+不写库、不联网、不改线上（日志只写临时目录）。
 """
 from __future__ import annotations
 
 import importlib.util
+import json
 import sys
+import time
 import tempfile
 from dataclasses import replace
 from datetime import datetime
@@ -23,7 +27,7 @@ from pyserver.mod_logic import ModLogic  # noqa: E402
 from pyserver.mods import Mod, ModSet  # noqa: E402
 from pyserver.world import Monster, now_ms  # noqa: E402
 from pyserver.util import GUARD_RACES  # noqa: E402
-from test_autopilot import make_service  # noqa: E402
+from test_autopilot import FakeSession as RealSession, login, make_service  # noqa: E402
 
 PASS = 0
 FAIL = 0
@@ -67,6 +71,7 @@ maxAlive=8
 cleanup=1
 announce=0
 force=0
+log=0
 """
 BASE_WAVES = """\
 ; 注释
@@ -114,8 +119,32 @@ check("时段解析", siege.cfg["start_min"] == 840 and siege.cfg["end_min"] == 
 check("上限解析", siege.cfg["max_alive"] == 8)
 check("批次解析", len(siege.waves) == 2 and siege.waves[0].name == "沃玛战士")
 check("批次延迟排序", siege.waves[0].delay_ms == 0 and siege.waves[1].delay_ms == 1000)
+check("预告默认 5 分钟", siege.cfg["notice_lead_min"] == 5)
+check("倒计时默认 60 秒", siege.cfg["countdown_sec"] == 60)
+check("BGM 默认留空（坑）", siege.cfg["bgm"] == "")
+check("传送默认开启 + 比奇落点",
+      siege.cfg["teleport"] and siege.cfg["teleport_map"] == "0"
+      and (siege.cfg["teleport_x"], siege.cfg["teleport_y"]) == (289, 618))
+opt_cfg = write_cfg(tmp / "c1b", BASE_SCHEDULE
+                    + "noticeLeadMinutes=12\ncountdownSeconds=90\n"
+                      "teleport=0\nteleportMap=3\nteleportX=845\nteleportY=674\n"
+                      "bgm=siege_theme\nsfx=0\nlog=0\n", BASE_WAVES)
+opt = s.Siege(srv, opt_cfg)
+check("新增配置解析", opt.cfg["notice_lead_min"] == 12
+      and opt.cfg["countdown_sec"] == 90 and opt.cfg["teleport"] is False
+      and opt.cfg["teleport_map"] == "3" and opt.cfg["bgm"] == "siege_theme"
+      and opt.cfg["sfx"] == 0, str(opt.cfg))
+bad_opt = s.Siege(srv, write_cfg(tmp / "c2b", BASE_SCHEDULE
+                                 + "noticeLeadMinutes=999\ncountdownSeconds=abc\n"
+                                   "teleport=maybe\nbgm=<script>alert(1)</script>\n"
+                                   "sfx=-5\nlog=0\n", BASE_WAVES))
+check("坏预告分钟钳制", bad_opt.cfg["notice_lead_min"] == 120)
+check("坏倒计时回落默认", bad_opt.cfg["countdown_sec"] == 60)
+check("坏传送开关回落默认", bad_opt.cfg["teleport"] is True)
+check("坏 BGM key 被拒", bad_opt.cfg["bgm"] == "")
+check("坏音效号钳制", bad_opt.cfg["sfx"] == 0)   # -5 → 下界 0
 
-bad_cfg = write_cfg(tmp / "c2", "enabled=maybe\ndays=9,0\nstart=99:99\nmaxAlive=abc\nforce=0\n",
+bad_cfg = write_cfg(tmp / "c2", "enabled=maybe\ndays=9,0\nstart=99:99\nmaxAlive=abc\nforce=0\nlog=0\n",
                     "wave=oops 怪 1 0 0\nnonsense\nwave=0 沃玛战士 2 330 270 6\n")
 siege_bad = s.Siege(srv, bad_cfg)
 check("坏 enabled 回落默认", siege_bad.cfg["enabled"] is True)
@@ -250,7 +279,8 @@ check("非攻城命令不接管", siege2.on_gm(p, ["帮助"]) is False)
 check("攻城命令接管", siege2.on_gm(p, ["攻城", "start"]) is True)
 check("GM start 强制开启", siege2.phase == "running" and siege2.forced)
 siege2.on_gm(p, ["攻城", "status"])
-check("status 有回复", any("状态=" in str(m.get("text", "")) for m in p.session.sent))
+check("status 有回复", any("阶段=" in str(m.get("text", ""))
+                      or "状态=" in str(m.get("text", "")) for m in p.session.sent))
 check("重复 start 被拦", siege2.on_gm(p, ["siege", "start"]) is True)
 siege2.on_gm(p, ["攻城", "stop"])
 check("GM stop 结束并抑制", siege2.phase == "idle" and siege2.suppress)
@@ -260,7 +290,130 @@ check("抑制期不自动重开", siege2.phase == "idle")
 siege2.on_gm(p, ["攻城", "reload"])
 check("reload 可热重载", len(siege2.waves) == 2)
 
-# ---- 7) 端到端钩子 ------------------------------------------------------
+# ---- 7) 预告 / 倒计时 / 传送 / 结算 / 日志 ------------------------------
+print("[notice-countdown-teleport-settle-log]")
+
+
+class FakeDatetime(datetime):
+    """可冻结的 datetime：Siege 内部 now() 与构造函数都走它。"""
+
+    _fixed: datetime | None = None
+
+    @classmethod
+    def now(cls, tz=None):
+        return cls._fixed if cls._fixed is not None else datetime.now(tz)
+
+
+s.datetime = FakeDatetime
+try:
+    cfg3, db3, _p3, svc3 = make_service()
+    w3 = svc3.world
+    logdir = tmp / "siege-log"
+    cfg3_dir = write_cfg(
+        tmp / "c8",
+        BASE_SCHEDULE.replace("announce=0", "announce=1")
+        .replace("log=0", f"log=1\nlogDir={logdir.as_posix()}\nbgm=siege_test\n"),
+        BASE_WAVES,
+    )
+    siege3 = s.Siege(svc3, cfg3_dir)
+    events: list[dict] = []
+    orig_broadcast = w3.broadcast_all
+    w3.broadcast_all = lambda m: events.append(dict(m))
+
+    hero = login(svc3, RealSession(), "SiegeHero")
+    idle = login(svc3, RealSession(), "SiegeIdle")
+    gm3 = w3.get_or_load_map("0")
+    hero.x, hero.y = 330, 270          # 离落点足够远，便于断言发生了传送
+    idle.x, idle.y = 400, 400
+    idle.alive = False                 # 死亡玩家不得被传送
+    x0, y0 = idle.x, idle.y
+    # 托管旧路径：换图后必须清空，否则照旧图坐标空转
+    from types import SimpleNamespace
+    pilot_stub = SimpleNamespace(path=[1, 2, 3], path_key=("old",),
+                                 target_id=99, last_progress_at=0)
+    svc3.autopilot._pilots[hero.id] = pilot_stub
+
+    def step(dt: datetime, at: int) -> None:
+        FakeDatetime._fixed = dt
+        siege3.last_tick_ms = 0
+        siege3.on_tick(at)
+
+    step(datetime(2026, 12, 5, 13, 55, 0), now_ms())
+    notices = [m for m in events if m.get("type") == "eventNotice"]
+    check("T-5 进入预告阶段", siege3.phase == "notice"
+          and len(notices) == 1 and "分钟" in notices[0]["text"],
+          f"{siege3.phase}/{len(notices)}")
+
+    step(datetime(2026, 12, 5, 13, 59, 30), now_ms())
+    cds = [m for m in events if m.get("type") == "eventCountdown"
+           and not m.get("cancel")]
+    step(datetime(2026, 12, 5, 13, 59, 30), now_ms())
+    cds2 = [m for m in events if m.get("type") == "eventCountdown"
+            and not m.get("cancel")]
+    check("T-60 进入倒计时且只广播一条", siege3.phase == "countdown"
+          and len(cds) == 1 and len(cds2) == 1
+          and cds[0]["seconds"] == 30, f"{len(cds)}/{len(cds2)}")
+    check("倒计时携带 BGM 预取 key", cds[0].get("bgm") == "siege_test")
+
+    step(datetime(2026, 12, 5, 14, 0, 5), now_ms())
+    bgms = [m for m in events if m.get("type") == "eventBgm"]
+    check("到点转 running 并切 BGM", siege3.phase == "running"
+          and any(m.get("key") == "siege_test" for m in bgms),
+          f"{siege3.phase}/{bgms}")
+    check("传送活玩家到比奇落点 ±8",
+          abs(hero.x - 289) <= 8 and abs(hero.y - 618) <= 8,
+          f"({hero.x},{hero.y})")
+    check("死亡玩家不被传送", (idle.x, idle.y) == (x0, y0)
+          and not idle.alive, f"({idle.x},{idle.y})")
+    check("托管旧路径已清空", pilot_stub.path == []
+          and pilot_stub.target_id == 0 and pilot_stub.path_key == ())
+    check("活动开始有横幅", any(m.get("type") == "eventNotice"
+                            and m.get("title") == "怪物攻城" for m in events))
+
+    victim = w3.actor(next(iter(siege3.spawned_ids)))
+    victim.last_hiter_id = hero.id
+    victim.alive = False
+    step(datetime(2026, 12, 5, 14, 0, 6), now_ms() + 1000)
+    check("轮询统计击杀归玩家", siege3.stats["kills"] == 1
+          and siege3.stats["by_player"].get(hero.id) == 1,
+          str(siege3.stats["by_player"]))
+
+    fallen = login(svc3, RealSession(), "SiegeFallen")
+    fallen.alive = False
+    step(datetime(2026, 12, 5, 14, 0, 7), now_ms() + 2000)
+    check("轮询统计阵亡人次", siege3.stats["deaths"] == 1
+          and hero.id in siege3.stats["participants"],
+          str(siege3.stats["deaths"]))
+
+    step(datetime(2026, 12, 5, 16, 0, 1), now_ms() + 3000)
+    results = [m for m in events if m.get("type") == "eventNotice"
+               and m.get("level") == "result"]
+    check("窗口结束发结算通报", siege3.phase == "idle" and len(results) == 1
+          and "击杀 1" in results[0]["text"], str(results))
+    bgms_after = [m for m in events if m.get("type") == "eventBgm"]
+    check("结算后 BGM 回落 play",
+          bgms_after[-1].get("key") is None and len(bgms_after) == 2,
+          str(bgms_after))
+
+    siege3.log.close()
+    w3.broadcast_all = orig_broadcast
+    lines = [json.loads(x) for x in
+             (logdir / f"{time.strftime('%Y-%m-%d')}.jsonl").read_text(
+                 encoding="utf-8").splitlines() if x.strip()]
+    kinds = {r["kind"] for r in lines}
+    check("mod 日志覆盖全事件",
+          {"config_load", "notice", "countdown_start", "teleport",
+           "wave_spawn", "kill", "player_death", "settle", "stop"} <= kinds,
+          str(sorted(kinds)))
+    broken = s.SiegeLog(tmp / "good.py" / "nested")  # 父路径是文件 → 必失败
+    broken.event("gm")
+    check("日志 IO 失败静默降级", not broken.enabled and bool(broken.error))
+    db3.close()
+finally:
+    FakeDatetime._fixed = None
+    s.datetime = datetime
+
+# ---- 8) 端到端钩子 ------------------------------------------------------
 print("[e2e]")
 modpath = ROOT / "mods" / "monster-siege"
 manifest = __import__("json").loads((modpath / "mod.json").read_text(encoding="utf-8"))

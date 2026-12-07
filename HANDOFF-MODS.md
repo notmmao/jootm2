@@ -1,6 +1,6 @@
 # jootm2 mod 系统交接文档
 
-> **最后更新**：2026-12-05（§8 尸王守门僵尸纯数据 mod shiwang-gate；此前 12-02 为琛琛观感迭代；未部署）
+> **最后更新**：2026-12-07（§9 怪物攻城观感五件套 + §10 引擎通用事件通道——后续 mod 复用契约；§9/§10 未部署）
 > **定位**：mod 内容包系统的**唯一活文档**——结构契约、开关用法、号段、验证结论、待办都记这里。
 > mod 相关轮次（§238 起）已随主文件瘦身归档至 `docs/handoff/archive-2026-12-a.md`（节号不变，只读归档性质）；两者冲突时以本文档为准。
 
@@ -130,3 +130,64 @@ mods/
   - **验证**：进程内全链路探针（已清）14 项断言全 PASS：mod 分层含 6 条/关 mod 全无（2989↔2981）、开服六图各刷出 1 只守门僵尸、真实 tick 出土在门格登记洞+digUp 广播、真实 `_move` 有洞踩门传送 Q004 并收到「地面塌陷」、无洞踩门=平地站上不传送。实服 `--port 8105` 带 mod 启动横幅正确 + `smoke_ws` 全通；改 `mods.json` 去掉 id 重启（8106）banner 无 shiwang-gate、服务正常，随后已还原 enabled。回归：`test_hole_gate` 15/0、`test_pyserver` 152/0、`test_tick_systems` 190/1（洞蛆1 尾随空格既有失败）、`test_autopilot` 66/0。
   - **线上启用（2026-12-05，用户授权）**：`mods/mods.server.json` enabled 追加 `shiwang-gate` 并 scp 成服务器 `mods/mods.json`（原文件已备份 `mods.json.bak-20261205`）、scp mod 目录、`docker compose restart jootm2`；容器日志 banner 实测 `[mods] enabled: chenchen, monster-siege, shiwang-gate`、`/api/status` 200。镜像未动；后续 `deploy_image.sh` 会按 mods.server.json 清单自动重传（脚本 3a 节现成逻辑，零改动）。
   - **边界**：①`gen_website.py` 不读 mod 分层——wiki 地图页暂不会标注守门僵尸刷点（要标注需给生成器接 ModSet，另议）；②mods/ 仍不进镜像（本文 §7 边界 5 依旧成立），本 mod 因入库+scp 清单化而可复现；③关 mod 需重启（热开关未做），本地关=改 mods.json、线上关=改 mods.server.json 后 scp+重启；④守门僵尸仍走 5% 绿圈精英掷骰（僵尸2 不在豁免名单），门口偶出精英属彩蛋非 bug。
+- **§9 怪物攻城观感五件套（2026-12-07，用户拍板 4 项范围）**：预告加强 / 专属 BGM / 倒计时+到点传送 / 结算通报 / mod 自有持久日志，全部落地。范围决策：①传送＝**全部在线且未死亡**（含托管/离线挂机角色，传送后清旧路径），②BGM 曲目**留空挖坑**由用户自备素材，③结算统计走 **A 方案轮询（零核心改动）**，④预告 5 分钟 + 倒计时 60 秒。
+  - **架构决策**：mod 系统前端零 hook，因此没有在核心写 `if type=='siege'`，而是新增 3 条**与活动无关的通用消息**——`eventNotice`（横幅+屏闪+音效，预告/结算共用）、`eventBgm`（key=null 回落 `play`）、`eventCountdown`（只发一条 + 本地时钟自走）。服务端 `pyserver/` **零改动**（复用 `world.broadcast_all` 发结构化 dict）；前端改动只在 `PlayScene.mjs`（DOM 覆盖层 + 3 个 case）与 `SoundManager.mjs`（含 `preloadBgm()`）。其他 mod 可直接复用这套通道。
+  - **阶段机**：`idle → notice → countdown → running → idle`；`_seconds_to_start()` 按周窗口算最近开始时刻，`noticeLeadMinutes`、`countdownSeconds` 可配。坑：**预告→倒计时不能在 on_tick 的非窗口分支复位 phase**，否则每 500ms 重播一次倒计时；该分支只处理 `running` 的 `_stop()`，阶段推进全交 `_prestart()`。GM `start` 从任意阶段直跳 running 且**不触发传送**（手动调试用），`stop` 置 suppress 本窗口不再自动开。
+  - **传送**：`world.space_move` → 本人 `map_snapshot(changeMap)` → `broadcast_entity_add` → `space_move_show`，照回城卷序列；落点 `StartPoint.txt` 比奇第一条 `(0,289,618)` ±8 找空位。`_reset_pilot_path()` 同时清 `service.autopilot` / `service.afk` 的 `path/path_key/target_id/last_progress_at`，避免换图后照旧图坐标空转。死亡玩家按 `p.alive` 排除。
+  - **统计**：`_poll_stats()` 每 500ms 扫 `spawned_ids` 的 `alive` 真→假，击杀者取 `m.last_hiter_id`（召唤兽经 `master_id` 归一到主人），参与者取活动地图出现过的玩家；玩家阵亡扫 `alive` 跃迁。**中途登录的玩家基线默认 True**（否则其活动期间阵亡漏记），活动开始前就死的玩家基线在 `_start()` 快照为 False。死怪 id 记完 5 分钟才从索引移除，避免 `_alive_count()` 顺手删集合导致结算漏记（`_alive_count()` 已改为只读）。
+  - **日志**：`mods/monster-siege/logic/siege.py` 内 `SiegeLog`（照 `pyserver/ops_log.py` 范式，纯标准库、缓冲批量 flush、IO 异常吞掉、按天切文件），写 `data/siege-logs/<YYYY-MM-DD>.jsonl`（compose 挂卷，重启不丢）。`logDir` 在构造/reload 时生效；`log=0` 可关。`kind`：`config_load/notice/countdown_start/teleport/wave_spawn/wave_skipped/kill/player_death/settle/gm/stop/error`。
+  - **BGM 坑（用户自填）**：`schedule.txt` 的 `bgm=` 默认空，未配置时服务端不发消息、前端零下载。启用步骤：MP3 放 `resources/Audio/` → `frontend/audio/audio_map.json` 的 `bgm` 表登记 key（如 `"siege": {"mp3": "...", "wav": "Wav/..."}`）→ `bgm=siege` → `@攻城 reload`。倒计时阶段服务端带 `bgm=key`，前端 `preloadBgm()` 静默预取满 60 秒（池上限 4 条、URL 只取一次），开战 `eventBgm` 只切播放不下载——**带宽窄，宁可慢慢填缓存也不能开战瞬间抢通道**。活动结束发 `key=null` 回落原版主场景曲 `play`。
+  - **验证**：`D:/Python310/python.exe scripts/test_mod_siege.py` **79 PASS / 0 FAIL**（新增预告/倒计时单次广播/BGM key/传送含死亡排除/托管路径复位/轮询击杀阵亡/结算回落/日志全事件与 IO 降级）。前端 `node --check` 两文件通过。
+  - **部署分两步**：①`mods/` 不进镜像——scp `mods/monster-siege/`（含新 schedule.txt）+ `docker compose restart jootm2`；②前端 `PlayScene.mjs`/`SoundManager.mjs` 进镜像——改完必须 `deploy_image.sh` 重建。只做①时新消息对旧前端无效（会被忽略，游戏照常跑），只做②时旧 mod 不发新消息（无横幅/BGM/传送），需两步都做完才是完整效果。未自动 commit。
+
+## 10. 引擎通用能力：活动事件通道（后续 mod 复用契约）
+
+> 2026-12-07 随 §9 落地。**这是引擎层能力，不属于怪物攻城私有**。后续任何 mod 要做全服公告 / BGM / 倒计时，直接发消息即可；**禁止**在核心写 `if type=='siege'` 之类的活动分支。
+
+### 10.1 三条消息（服务端 → 前端，统一走 `world.broadcast_all(dict)`）
+
+| type | 字段 | 前端行为 |
+|---|---|---|
+| `eventNotice` | `id`(mod id)、`title`、`text`、`level`: `warn`/`result`、`seconds`(2~60，默认 8)、`sfx`(可选音效编号)、`flash`(可选 true) | 屏幕上方金色横幅 + 聊天板留痕；`flash=true` 叠一次红色屏闪；`sfx` 走 SoundManager 播放；`level=result` 换绿底（攻城结算用 `seconds=16` 延长停留） |
+| `eventCountdown` | `id`、`title` 或 `label`、`seconds`(剩余秒)、`cancel`(true 立即收掉)、`bgm`(可选 BGM key) | 屏幕中上 `MM:SS`，**本地时钟自走**，服务端只发一条；带 `bgm` 时静默预取、**不播放** |
+| `eventBgm` | `id`、`key`(audio_map.json 的 bgm key 或 `null`) | key → 切换并播放；`null` → 回落主场景曲 `play` |
+
+- `id` 目前仅用于日志/排查，**前端不按 id 过滤**：后到的公告会覆盖同一层横幅/倒计时。多个 mod 同时用需自行错峰，或扩展前端通用渲染器（仍不要写活动名分支）。
+- 这三条都是协议追加，不动 `scripts/golden/protocol_baseline_full.json`；旧前端静默忽略，游戏照常运行。
+
+### 10.2 服务端调用模板（mod 内）
+
+```python
+# 公告（预告 / 结算共用）
+self.w.broadcast_all({"type": "eventNotice", "id": "<mod-id>",
+                      "level": "warn", "title": "…", "text": "…",
+                      "seconds": 8, "sfx": 100, "flash": True})
+# 倒计时：只发一次；seconds 是剩余秒数，不是 deadline
+self.w.broadcast_all({"type": "eventCountdown", "id": "<mod-id>",
+                      "title": "…", "seconds": secs, "bgm": "<key>"})
+# 取消倒计时（GM 手动开/停、窗口中断）
+self.w.broadcast_all({"type": "eventCountdown", "id": "<mod-id>",
+                      "seconds": 0, "cancel": True})
+# 开战 / 收场
+self.w.broadcast_all({"type": "eventBgm", "id": "<mod-id>", "key": "<key>"})
+self.w.broadcast_all({"type": "eventBgm", "id": "<mod-id>", "key": None})
+```
+
+服务端核心**零改动**：只复用 `world.broadcast_all`，`pyserver/` 里没有任何攻城分支。是否广播由 mod 自己按 `announce` 配置决定。
+
+### 10.3 前端落点与约束
+
+- `frontend/scene/PlayScene.mjs`：3 个 case + 3 个 DOM 覆盖层（`eventFlashEl` z25 / `eventBannerEl` z30 / `eventCountdownEl` z30），`pointer-events:none`，**不进 canvas 渲染热路径**；`onExit()` 清定时器。
+- `frontend/audio/SoundManager.mjs`：`sound.install(conn)` 已在 `main.mjs` 全局挂接（换线用 `attach`），mod 无需接线；`preloadBgm()` 池上限 4 条、同一 URL 只取一次。
+- **带宽纪律（最高优先级）**：倒计时只发一条消息、客户端本地计时，绝不每秒轮询网络；BGM 预取必须在倒计时窗口内完成，不得在开战瞬间下载。用户服务器带宽窄，宁可慢慢填缓存，也不能让同一字节下两遍或与实时请求抢通道。
+- BGM key 必须先登记在 `frontend/audio/audio_map.json` 的 `bgm` 表；未登记时 `preloadBgm()` 仅 `console.warn`、`setBgm()` 静默 no-op，不会崩。需要「某 mod 专属曲」时素材由用户自备（§9 的 `bgm=` 默认留空）。
+
+### 10.4 其他可照抄的范式
+
+- **到点传送**：`world.space_move` → 本人 `map_snapshot("changeMap")` → `broadcast_entity_add` → `space_move_show`（照回城卷序列，`world_extra.py:1414-1421`）。落点用 `_free_near` 找空位避免叠人，死亡玩家排除；传送后**必须清托管/离线挂机旧路径**（`autopilot`/`afk` 的 `path/path_key/target_id/last_progress_at`），否则玩家照旧图坐标空转。
+- **轮询式统计**：没有核心 hook 时，每 tick 扫 `spawned_ids` 的 `alive` 真→假，击杀者取 `last_hiter_id`（召唤兽经 `master_id` 归一到主人）；中途加入玩家的状态基线默认存活，否则其活动期间阵亡会漏记；死怪 id 保留 5 分钟再移除，避免结算漏记。
+- **mod 自有持久日志**：照 `pyserver/ops_log.py` 范式在 mod 内写 JSONL（纯标准库、缓冲批量 flush、IO 异常吞掉、按天切文件），落在 `data/` 挂卷目录。§9 的 `SiegeLog` 可直接照抄。
+
+### 10.5 部署
+
+`PlayScene.mjs` / `SoundManager.mjs` 在镜像内，必须 `deploy_image.sh` 重建；mod 目录靠 scp + restart。两步缺一不可：旧前端会忽略新消息（游戏照常但看不到效果），旧 mod 则根本不发新消息。

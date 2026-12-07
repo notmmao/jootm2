@@ -530,6 +530,9 @@ export class PlayScene extends Scene {
     async _buildHud() {
         const gui = this.manager.winManager.container;
         gui.innerHTML = '';
+        // 重进游戏会重建 HUD：先收掉上一轮的活动横幅/倒计时定时器。
+        clearTimeout(this._eventBannerTimer);
+        clearInterval(this._eventCountdownTimer);
 
         const HUD_Y = 600 - 251;   // 349
 
@@ -600,6 +603,26 @@ export class PlayScene extends Scene {
         this.sysMsgEl.style.cssText = 'position:absolute;left:30px;top:40px;width:520px;pointer-events:none;'
             + 'font-size:12px;';
         root.appendChild(this.sysMsgEl);
+
+        // 通用活动横幅 / 屏闪 / 倒计时（服务端 eventNotice / eventCountdown）。
+        // 纯 DOM 覆盖层：不进 canvas 渲染热路径，pointer-events:none 不挡任何操作。
+        this.eventFlashEl = document.createElement('div');
+        this.eventFlashEl.style.cssText = 'position:absolute;left:0;top:0;width:800px;height:600px;'
+            + 'pointer-events:none;opacity:0;transition:opacity 1000ms ease-out;z-index:25;';
+        root.appendChild(this.eventFlashEl);
+        this.eventBannerEl = document.createElement('div');
+        this.eventBannerEl.style.cssText = 'position:absolute;left:50%;top:76px;'
+            + 'transform:translateX(-50%);width:600px;text-align:center;display:none;'
+            + 'pointer-events:none;z-index:30;font-family:SimSun,serif;';
+        root.appendChild(this.eventBannerEl);
+        this.eventCountdownEl = document.createElement('div');
+        this.eventCountdownEl.style.cssText = 'position:absolute;left:50%;top:160px;'
+            + 'transform:translateX(-50%);text-align:center;display:none;'
+            + 'pointer-events:none;z-index:30;font-family:SimSun,serif;font-size:26px;'
+            + 'color:#ffd76a;text-shadow:2px 2px 0 #000,0 0 10px #8b1a1a;';
+        root.appendChild(this.eventCountdownEl);
+        this._eventBannerTimer = 0;
+        this._eventCountdownTimer = 0;
 
         // 昼夜时段图标（原版 FState.pas:3236-3245 —— Prguse[15]早/[12]白/[13]傍/[14]晚 @ (748, Top+79)）
         // 注意：本服不需要蜡烛照明，因此只画图标，不做任何黑暗/视野渲染
@@ -3098,6 +3121,15 @@ export class PlayScene extends Scene {
                 this._log(msg.text, msg.fg || '#008000', msg.bg || null);
                 this._addSysMsg(msg.text);
                 break;
+            case 'eventNotice':
+                // 通用活动横幅（预告 / 结算都走这条）：服务端只给文案与停留秒数，
+                // 核心不含任何活动名判断。音效由 SoundManager 的通配监听处理。
+                this._onEventNotice(msg);
+                break;
+            case 'eventCountdown':
+                // 服务端只发一条 deadline，客户端按本地时钟自走，绝不每秒轮询网络。
+                this._onEventCountdown(msg);
+                break;
             case 'dayChanging':
                 // 原版 SM_DAYCHANGING（ObjBase.pas:5726）连 DarkLevel 一起下发，
                 // 不只是换图标：地下地图由 _underground 覆盖成恒暗。
@@ -4592,6 +4624,85 @@ export class PlayScene extends Scene {
         this._renderSysMsgs();
         clearTimeout(this._sysMsgTimer);
         this._sysMsgTimer = setTimeout(() => this._renderSysMsgs(), 3100);
+    }
+
+    /**
+     * 通用活动横幅 + 屏闪（eventNotice 消息）。预告与结算共用一套渲染，
+     * 前端不判断是哪类活动：level="result" 只是换配色与停留时长。
+     */
+    _onEventNotice(msg) {
+        const title = String(msg.title || '公告');
+        const text = String(msg.text || '');
+        this._log(`[${title}] ${text}`,
+                  msg.level === 'result' ? '#ffd76a' : '#ff7b5a');
+        const el = this.eventBannerEl;
+        if (!el) return;
+        const result = msg.level === 'result';
+        const t = document.createElement('div');
+        t.textContent = title;
+        t.style.cssText = 'font-size:19px;color:#ffd76a;letter-spacing:4px;'
+            + 'margin-bottom:4px;text-shadow:1px 1px 0 #000;';
+        const b = document.createElement('div');
+        b.textContent = text;
+        b.style.cssText = 'font-size:14px;color:#f2e4c0;line-height:20px;'
+            + 'white-space:pre-wrap;text-shadow:1px 1px 0 #000;';
+        el.replaceChildren(t, b);
+        el.style.cssText = 'position:absolute;left:50%;top:76px;'
+            + 'transform:translateX(-50%);width:600px;text-align:center;display:block;'
+            + 'pointer-events:none;z-index:30;font-family:SimSun,serif;'
+            + `padding:8px 12px;background:${result ? 'rgba(10,26,10,.92)' : 'rgba(32,9,9,.93)'};`
+            + `border:2px solid ${result ? '#6a9a4a' : '#b8862f'};`
+            + 'box-shadow:0 0 0 2px #000,0 4px 18px rgba(0,0,0,.7);';
+        clearTimeout(this._eventBannerTimer);
+        const secs = Math.max(2, Math.min(60, Number(msg.seconds) || 8));
+        this._eventBannerTimer = setTimeout(() => {
+            if (el.isConnected) el.style.display = 'none';
+        }, secs * 1000);
+        if (msg.flash && this.eventFlashEl) {
+            const f = this.eventFlashEl;
+            f.style.transition = 'none';
+            f.style.background = 'radial-gradient(circle at 50% 35%,'
+                + 'rgba(255,210,120,.28),rgba(150,20,20,.55))';
+            f.style.opacity = '1';
+            // 先强制一帧「亮」，再挂 transition 淡出；否则浏览器合并样式看不到闪。
+            requestAnimationFrame(() => requestAnimationFrame(() => {
+                f.style.transition = 'opacity 1100ms ease-out';
+                f.style.opacity = '0';
+            }));
+        }
+    }
+
+    /**
+     * 通用倒计时（eventCountdown 消息）：服务端只发一次剩余秒数，客户端按
+     * **本地时钟**自走。用本地时间而非服务端 deadlineMs，避免两边时钟漂移
+     * 导致玩家提前/延后看到 00:00。
+     */
+    _onEventCountdown(msg) {
+        const el = this.eventCountdownEl;
+        if (!el) return;
+        clearInterval(this._eventCountdownTimer);
+        const secs = Math.max(0, Number(msg.seconds) || 0);
+        if (msg.cancel || secs <= 0) {
+            el.style.display = 'none';
+            return;
+        }
+        const deadline = Date.now() + secs * 1000;
+        const label = String(msg.title || msg.label || '事件');
+        const render = () => {
+            const left = Math.max(0, Math.ceil((deadline - Date.now()) / 1000));
+            if (left <= 0) {
+                el.style.display = 'none';
+                clearInterval(this._eventCountdownTimer);
+                this._eventCountdownTimer = 0;
+                return;
+            }
+            const m = Math.floor(left / 60);
+            const s = left % 60;
+            el.textContent = `${label} ${String(m).padStart(2, '0')}:${String(s).padStart(2, '0')}`;
+            el.style.display = 'block';
+        };
+        render();
+        this._eventCountdownTimer = setInterval(render, 200);
     }
 
     _renderSysMsgs() {
@@ -7262,6 +7373,8 @@ export class PlayScene extends Scene {
 
     onExit() {
         this._closeActorMenu();
+        clearTimeout(this._eventBannerTimer);
+        clearInterval(this._eventCountdownTimer);
         if (this.touch) { this.touch.destroy(); this.touch = null; window.__touchControls = null; }
         if (this.edgeGesture) { this.edgeGesture.destroy(); this.edgeGesture = null; }
         if (this.tradePartyUI) { this.tradePartyUI.destroy(); this.tradePartyUI = null; }
