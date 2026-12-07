@@ -786,12 +786,12 @@ class MaintenanceFlow:
                 if t.stdMode == 40 or is_dig_junk(t):
                     cand, cand_t, reason = it, t, "肉" if t.stdMode == 40 else f"挖产物({t.name})"
                     break
-                from .afk import book_in_shop_goods
-                if ((t.stdMode == 4 and book_in_shop_goods(w, t))
+                from .afk import may_sell_book
+                if ((t.stdMode == 4 and may_sell_book(w, p, t))
                         or (t.stdMode not in (0, 3, 25, 4, 41)
                             and t.price <= SUPPLY_SELL_MAX_PRICE)):
-                    # 技能书(4)：商店出售（goods 清单）的自动卖（用户
-                    # 2026-12-07）；非商店书与命运之书(41) 绝不自动卖
+                    # 技能书(4)：仅陈家铺子老板货架书、背包多于 1 本才卖
+                    # （用户 2026-12-08）；其余技能书与命运之书(41) 绝不自动卖
                     cand, cand_t, reason = it, t, getattr(t, "name", t.stdMode)
                     break
         if cand is not None:

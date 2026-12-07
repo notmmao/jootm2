@@ -90,23 +90,43 @@ def is_dig_junk(t) -> bool:
         DIG_JUNK_QUEST_PREFIXES)
 
 
-def book_in_shop_goods(w, t) -> bool:
-    """技能书是否出现在任一商人的补货清单里（=商店出售，卖掉可随时买回）。
+# ---- 技能书清包（用户 2026-12-08 定稿口径） --------------------------------
+# 只认比奇城技能书店「陈家铺子老板」（脚本 5Bbo-陈家铺子老板，地图 0104）
+# 货架上的 7 本基础书（火球术/治愈术/基本剑术/精神力战法/大火球/攻杀剑术/
+# 施毒术）。探针核实（2026-12-08）：全服仅这 5 家书店既「玩家走得到」又
+# 「卖得回」，其余挂技能书的商店全部不可用——静寂之城 28 与其书店
+# 8014/8015 的 .map 缺失、恶魔学者 b343 在 MapInfo 无定义无门无传送、
+# `5Bichon_bookstore1-0.txt` 无 NPC 引用不加载、月崕岛流浪学者只有老渔翁
+# 传送且用户明确不计。背包每种保留 1 本，多出来的才卖；其余技能书（含
+# 命运之书 41）一律不卖不丢。
+BOOK_STORE_SCRIPT = "5Bbo-陈家铺子老板"
+BOOK_KEEP_PER_NAME = 1
 
-    用户 2026-12-07：商店出售的技能书清包时自动出售。判据必须用 goods
-    补货清单，不能用 ``_sell_price>0``——书店脚本按 +4 分类**收购**一切
-    技能书（原版 GetItemPrice 第二层，探针实测），爆出的稀有书也会被半价
-    收走，超出授权范围。结果按 world 实例缓存（NPC 表加载后不变）。
-    """
-    idx = getattr(w, "_shop_goods_idx", None)
+
+def book_store_idx(w) -> set:
+    """陈家铺子老板货架的物品 index 集合（按 world 实例缓存）。"""
+    idx = getattr(w, "_book_store_idx", None)
     if idx is None:
         idx = set()
-        for npcs in getattr(w, "npcs_by_map", {}).values():
-            for npc in npcs:
+        for npc in getattr(w, "npcs", {}).values():
+            if str(getattr(npc, "script_name", "")) == BOOK_STORE_SCRIPT:
                 for row in w.goods(npc):
                     idx.add(int(row.get("index", 0)))
-        w._shop_goods_idx = idx
-    return int(t.index) in idx
+        w._book_store_idx = idx
+    return idx
+
+
+def may_sell_book(w, p, t) -> bool:
+    """该技能书能否自动出售：在陈家铺子货架上，且背包里多出保留数。
+
+    判据必须用货架 goods，不能用 ``_sell_price>0``——书店脚本按 +4 分类
+    **收购**一切技能书（原版 GetItemPrice 第二层，探针实测），爆出的稀有书
+    会被半价收走，超出授权范围。
+    """
+    if int(t.index) not in book_store_idx(w):
+        return False
+    have = sum(1 for x in p.bag if int(x.get("index", 0)) == int(t.index))
+    return have > BOOK_KEEP_PER_NAME
 # 卖货时只找这么近的商人：1000×800 大图上某些杂物只有几十格外的 NPC 收，
 # 为几十金币跑 200 格纯属浪费挂机时间（实测补给占时 74%）。太远就不卖，
 # 满包靠 bagFullStop=0 继续打怪不拾取，经验照赚。
@@ -1455,12 +1475,12 @@ class OfflinePilot(AutoPilot):
             if mi in self.supply_unsellable:
                 continue
             if t.stdMode == 40 or is_dig_junk(t) or (
-                    t.stdMode == 4 and book_in_shop_goods(w, t)) or (
+                    t.stdMode == 4 and may_sell_book(w, p, t)) or (
                     t.stdMode not in (0, 3, 25, 4, 41)
                     and (in_town or t.price <= SUPPLY_SELL_MAX_PRICE)):
-                # 技能书(4)：用户 2026-12-07 改口径——商店出售（goods 补货
-                # 清单里有的）技能书自动出售；非商店书与命运之书(41) 仍绝不
-                # 自动卖（用户 2026-11-29），留在包里不卖不丢。
+                # 技能书(4)：用户 2026-12-08 定稿——只有陈家铺子老板货架上的
+                # 7 本基础书、且背包里多于 1 本才卖；其余技能书与命运之书(41)
+                # 绝不自动卖（用户 2026-11-29/12-08），留在包里不卖不丢。
                 cand, cand_t = it, t
                 break
         if cand is None and SUPPLY_SELL_FOR_ROOM \
@@ -1476,8 +1496,8 @@ class OfflinePilot(AutoPilot):
                 t = w.item_templates.get(int(it.get("index", 0)))
                 if t is None or t.stdMode in (0, 3, 25, 41):
                     continue          # 药品/卷轴/符/命运之书不卖
-                if t.stdMode == 4 and not book_in_shop_goods(w, t):
-                    continue          # 非商店出售的技能书不卖不丢（用户 2026-12-07）
+                if t.stdMode == 4 and not may_sell_book(w, p, t):
+                    continue          # 技能书：仅货架书且有富余才卖（2026-12-08）
                 mi = int(it.get("makeIndex", 0))
                 if mi in self.supply_unsellable:
                     continue

@@ -176,3 +176,15 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **为何不直接改 home**：`check_home_pos`（ObjBase.pas:13103-13121，每 3s）按玩家**当前位置**匹配 `StartPoint.txt` 登记点，玩家被传送到战场 `(334,266)` 后 home 就被搬成战场坐标；且 home 是存档字段、跨地图长期有效。用独立的临时覆盖表不动 home，活动结束清除即彻底恢复。
 - **mod 侧**（详见 HANDOFF-MODS §9）：`siege.py` 倒计时归零 `_teleport_all()` 给**每个被传送的活人**登记复活点（死亡玩家不传送也不登记），`_stop()` 清全部；默认比奇南门 `StartPoint (0,289,618)`——离战场约 360 格、无怪安全。`schedule.txt` 新增 `revive=1 / reviveMap / reviveX / reviveY`（坏值钳制、revive=0 可关走原版 home 作对照）。`@攻城 status` 显示复活点开关与已登记人数。
 - **验证**：`test_all_messages` 新增 5 条——非活动期表空、按角色名登记、活动期死亡重登复活到 `(289,618)±2` 且 HP=14、清除后回原版 home、默认 HP=14 无无敌；`test_mod_siege` 新增 5 条——默认/自定义/坏值配置、传送登记（活人登记死人不登记）、活动结束清除，总计 **130/0**。全套：`test_bots` 43/0、`test_mod_invasion` 56/0、`test_guard_vs_wild` 14/0、`test_lighting_zombie` 7/0、`test_pyserver` 152/0、`test_audio.mjs` 23/23、`test_audio_mobile.mjs` 6/6；`test_tick_systems` 191/1（洞蛆尾随空格=HEAD 基线）、`test_all_messages` 3 项技能修炼点 FAIL + 4 类消息覆盖提示均为 HEAD 基线既有。`py_compile`/`node --check`/`git diff --check` 干净。**未提交、未部署**（线上仍 12fd328 / mod 0.2.0；本次改核心 `world.py`/`service.py` + mod，上线需 `deploy_image.sh` 重建镜像 + scp mod 目录）。
+
+## §270 技能书清包口径收紧：只认比奇技能书店货架、每种留 1 本（2026-12-08 用户拍板，覆盖 §268 口径）
+- **背景**：§268「商店有售即卖」上线后，用户实测发现幽灵盾 / 灵魂火符 / 召唤骷髅 / 集体隐身术（道士核心书）也被清包卖掉，要求核实这些书到底有没有商店出售。
+- **核实结论（真实 GameService 探针，2026-12-08）**：全仓仅 4 个商店脚本含这些书，逐一核实可达性：
+  - `5Bichon_bookstore1-0.txt`（全套 21 本）：`MerChant.txt` / `Npcs.txt` 均无引用 → 不加载，死文件。
+  - 静寂之城 `28` 与书店 `8014`/`8015`：`gamedata/Mir200/Map/` 共 656 个 `.map`，**三者全部缺失**，`get_or_load_map` 返回 None；传送员 `mapmove 28 193 238` 同样走不通 → 玩家进不去。
+  - 恶魔学者 `5Dbo`（`b343`）：`.map` 存在、站位可走，但 `MapInfo.txt` 无该图定义、无任何门指向、无传送脚本 → 不可达。
+  - 月崕岛（5）流浪学者：`.map` 存在、站位可走，但服务端门表里**没有任何 `dst=5` 的门**（`B351~B356` 的 MapInfo 门行未进 `gates_by_src`），唯一入口是老渔翁 `mapmove 5 110 359`；用户 2026-12-08 明确「流浪学者不算」。
+  - 因此全服「走得到 + 卖得回」的技能书货架只有 5 家基础书店（`5Bbo` 0104 技能书店、`5B` 比奇省、`5Tbo` 0132、`5Mbo` 0161、`5Wbo` 1004 白日门图书馆），货架内容完全一致，就是 7 本：火球术(14) / 治愈术(15) / 基本剑术(16) / 精神力战法(19) / 大火球(27) / 攻杀剑术(28) / 施毒术(29)。旧口径共放行 23 本，其余 16 本全部只能从上述不可达商店「买到」，卖出即纯损失（买回价 1100~8800，收购仅半价）。
+- **新口径**：只认比奇城技能书店「陈家铺子老板」（脚本 `5Bbo-陈家铺子老板`，地图 0104）货架上的 7 本；**背包每种保留 1 本，多出来的才卖**；其余技能书（含 16 本高级书、15 本无商店书）与命运之书(41) 一律不卖不丢。用户原话：①7 本能买回的可以直接卖；②陈家铺子货架书背包留 1 本、多余卖；③其它都不要卖。
+- **实现**：`afk.py` 删除 `book_in_shop_goods`（全商人 goods 集合），改为 `BOOK_STORE_SCRIPT` / `BOOK_KEEP_PER_NAME=1` + `book_store_idx(w)`（只取该脚本 NPC 的货架 index，world 实例缓存）+ `may_sell_book(w,p,t)`（在货架上 且 背包内同 index 数量 > 1）。三处调用同步替换：`afk.py _supply_sell` 主候选、满包腾格分支、`autopilot.py MaintenanceFlow` 卖货（在线清包按钮同口径）。判据仍用 goods 而非 `_sell_price>0`（书店按 +4 分类收购一切书，稀有书会被半价误收）。
+- **验证**：探针（真实 GameService + 虚拟背包）货架 = `[14,15,16,19,27,28,29]`；基本剑术 3 本逐次判定 `[True, True, False]`（卖 2 剩 1）；大火球 2 本 True；幽灵盾 3 本 / 召唤骷髅 2 本 False。回归：`test_autopilot_maint` 78/0、`test_afk_supply` 101/0、`test_afk_maintain` 53/0、`test_afk_offline` 57/0。`CLAUDE.md` 技能书边界同步改写（含「不要再按全服任一商人 goods 判」的警告）。**未提交**。
