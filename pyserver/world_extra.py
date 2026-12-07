@@ -1164,6 +1164,9 @@ class WorldExtra:
         if not fight:
             add_body_luck(p, -(p.level * 5))
         p.dead = True
+        p.last_killer_id = -1          # 先清旧值，怪物致死不能沿用上次 PvP 归因
+        if isinstance(killer, Player) and killer is not p:
+            p.last_killer_id = killer.id
         # 原版 m_boDeath 是**独立于「还在不在图上」**的死亡标志，但所有目标搜索都
         # 拿它过滤：`TAnimalObject.SearchTarget` 遍历视野时 `if not BaseObject.m_boDeath`
         # （ObjBase.pas:22677），`TBaseObject.Run` 每轮还会把尸体目标清成 nil

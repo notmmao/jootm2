@@ -1,0 +1,30 @@
+; 外服入侵 · 事件排期与播报
+; 星期用 1=周一 … 7=周日；时间为服务器本地时间 24 小时制。
+enabled=1
+days=6,7
+start=20:00
+end=20:30
+; 帮派名（只写入 bot 的 guild_name 字段，不做正式行会战）。
+guild=光头帮
+
+; 战前预告（复用通用 eventNotice 横幅 + 屏闪 + 音效）
+notice=1
+noticeLeadMinutes=5
+; 最后 60 秒只发一条 eventCountdown，客户端按本地时钟自走；服务端不每秒广播。
+countdown=1
+countdownSeconds=60
+
+; 专属 BGM 坑：默认留空 = 不发消息、前端零下载。
+; 启用：MP3 放 resources/Audio/ → frontend/audio/audio_map.json 的 bgm 表登记 key → 填这里。
+bgm=
+sfx=100
+
+; 1 = 玩家被入侵者击杀时全服 systemMessage 播报；0 = 只本地喊话。
+announceKill=1
+; 积分只记录与结算展示，后续兑换/惩罚暂不处理。
+scoreNormal=1
+scoreBoss=5
+
+; mod 自有持久日志（data/ 是 compose 挂卷，容器重启不丢）。
+log=1
+logDir=data/invasion-logs

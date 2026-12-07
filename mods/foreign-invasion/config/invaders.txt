@@ -1,0 +1,43 @@
+; 外服入侵 · 入侵者配置（全部可手改，@入侵 reload 生效）
+; 装备：逗号分隔的物品名，走原版 give_item + 全槽位穿戴，不绕过等级/性别校验。
+equipment=罗刹,重盔甲(男)
+; 药水：名称*瓶数，可多组逗号分隔。复活时补满到这里的数量；平时不自动补给。
+; 小量回血 20 太弱，默认给「强效金创药」（回血 90）。
+potions=强效金创药*6
+
+; 帮主（1 名，设 boss=0 关闭）；等级/装备/药水与普通众不同。
+boss=1
+bossName=光头帮主
+bossLevel=32
+bossEquipment=炼狱,重盔甲(男)
+bossPotions=强效金创药*10
+
+; 刷新据点：地图 X Y 刷新半径 人数。
+; 比奇省 map=0，700×700；坐标经 _free_near 校正到可走格。
+spawnAnchor=0 250 650 8 3
+spawnAnchor=0 620 600 8 3
+spawnAnchor=0 330 300 8 3
+spawnAnchor=0 400 230 8 3
+
+; 复活：倒地 5 分钟后在据点半径 12 内随机点复活，补满血/药/装。
+reviveDelayMs=300000
+respawnRadius=12
+detectRange=8
+wanderRadius=20
+potionHp=0.45
+
+; 复活点禁区：地图 X Y 半径。入侵者不锁定、不进入这些方块。
+sanctuary=0 289 618 12
+sanctuary=0 650 631 12
+sanctuary=0 334 266 12
+
+; 垃圾话：每行一条，同事件随机取；{name} 会替换成对方名字。
+; spot=发现真人；low=低血喝药；retreat=药尽撤退；kill=击杀玩家后嘲讽；
+; dead=自己被击倒；respawn=复活。
+line.spot=哟，{name}？外服的兄弟来认亲了？
+line.spot=老哥别跑，光头帮刚进城！
+line.low=药快没了……{name}你等着！
+line.retreat=兄弟们撤！下次再收拾你，{name}！
+line.kill={name}躺下了，本服就这水平？
+line.dead=……哥们下手真狠。
+line.respawn=外服支援已到，光头帮重新上线！

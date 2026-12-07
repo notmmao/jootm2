@@ -1163,7 +1163,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             w.send_system(p, "用法: @机器人 list | @机器人 reload | @机器人 名字 台词")
             return
         # mod 自带命令（如 @攻城）：在核心「未知命令」兜底前给 mod 一次机会。
-        if self.mod_logic.on_gm(p, args):
+        # mod_logic 契约：args 含命令本身（@攻城 start → ["攻城", "start"]），
+        # 不能用上面的 args（已去掉命令词），否则所有 mod 命令都落到「未知命令」。
+        if self.mod_logic.on_gm(p, parts):
             return
         w.send_system(p, "未知命令。" + self._GM_HELP)
 

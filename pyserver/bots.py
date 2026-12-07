@@ -16,8 +16,9 @@ from pathlib import Path
 from typing import Any
 
 from .afk import NullSession
-from .autopilot import (AutoPilot, WALK_INTERVAL_MS, _walkable,
-                        attack_interval_ms, normalize_preset)
+from .autopilot import (AutoPilot, POTION_INTERVAL_MS, WALK_INTERVAL_MS,
+                        _find_potion, _walkable, attack_interval_ms,
+                        normalize_preset)
 from .handlers_combat import skill_level, spell_cost
 from .world import (SIGHT_RANGE, Monster, Player, direction_delta,
                     direction_toward, now_ms)
@@ -45,6 +46,14 @@ FACE_THINK_MS = 1_500          # 转身检查最小间隔，防玩家跑动时 B
 # pilot 在此窗口内出过刀/施过法/迈过步 = 正在驱动，防反逻辑对怪不插手，
 # 避免同一 Bot 两套逻辑双重出手（双倍攻速）。
 PILOT_DRIVING_MS = 1_200
+# ---- 通用「入侵者」行为（活动由 mod 配置，这里不含任何活动名）-------------
+# 与「氛围 Bot」相反：主动找真人打架、只用背包里有限的药、药尽后不再进攻。
+# 不挂 AutoPilot——那套内核 avoid_real_targets=True 且会自动补给/捡装备。
+INVADER_DEFAULT_REVIVE_MS = 300_000       # 5 分钟躺尸
+INVADER_DEFAULT_DETECT = 8                # 搜寻半径（客户端视野 12）
+INVADER_DEFAULT_POTION_HP = 0.45          # 低于此血量比例才喝药
+INVADER_SCAN_MS = 500                     # 目标扫描节流，避免每 100ms 全图扫
+INVADER_EVENT_SAY_MS = 6_000              # 同一类台词的最小间隔
 
 
 def _span(value: Any, default: tuple[int, int]) -> tuple[int, int]:
@@ -64,6 +73,21 @@ def _span(value: Any, default: tuple[int, int]) -> tuple[int, int]:
 
 def _rand(span: tuple[int, int]) -> int:
     return random.randint(span[0], span[1])
+
+
+def _span_int(value: Any, default: int, lo: int, hi: int) -> int:
+    try:
+        return max(lo, min(hi, int(value)))
+    except (TypeError, ValueError):
+        return default
+
+
+def _span_float(value: Any, default: float) -> float:
+    try:
+        f = float(value)
+        return f if 0 < f < 1 else default
+    except (TypeError, ValueError):
+        return default
 
 
 def _load_config(path: Path) -> list[dict]:
@@ -115,16 +139,37 @@ class Bot:
         self.last_defend_move_at = 0
         self.last_face_at = 0
         self.last_step_at = 0
+        # 入侵者状态（mode="invader" 时才有用；其他模式零开销）
+        self.origin = str(cfg.get("origin") or "config")  # mod 动态生成的 bot 不被 rebuild 清掉
+        self.revive_delay_ms = _span_int(cfg.get("reviveDelayMs"),
+                                         INVADER_DEFAULT_REVIVE_MS, 1_000, 3_600_000)
+        self.respawn = cfg.get("respawn") if isinstance(cfg.get("respawn"), dict) else {}
+        self.detect_range = _span_int(cfg.get("detectRange"),
+                                      INVADER_DEFAULT_DETECT, 1, 12)
+        self.potion_hp = _span_float(cfg.get("potionHp"), INVADER_DEFAULT_POTION_HP)
+        self.sanctuary = [s for s in (cfg.get("sanctuary") or [])
+                          if isinstance(s, dict)] if isinstance(cfg.get("sanctuary"), list) else []
+        self.invader_target: Player | None = None
+        self.invader_target_name = ""
+        self.last_invader_scan_at = 0
+        self.last_invader_attack_at = 0
+        self.last_invader_move_at = 0
+        self.last_invader_potion_at = 0
+        self.retreat_until = 0
+        self._say_event_at: dict[str, int] = {}
 
     # ---- 漫游 ----------------------------------------------------------
     def tick(self, now: int) -> None:
         p = self.p
         if getattr(p, "dead", False) or not p.alive:
             if not self.revive_at:
-                self.revive_at = now + REVIVE_DELAY_MS
+                self.revive_at = now + self.revive_delay_ms
             elif now >= self.revive_at:
                 self.revive_at = 0
                 self.manager.revive(p)
+            return
+        if self.mode == "invader":
+            self._tick_invader(now)
             return
         if self.mode == "fight":
             self._tick_fight(now)
@@ -286,6 +331,132 @@ class Bot:
         srv._move(p.session, {"type": "move", "dir": d_dir, "run": False})
         return True
 
+    # ---- 通用入侵者行为 -------------------------------------------------
+
+    def say_event(self, event: str, **vars: Any) -> bool:
+        """按事件 key 从 ``cfg.lines`` 取一句台词并同城广播（同类有冷却）。
+
+        ``lines`` 是 mod 配置的数据，不含任何活动判断；事件名由调用方给
+        （spot/low/retreat/kill/respawn…），未配置就不说话。
+        """
+        pool = self.lines.get(event) if isinstance(self.lines, dict) else None
+        if not pool:
+            return False
+        now = now_ms()
+        if now - self._say_event_at.get(event, 0) < INVADER_EVENT_SAY_MS:
+            return False
+        line = random.choice(pool)
+        try:
+            text = str(line).format(**vars)
+        except (KeyError, IndexError, ValueError):
+            text = str(line)        # 文案里写了未知占位符也不能把 tick 弄停
+        self._say_event_at[event] = now
+        self.manager.say(self.p.name, text[:200])
+        return True
+
+    def _in_sanctuary(self, x: int, y: int) -> bool:
+        p = self.p
+        if p.map is None:
+            return False
+        for s in self.sanctuary:
+            try:
+                if str(s.get("map", p.map.name)) != p.map.name:
+                    continue
+                r = max(0, int(s.get("r", 12)))
+                if abs(int(s.get("x", -9999)) - x) <= r and abs(int(s.get("y", -9999)) - y) <= r:
+                    return True
+            except (TypeError, ValueError):
+                continue
+        return False
+
+    def _find_invader_target(self) -> Player | None:
+        p = self.p
+        w = self.manager.service.world
+        if p.map is None:
+            return None
+        best: Player | None = None
+        best_d = 10 ** 9
+        for a in w.nearby(p.map, p.x, p.y, self.detect_range):
+            if a is p or not isinstance(a, Player):
+                continue
+            if getattr(a, "is_bot", False) or a.session is None or not a.alive:
+                continue
+            if getattr(a, "dead", False) or self._in_sanctuary(a.x, a.y):
+                continue
+            if w.pvp_block_reason(p, a):
+                continue                    # 和平/同队/等级压制照原版闸门
+            d = max(abs(p.x - a.x), abs(p.y - a.y))
+            if d < best_d:
+                best, best_d = a, d
+        return best
+
+    def _invader_step(self, now: int, target: Player | None = None,
+                      away_from: Player | None = None) -> None:
+        p = self.p
+        gm = p.map
+        if gm is None or now - self.last_invader_move_at < WALK_INTERVAL_MS:
+            return
+        if now_ms() - getattr(p, "map_change_at", 0) < 350:
+            return
+        if away_from is not None:
+            tx, ty = p.x + (p.x - away_from.x), p.y + (p.y - away_from.y)
+        elif target is not None:
+            tx, ty = target.x, target.y
+        else:
+            ax, ay = self.anchor
+            tx, ty = ax, ay
+        d = direction_toward(p.x, p.y, tx, ty, random.randrange(8))
+        dx, dy = direction_delta(d)
+        if not _walkable(gm, p.x + dx, p.y + dy):
+            return
+        self.last_invader_move_at = now
+        self.manager.service._move(p.session, {"type": "move", "dir": d, "run": False})
+
+    def _tick_invader(self, now: int) -> None:
+        p = self.p
+        w = self.manager.service.world
+        if p.map is None:
+            return
+        if now - self.last_invader_scan_at >= INVADER_SCAN_MS:
+            self.last_invader_scan_at = now
+            t = self._find_invader_target()
+            if t is not self.invader_target:
+                self.invader_target = t
+                if t is not None:
+                    self.invader_target_name = t.name
+                    self.say_event("spot", name=t.name)
+        t = self.invader_target
+        if t is not None and (not t.alive or getattr(t, "dead", False)
+                              or t.map is not p.map or p.distance_to(t) > self.detect_range + 4):
+            self.invader_target = None
+            t = None
+        # 有限药：只在低血量时喝，喝完不再补给；药尽进入撤退姿态。
+        if p.hp < p.max_hp * self.potion_hp:
+            potion = _find_potion(w, p)
+            if potion is not None and now - self.last_invader_potion_at >= POTION_INTERVAL_MS:
+                self.last_invader_potion_at = now
+                self.manager.service._use_item(
+                    p.session, {"type": "useItem",
+                                "makeIndex": int(potion.get("makeIndex", 0))})
+                self.say_event("low", name=self.invader_target_name or "勇士")
+            elif potion is None and self.retreat_until <= 0:
+                self.retreat_until = now + 10_000
+                self.say_event("retreat", name=self.invader_target_name or "勇士")
+        if t is None:
+            self._tick_wander(now)
+            return
+        if self.retreat_until > now:
+            self._invader_step(now, away_from=t)
+            return
+        self.retreat_until = 0
+        d = p.distance_to(t)
+        if d <= 2:
+            if now - self.last_invader_attack_at >= attack_interval_ms(p.level):
+                self.last_invader_attack_at = now
+                self.manager.service._attack(p.session, {"type": "attack", "targetId": t.id})
+            return
+        self._invader_step(now, target=t)
+
     def _tick_fight(self, now: int) -> None:
         mgr = self.manager.service.autopilot
         pilot = mgr.get(self.p)
@@ -357,9 +528,12 @@ class BotManager:
 
     # ---- 装载 / 重建 ----------------------------------------------------
     def rebuild(self) -> None:
-        for p in list(self._bots.values()):
-            self.remove(p.p)
-        self._bots.clear()
+        # mod 动态生成的 bot 不归 bots.json 管：@bot reload 不能把活动玩家清掉。
+        for bot in list(self._bots.values()):
+            if bot.origin == "mod":
+                continue
+            self.remove(bot.p)
+            self._bots.pop(bot.p.id, None)
         defs = _load_config(self.config_path)
         w = self.service.world
         for cfg in defs:
@@ -402,6 +576,7 @@ class BotManager:
         p.hp, p.mp = p.max_hp, p.max_mp
         self._learn_skills(p, cfg)
         self._dress(p, cfg)
+        self._restock(p, cfg)   # 生成即带配置药量；复活补满走 revive()
         w.broadcast_entity_add(p)
         return p
 
@@ -498,16 +673,26 @@ class BotManager:
         """Bot 死亡复活：回出生点满状态、补回被打掉的装备再继续溜达
         （已拍板「自动复活」语义；补装为用户 2026-11-30 反馈「光着身子游逛」）。"""
         w = self.service.world
-        home = w.get_or_load_map(p.home_map) or w.default_map
+        bot = self._bots.get(p.id)
+        resp = getattr(bot, "respawn", {}) or {}
+        home = (w.get_or_load_map(str(resp.get("map") or p.home_map))
+                or w.get_or_load_map(p.home_map) or w.default_map)
         p.dead = False
         p.alive = True
         p.poison_ticks = 0
         p.inc_health = p.inc_spell = 0
         p.target_id = -1
-        moved = w.space_move(p, home.name, p.home_x, p.home_y)
-        bot = self._bots.get(p.id)
+        try:
+            rx, ry = int(resp.get("x", p.home_x)), int(resp.get("y", p.home_y))
+            rr = max(0, min(40, int(resp.get("radius", 6))))
+        except (TypeError, ValueError):
+            rx, ry, rr = p.home_x, p.home_y, 6
+        pos = w._free_near(home, rx, ry, rr) or (p.home_x, p.home_y)
+        moved = w.space_move(p, home.name, pos[0], pos[1])
         if bot is not None:
             self._redress(p, bot.cfg)
+            self._restock(p, bot.cfg)      # 每命补满配置药量（用户拍板）
+            bot.say_event("respawn")
         p.hp, p.mp = p.max_hp, p.max_mp
         p.recompute(w)
         if moved is not None:
@@ -521,6 +706,47 @@ class BotManager:
             pilot.path.clear()
             pilot.path_key = ()
             pilot.target_id = 0
+
+    # ---- 动态生成 / 销毁（供 mod 调用）---------------------------------
+
+    def spawn(self, cfg: dict) -> Player | None:
+        """按配置生成一个 bot 并纳入池；origin=mod 的 bot 不受 rebuild 影响。"""
+        c = dict(cfg)
+        c.setdefault("origin", "mod")
+        p = self._spawn(self.service.world, c)
+        if p is None:
+            return None
+        self._bots[p.id] = Bot(self, p, c)
+        return p
+
+    def despawn(self, p: Player) -> None:
+        self.remove(p)
+        self._bots.pop(p.id, None)
+
+    def _restock(self, p: Player, cfg: dict) -> None:
+        """复活补药：只补到配置量，不在平时自动补给（有限药的核心约束）。"""
+        potions = cfg.get("potions")
+        if not isinstance(potions, list):
+            return
+        w = self.service.world
+        for item in potions:
+            if isinstance(item, dict):
+                name, count = str(item.get("name") or ""), item.get("count", 0)
+            elif isinstance(item, (list, tuple)) and len(item) >= 2:
+                name, count = str(item[0]), item[1]
+            else:
+                continue
+            try:
+                count = max(0, min(24, int(count)))
+            except (TypeError, ValueError):
+                continue
+            if not name or count <= 0:
+                continue
+            owned = sum(1 for it in p.bag
+                        if isinstance(it, dict) and str(it.get("name", "")) == name)
+            need = count - owned
+            if need > 0:
+                w.give_item(p, name, need)
 
     # ---- tick ----------------------------------------------------------
     def tick(self, now: int) -> None:

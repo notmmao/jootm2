@@ -47,6 +47,8 @@ mods/*/
 # 怪物攻城是逻辑 mod（代码 + TXT 参数），部署脚本 scp 依赖它，必须入库；
 # 其余 chenchen/chenchen5 等仍按上面的规则保留本地。
 !mods/monster-siege/
+# 外服入侵是逻辑 mod（代码 + TXT 参数），与怪物攻城同理整目录放行，便于 scp 与追溯。
+!mods/foreign-invasion/
 # 尸王守门僵尸是纯文本数据 mod（mod.json + MonGen 六行，无图集），
 # 线上 mods.json 启用了它、scp 依赖入库，整目录放行（用户 2026-12-05 拍板）。
 !mods/shiwang-gate/

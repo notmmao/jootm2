@@ -647,6 +647,10 @@ class Player(Actor):
     # 的 PK 归因保留最小字段（毒跳致死时把击杀者算给下毒者，见 _apply_poison）。
     # 追加在末尾，不改动既有字段顺序。
     poison_hiter_id: int = -1
+    # 最后一次击杀自己的 Player id（PvP 归因索引，kill_player 写入）。
+    # 与 Monster.last_hiter_id 同用途，但 Player 在别处被当作「施害者」用
+    # target_id/毒索引，不能混用；mod 的战报统计按这个字段归因最稳。
+    last_killer_id: int = -1
 
     def bag_item(self, make_index: int) -> dict | None:
         return next((it for it in self.bag

@@ -1,6 +1,6 @@
 # jootm2 mod 系统交接文档
 
-> **最后更新**：2026-12-07（§9 怪物攻城观感五件套 + §10 引擎通用事件通道——后续 mod 复用契约；§9/§10 未部署）
+> **最后更新**：2026-12-07（§9 怪物攻城观感五件套、§10 通用事件通道、§11 外服入侵 mod；§11 已完成本地端到端实测并修复 3 个通用缺陷；用户授权线上启用 foreign-invasion，随本次镜像部署生效）
 > **定位**：mod 内容包系统的**唯一活文档**——结构契约、开关用法、号段、验证结论、待办都记这里。
 > mod 相关轮次（§238 起）已随主文件瘦身归档至 `docs/handoff/archive-2026-12-a.md`（节号不变，只读归档性质）；两者冲突时以本文档为准。
 
@@ -173,7 +173,7 @@ self.w.broadcast_all({"type": "eventBgm", "id": "<mod-id>", "key": "<key>"})
 self.w.broadcast_all({"type": "eventBgm", "id": "<mod-id>", "key": None})
 ```
 
-服务端核心**零改动**：只复用 `world.broadcast_all`，`pyserver/` 里没有任何攻城分支。是否广播由 mod 自己按 `announce` 配置决定。
+事件通道本身**不要求核心改动**：只复用 `world.broadcast_all`，`pyserver/` 里没有任何攻城分支；是否广播由 mod 自己按 `announce` 配置决定。（本地实测另外发现并修复了 GM 分发与 PvP 归因两个通用核心缺陷，见 §11 坑⑤⑥，与事件通道无关。）
 
 ### 10.3 前端落点与约束
 
@@ -191,3 +191,16 @@ self.w.broadcast_all({"type": "eventBgm", "id": "<mod-id>", "key": None})
 ### 10.5 部署
 
 `PlayScene.mjs` / `SoundManager.mjs` 在镜像内，必须 `deploy_image.sh` 重建；mod 目录靠 scp + restart。两步缺一不可：旧前端会忽略新消息（游戏照常但看不到效果），旧 mod 则根本不发新消息。
+
+## 11. 外服入侵 mod（foreign-invasion，2026-12-07，已授权上线）
+
+设计意图与全部参数见 **`docs/FOREIGN_INVASION_PLAN.md`**（活文档，后续调参/积分玩法先改它）。用户拍板：掉装备照原版但入侵者不拾取、积分只记录不兑换、复活补满药、自动周排期 + GM 手动测试、击杀全服播报、药水/装备全部配置化（默认**强效金创药**而非小量）。
+
+- **引擎新增通用能力**（`pyserver/bots.py`，不含活动名）：`mode="invader"` 状态机——据点漫游 → `nearby()` 锁定真人（过滤 bot/死亡/禁区/`pvp_block_reason`）→ 近身 `srv._attack` + 低血喝自带药 → 药尽 10 秒撤退嘲讽 → 死亡躺尸可配（默认 5 分钟）→ 据点随机点复活并补满血/药/装。**不挂 AutoPilot**（`avoid_real_targets=True` 且会自动补给/捡物，与有限药、不拾取冲突）。`BotManager.spawn/despawn` 供 mod 动态增删；`origin="mod"` 的 bot 在 `@bot reload` 时不被清掉。
+- **正当防卫自然成立**：bot 先命中玩家会走 `wear_struck → mark_illegal_attack` 变灰名，玩家反击击杀它不加 PK 点——原版机制，未改核心。玩家被 bot 杀则照 `kill_player` 掉装备，掉落留地面（bot 不捡），靠原版 TTL 回收。
+- **mod 侧**：`mods/foreign-invasion/{mod.json,logic/invasion.py,config/{schedule.txt,invaders.txt}}`。默认 12 名「光头帮众」(28~30 战士，罗刹+重盔甲，强效金创药×6) + 1 名帮主 (32 级，炼狱+重盔甲，药×10)；4 个据点 `(250,650)/(620,600)/(330,300)/(400,230)` 各 3 名；三个复活点半径 12 为禁区。全部可在 `invaders.txt` 手改后 `@入侵 reload`。
+- **排期/播报/日志**：`schedule.txt` 默认每周六 20:00–20:30；复用 §10 的 `eventNotice`/`eventCountdown`/`eventBgm`（BGM 坑留空）。GM `@入侵 start|stop|status|reload`。轮询统计击杀/倒地/积分（普通 +1、帮主 +5，只展示），全服 `systemMessage` 播报 + 同城 `chat` 垃圾话/嘲讽；`data/invasion-logs/<日期>.jsonl` 落盘，IO 异常吞掉。
+- **坑**：①初始药必须在 `BotManager._spawn()` 里调 `_restock`，只在 `revive()` 补会导致开局空手；②`world.broadcast_around(map, msg, x, y, r)` 第一个参数是地图，测试截获时别把 map 当 msg；③启用逻辑 mod 后 `test_mod_siege` 的「纯数据 mod 不加载逻辑」断言改为「白名单纯数据 mod 不在已加载逻辑里」；④GM stop 必须传真实玩家（`send_system(p,...)` 不接受 None）；⑤积分归因用「目标锁 + 2 格内」/「bot 最近攻击时间戳 3 秒内」，玩家侧另有权威字段（坑⑦）；⑥本地实测发现的核心 bug：`service._gm_command_impl` 把 `args=parts[1:]` 交给 mod，而 `mod_logic` 契约要求含命令词，导致**所有 mod GM 命令（含怪物攻城）都落到「未知命令」**——已改为传 `parts`，并加真实 `_say` 路径回归；⑦GM 强制开始时 `on_tick` 仍按排期窗口判定，下一拍立即清场——`Invasion.forced_until` 让强制场次跨窗口运行并按窗口时长自动收场；玩家被 bot 击杀后 bot 的目标锁已清空，轮询归因漏记——`Player.last_killer_id`（`kill_player` 写入）成为权威归因，mod 优先读它；两处裸 `w.send_system`（应为 `self.w`）会让 `status`/用法分支抛 `NameError` 被钩子吞掉，表现为「未知命令」。
+- **本地端到端实测**（2026-12-07，独立端口 8081 + 独立库，未碰正式库）：真实 WS 走完 注册→登录→进游戏→`@机器人 list`→`@入侵 start`→传送到入侵者身边→被杀→`@入侵 status`→`@入侵 stop`。结果：13 名 invader（12 众+1 帮主）全部生成、垃圾话与击杀嘲讽触发、全服播报带双方名字、阵亡 1/参战 1 入账、清场 13、结算横幅与 JSONL 一致；BGM 未配置时零下载。日志样本保留在 `data/invasion-logs/2026-12-07.jsonl`（113 行，最后一轮 28 行，事件分布见文件）。
+- **验证**：`scripts/test_mod_invasion.py` **39 PASS / 0 FAIL**；`scripts/test_bots.py` 29/0；`scripts/test_mod_siege.py` 81/0；`scripts/test_pyserver.py` 152/0；`git diff --check` 干净。临时探针与验证库已删除。
+- **部署（2026-12-07 用户授权上线）**：`mods/mods.server.json` enabled 追加 `foreign-invasion`；`deploy_image.sh` 一步完成——核心改动（`bots.py`/`service.py`/`world.py`/`world_extra.py`）进镜像，脚本按 server 清单自动 scp mod 目录并 `docker compose up -d`。本地 `mods/mods.json` 与线上 `mods.server.json` 均已启用。`.gitignore` 已为 foreign-invasion 开整目录白名单。首次上线后可用 `@入侵 start` 立即开一场 GM 测试（强制场次不被排期窗口终止），测完 `@入侵 stop` 清场。

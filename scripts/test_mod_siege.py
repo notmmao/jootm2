@@ -84,8 +84,10 @@ print("[loader]")
 cfg, db, _db_path, srv = make_service()
 check("基线 service 构造成功", srv.world is not None)
 check("mod_logic 已挂载", isinstance(getattr(srv, "mod_logic", None), ModLogic))
-check("纯数据 mod 不加载逻辑", len(srv.mod_logic.modules) == 0,
-      str([m[0] for m in srv.mod_logic.modules]))
+loaded_logic_ids = {m[0] for m in srv.mod_logic.modules}
+check("纯数据 mod 不加载逻辑",
+      not ({"ddtl-sample", "chenchen", "chenchen5", "wagon", "shiwang-gate"} & loaded_logic_ids),
+      str(sorted(loaded_logic_ids)))
 
 tmp = Path(tempfile.mkdtemp())
 bad = tmp / "bad.py"
@@ -425,6 +427,30 @@ ml3.on_tick(now_ms())
 ml3.on_gm(FakePlayer(), ["攻城", "stop"])
 check("真实 mod GM 不抛异常", True)
 ml3.shutdown()
+
+# ---- 9) 核心 GM 分发必须把命令词一并交给 mod ---------------------------
+print("[gm-dispatch]")
+received: list[list[str]] = []
+
+
+class RecordingModLogic:
+    def on_gm(self, player, args):
+        received.append(list(args))
+        return True
+
+
+_orig_logic = srv.mod_logic
+srv.mod_logic = RecordingModLogic()
+try:
+    _sess = RealSession()
+    _p = login(srv, _sess, "GmProbe")
+    _p.is_gm = True
+    srv._say(_sess, {"type": "say", "text": "@攻城 start"})
+    check("核心 mod GM 参数含命令词", received == [["攻城", "start"]], str(received))
+    check("mod 接管后不再回未知命令",
+          not any("未知命令" in str(m.get("text", "")) for m in _sess.messages))
+finally:
+    srv.mod_logic = _orig_logic
 
 db.close()
 db2.close()

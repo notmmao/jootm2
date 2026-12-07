@@ -1,0 +1,9 @@
+{
+  "id": "foreign-invasion",
+  "name": "外服入侵",
+  "version": "0.1.0",
+  "logic": "logic/invasion.py",
+  "images": {},
+  "npcs": {},
+  "monsters": {}
+}
