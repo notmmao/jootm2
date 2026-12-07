@@ -3,7 +3,9 @@
 // 挂载方式：main.mjs 里 `sound.install(conn)` 一次即可，服务端与 WS 协议零改动：
 //   - Connection._dispatch 支持 '*' 通配，音频模块在这里做事件 → 原版音效编号映射；
 //   - /resources/Audio/*.mp3 由现有静态路由直接提供（Python / Java 都支持 audio/mpeg）；
-//   - /audio/audio_map.json 是 scripts/convert_audio.py 生成的编号索引（提交进仓库）。
+//   - /audio/audio_map.json 是 scripts/convert_audio.py 生成的编号索引（提交进仓库）；
+//   - mod 自带素材走 /resources/mods/<id>/assets/*，由事件消息直接下发 URL
+//     （eventNotice.sfx / eventCountdown.bgmUrl / eventBgm.url），不经过编号索引。
 //
 // 编号来自 MIR2/GameOfMir/Client/SoundUtil.pas 的 s_* 常量，映射表来自
 // resources/Wav/sound.lst（GBK）。若索引或 mp3 缺失，自动回退到原始 WAV。
@@ -265,6 +267,9 @@ class SoundManager {
         this.bgmAudio = null;
         this.bgmKey = null;
         this._bgmUrl = null;
+        // 事件下发的 BGM URL（mod 自带素材）：非空时优先于 audio_map.json 查表。
+        this._bgmUrlOverride = null;
+        this._bgmFallbackOverride = null;
         this._bgmReplayTimer = null;    // 原版 46 秒周期重播主场景音乐
         // 活动 BGM 预取池：倒计时阶段静默下载，开战只切播放不抢带宽。
         // url -> HTMLAudioElement，只存少量 key，避免长时间挂机时无限增长。
@@ -457,17 +462,25 @@ class SoundManager {
     }
 
     /**
-     * 按原版编号播音效。返回是否真的发起播放（被节流/关闭/缺失时 false）。
-     * opts: {gap: 最小间隔 ms, volume: 0..1}
+     * 按原版编号播音效；opts.url 存在时直接播该 URL（mod 自带素材，不查编号表）。
+     * 返回是否真的发起播放（被节流/关闭/缺失时 false）。
+     * opts: {gap: 最小间隔 ms, volume: 0..1, url, fallbackUrl}
      */
     play(id, opts = {}) {
-        id = Number(id);
-        if (!this.enabled || !this.unlocked || !this.mapReady || !Number.isFinite(id) || id <= 0) return false;
-        const key = opts.key || String(id);   // 脚步等交替编号的事件用统一 key 节流
+        if (!this.enabled || !this.unlocked || !this.mapReady) return false;
+        const key = opts.key || (opts.url || String(id));   // 脚步等交替编号的事件用统一 key 节流
         const gap = opts.gap ?? 80;
         const now = performance.now();
         if (now - (this.lastAt.get(key) ?? -1e9) < gap) return false;
 
+        if (typeof opts.url === 'string' && opts.url) {
+            this.lastAt.set(key, now);
+            this._playUrl(opts.url, opts.fallbackUrl || null, opts.volume ?? this.volume, false);
+            return true;
+        }
+
+        id = Number(id);
+        if (!Number.isFinite(id) || id <= 0) return false;
         let mp3 = null, wav = null;
         const entry = this.fallback ? null : this.sounds[String(id)];
         if (entry) {
@@ -493,6 +506,23 @@ class SoundManager {
     setBgm(key) {
         if (!key) return false;
         this.bgmKey = key;
+        this._bgmUrlOverride = null;
+        this._bgmFallbackOverride = null;
+        if (!this.mapReady || !this.enabled || !this.unlocked) return true;
+        this._startBgm();
+        return true;
+    }
+
+    /**
+     * 事件下发的专属 BGM：URL 由服务端给出（通常指向 mod 自带 assets/），
+     * 不经过 audio_map.json 查表。通用能力，不含任何活动名判断。
+     * url 为空时回落到编号表/主场景曲，由调用方改走 setBgm()。
+     */
+    setBgmUrl(url, opts = {}) {
+        if (!url || typeof url !== 'string') return false;
+        this.bgmKey = opts.key || this.bgmKey || 'event';
+        this._bgmUrlOverride = url;
+        this._bgmFallbackOverride = opts.fallbackUrl || null;
         if (!this.mapReady || !this.enabled || !this.unlocked) return true;
         this._startBgm();
         return true;
@@ -502,8 +532,9 @@ class SoundManager {
         const key = this.bgmKey;
         if (!key || !this.enabled || !this.unlocked || this.fallback) return;
         const entry = this.bgm[key];
-        if (!entry) return;
-        const url = this.base + this.audioDir + entry.mp3;
+        const url = this._bgmUrlOverride
+            || (entry && entry.mp3 ? this.base + this.audioDir + entry.mp3 : null);
+        if (!url) return;
         if (!this.bgmAudio) {
             this.bgmAudio = new Audio();
             this.bgmAudio.preload = 'auto';
@@ -525,9 +556,11 @@ class SoundManager {
         } : null;
         this.bgmAudio.onerror = () => {
             const cur = this.bgm[this.bgmKey];
-            if (!cur || !this.bgmAudio || this._bgmFellBackFor === this._bgmUrl) return;
+            const fallback = this._bgmFallbackOverride
+                || (cur && cur.wav ? this.base + cur.wav : null);
+            if (!fallback || !this.bgmAudio || this._bgmFellBackFor === this._bgmUrl) return;
             this._bgmFellBackFor = this._bgmUrl;
-            this.bgmAudio.src = this.base + cur.wav;
+            this.bgmAudio.src = fallback;
             this.bgmAudio.play().catch(() => {});
         };
         this.bgmAudio.volume = this.bgmVolume;
@@ -555,7 +588,16 @@ class SoundManager {
             console.warn('[sound] 活动 BGM key 未在 audio_map.json 登记:', key);
             return false;
         }
-        const url = this.base + this.audioDir + entry.mp3;
+        return this._preloadUrl(this.base + this.audioDir + entry.mp3);
+    }
+
+    /** 与 preloadBgm 共用去重/池上限，但 URL 由服务端直接下发（mod 自带素材）。 */
+    preloadBgmUrl(url) {
+        if (!url || typeof url !== 'string' || !this.enabled || this.fallback || !this.mapReady) return false;
+        return this._preloadUrl(url);
+    }
+
+    _preloadUrl(url) {
         if (this._bgmPreloads.has(url)) return true;
         if (this._bgmPreloads.size >= 4) {
             const oldest = this._bgmPreloads.keys().next().value;
@@ -916,16 +958,24 @@ class SoundManager {
                 // 金币入袋的音由 _gold() 按 SM_GOLDCHANGED 规则播 106。
                 break;
             case 'eventNotice':
-                // 通用活动公告音效：服务端给编号，前端复用已转换的 MP3。
-                if (msg.sfx) this.play(msg.sfx, { gap: 400, key: 'eventNotice' });
+                // 通用活动公告音效：数字走原版编号表；字符串走服务端下发的 URL
+                // （mod 自带素材，形如 /resources/mods/<id>/assets/xxx.mp3）。
+                if (typeof msg.sfx === 'string' && msg.sfx) {
+                    this.play(0, { url: msg.sfx, fallbackUrl: msg.sfxFallback,
+                                   gap: 400, key: 'eventNotice' });
+                } else if (msg.sfx) {
+                    this.play(msg.sfx, { gap: 400, key: 'eventNotice' });
+                }
                 break;
             case 'eventCountdown':
                 // 倒计时阶段只做静默预取；真正的播放等 eventBgm 到达。
-                if (msg.bgm) this.preloadBgm(msg.bgm);
+                if (msg.bgmUrl) this.preloadBgmUrl(msg.bgmUrl);
+                else if (msg.bgm) this.preloadBgm(msg.bgm);
                 break;
             case 'eventBgm':
-                // key=null → 回落主场景曲 play（活动结束）。
-                this.setBgm(msg.key || 'play');
+                // url 优先（mod 自带素材）；key=null → 回落主场景曲 play（活动结束）。
+                if (msg.url) this.setBgmUrl(msg.url, msg);
+                else this.setBgm(msg.key || 'play');
                 break;
             case 'spaceMove':
                 this.play(SFX.spaceMoveIn, { gap: 300 });

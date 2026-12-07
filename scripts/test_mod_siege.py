@@ -130,11 +130,11 @@ check("传送默认开启 + 比奇落点",
 opt_cfg = write_cfg(tmp / "c1b", BASE_SCHEDULE
                     + "noticeLeadMinutes=12\ncountdownSeconds=90\n"
                       "teleport=0\nteleportMap=3\nteleportX=845\nteleportY=674\n"
-                      "bgm=siege_theme\nsfx=0\nlog=0\n", BASE_WAVES)
+                      "bgm=siege_theme.mp3\nsfx=0\nlog=0\n", BASE_WAVES)
 opt = s.Siege(srv, opt_cfg)
 check("新增配置解析", opt.cfg["notice_lead_min"] == 12
       and opt.cfg["countdown_sec"] == 90 and opt.cfg["teleport"] is False
-      and opt.cfg["teleport_map"] == "3" and opt.cfg["bgm"] == "siege_theme"
+      and opt.cfg["teleport_map"] == "3" and opt.cfg["bgm"] == "siege_theme.mp3"
       and opt.cfg["sfx"] == 0, str(opt.cfg))
 bad_opt = s.Siege(srv, write_cfg(tmp / "c2b", BASE_SCHEDULE
                                  + "noticeLeadMinutes=999\ncountdownSeconds=abc\n"
@@ -143,8 +143,51 @@ bad_opt = s.Siege(srv, write_cfg(tmp / "c2b", BASE_SCHEDULE
 check("坏预告分钟钳制", bad_opt.cfg["notice_lead_min"] == 120)
 check("坏倒计时回落默认", bad_opt.cfg["countdown_sec"] == 60)
 check("坏传送开关回落默认", bad_opt.cfg["teleport"] is True)
-check("坏 BGM key 被拒", bad_opt.cfg["bgm"] == "")
+check("坏 BGM 文件名被拒", bad_opt.cfg["bgm"] == "")
 check("坏音效号钳制", bad_opt.cfg["sfx"] == 0)   # -5 → 下界 0
+
+# 自带音频 URL 下发（与外服入侵共用 HANDOFF §10.6 公共规范）
+_prefix = "/resources/mods/monster-siege/assets/"
+check("合法文件名生成 URL", s._asset_url("siege-v1.mp3") == _prefix + "siege-v1.mp3")
+check("路径穿越被拒绝", s._asset_url("../evil.mp3") is None)
+check("空格与非 ASCII 名被拒绝",
+      s._asset_url("a b.mp3") is None and s._asset_url("攻城.mp3") is None)
+audio_cfg = write_cfg(
+    tmp / "siege-audio",
+    BASE_SCHEDULE.replace("announce=0", "announce=1")
+    + "bgm=siege-v1.mp3\nsfx=alert-v1.mp3\nlog=0\n", BASE_WAVES)
+audio_siege = s.Siege(srv, audio_cfg)
+check("自带音频文件名被接受",
+      audio_siege.cfg["bgm"] == "siege-v1.mp3"
+      and audio_siege.cfg["sfx"] == "alert-v1.mp3", str(audio_siege.cfg))
+bad_audio = s.Siege(srv, write_cfg(
+    tmp / "siege-bad-audio",
+    BASE_SCHEDULE + "bgm=../evil.mp3\nsfx=中文.wav\nlog=0\n", BASE_WAVES))
+check("非法音频名回落默认",
+      bad_audio.cfg["bgm"] == "" and bad_audio.cfg["sfx"] == 100,
+      str((bad_audio.cfg["bgm"], bad_audio.cfg["sfx"])))
+
+_audio_events: list[dict] = []
+_orig_bc = audio_siege.w.broadcast_all
+audio_siege.w.broadcast_all = lambda m: _audio_events.append(dict(m))
+try:
+    audio_siege._event_notice("测试", "自带音效", sfx=audio_siege.cfg["sfx"])
+    audio_siege._begin_countdown(now_ms(), 30)
+    audio_siege._event_bgm(None, s._asset_url(audio_siege.cfg["bgm"]))
+    audio_siege._event_bgm(None)
+finally:
+    audio_siege.w.broadcast_all = _orig_bc
+check("公告 sfx 为 URL",
+      any(m.get("type") == "eventNotice" and m.get("sfx") == _prefix + "alert-v1.mp3"
+          for m in _audio_events), str(_audio_events))
+check("倒计时下发 bgmUrl",
+      any(m.get("type") == "eventCountdown"
+          and m.get("bgmUrl") == _prefix + "siege-v1.mp3" for m in _audio_events))
+_bgs = [m for m in _audio_events if m.get("type") == "eventBgm"]
+check("开战 BGM 带 url 且 key 为空",
+      len(_bgs) == 2 and _bgs[0].get("key") is None
+      and _bgs[0].get("url") == _prefix + "siege-v1.mp3", str(_bgs))
+check("收场回落消息无 url", "url" not in _bgs[-1], str(_bgs[-1]))
 
 bad_cfg = write_cfg(tmp / "c2", "enabled=maybe\ndays=9,0\nstart=99:99\nmaxAlive=abc\nforce=0\nlog=0\n",
                     "wave=oops 怪 1 0 0\nnonsense\nwave=0 沃玛战士 2 330 270 6\n")
@@ -314,7 +357,7 @@ try:
     cfg3_dir = write_cfg(
         tmp / "c8",
         BASE_SCHEDULE.replace("announce=0", "announce=1")
-        .replace("log=0", f"log=1\nlogDir={logdir.as_posix()}\nbgm=siege_test\n"),
+        .replace("log=0", f"log=1\nlogDir={logdir.as_posix()}\nbgm=siege_test.mp3\n"),
         BASE_WAVES,
     )
     siege3 = s.Siege(svc3, cfg3_dir)
@@ -355,12 +398,15 @@ try:
     check("T-60 进入倒计时且只广播一条", siege3.phase == "countdown"
           and len(cds) == 1 and len(cds2) == 1
           and cds[0]["seconds"] == 30, f"{len(cds)}/{len(cds2)}")
-    check("倒计时携带 BGM 预取 key", cds[0].get("bgm") == "siege_test")
+    check("倒计时携带 BGM 预取 URL",
+          cds[0].get("bgmUrl") == "/resources/mods/monster-siege/assets/siege_test.mp3",
+          str(cds[0]))
 
     step(datetime(2026, 12, 5, 14, 0, 5), now_ms())
     bgms = [m for m in events if m.get("type") == "eventBgm"]
     check("到点转 running 并切 BGM", siege3.phase == "running"
-          and any(m.get("key") == "siege_test" for m in bgms),
+          and any(m.get("url") == "/resources/mods/monster-siege/assets/siege_test.mp3"
+                  for m in bgms),
           f"{siege3.phase}/{bgms}")
     check("传送活玩家到比奇落点 ±8",
           abs(hero.x - 289) <= 8 and abs(hero.y - 618) <= 8,

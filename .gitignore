@@ -67,3 +67,6 @@ mods/chenchen/gamedata/Mir200/Envir/Market_Def/*
 !mods/chenchen/gamedata/Mir200/Envir/Market_Def/*.txt
 # 生图模型的原始出图存档（含人物照片衍生物，用户 2026-12-02 要求不入库）
 assets/
+# 例外：mod 自带音频资产目录（HANDOFF §10.6），与生图存档无关
+!mods/foreign-invasion/assets/
+!mods/monster-siege/assets/

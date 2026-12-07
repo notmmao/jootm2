@@ -302,6 +302,72 @@ def main() -> int:
         badlog.event("gm", sub="io-test")
         check("日志 IO 异常被吞掉", not badlog.enabled and badlog.error != "")
 
+        print("\n=== 11. mod 自带音频 URL 下发 ===")
+        prefix = "/resources/mods/foreign-invasion/assets/"
+        check("合法文件名生成 URL",
+              mod._asset_url("invasion-v1.mp3") == prefix + "invasion-v1.mp3")
+        check("路径穿越被拒绝", mod._asset_url("../evil.mp3") is None)
+        check("空格与非 ASCII 名被拒绝",
+              mod._asset_url("a b.mp3") is None and mod._asset_url("入侵.mp3") is None)
+
+        audio_cfg = write_cfg(
+            tmp / "audio-cfg",
+            BASE_SCHEDULE.replace("bgm=\nsfx=100",
+                                  "bgm=invasion-v1.mp3\nsfx=alert-v1.mp3"))
+        audio_inv = mod.Invasion(srv, audio_cfg)
+        check("bgm 文件名被接受", audio_inv.cfg["bgm"] == "invasion-v1.mp3",
+              str(audio_inv.cfg["bgm"]))
+        check("sfx 文件名被接受", audio_inv.cfg["sfx"] == "alert-v1.mp3",
+              str(audio_inv.cfg["sfx"]))
+        bad_audio = write_cfg(
+            tmp / "bad-audio",
+            BASE_SCHEDULE.replace("bgm=\nsfx=100",
+                                  "bgm=../evil.mp3\nsfx=中文.wav"))
+        bad_inv = mod.Invasion(srv, bad_audio)
+        check("非法音频名回落默认值",
+              bad_inv.cfg["bgm"] == "" and bad_inv.cfg["sfx"] == 100,
+              str((bad_inv.cfg["bgm"], bad_inv.cfg["sfx"])))
+
+        events.clear()
+        audio_inv.phase = "idle"
+        audio_inv._seconds_to_start = lambda dt: 30
+        audio_inv._prestart(now_ms(), datetime.now())
+        cds = [m for m in events if m.get("type") == "eventCountdown"
+               and m.get("bgmUrl")]
+        check("倒计时下发 bgmUrl 而非编号",
+              len(cds) == 1 and cds[0]["bgmUrl"] == prefix + "invasion-v1.mp3",
+              str(cds))
+
+        events.clear()
+        audio_inv._event_notice("测试", "自带音效", sfx=audio_inv.cfg["sfx"])
+        notices = [m for m in events if m.get("type") == "eventNotice"]
+        check("公告 sfx 下发音效 URL",
+              len(notices) == 1 and notices[0].get("sfx") == prefix + "alert-v1.mp3",
+              str(notices))
+
+        events.clear()
+        audio_inv._event_bgm(None, mod._asset_url(audio_inv.cfg["bgm"]))
+        bgms = [m for m in events if m.get("type") == "eventBgm"]
+        check("开战 BGM 带 url 且 key 为空",
+              len(bgms) == 1 and bgms[0].get("key") is None
+              and bgms[0].get("url") == prefix + "invasion-v1.mp3", str(bgms))
+
+        events.clear()
+        audio_inv._event_bgm(None)
+        fbs = [m for m in events if m.get("type") == "eventBgm"]
+        check("收场回落消息不带 url",
+              len(fbs) == 1 and "url" not in fbs[0], str(fbs))
+
+        events.clear()
+        legacy_inv = mod.Invasion(srv, write_cfg(tmp / "legacy-cfg"))
+        legacy_inv._event_notice("测试", "编号音效", sfx=100)
+        legacy_inv._begin_countdown(now_ms(), 30)
+        legacy_inv._event_bgm("field")
+        check("旧配置零 URL（向后兼容）",
+              all("url" not in m and "bgmUrl" not in m
+                  and (m.get("type") != "eventNotice" or m.get("sfx") == 100)
+                  for m in events), str(events))
+
     finally:
         srv.world.broadcast_all = orig_broadcast
         srv.world.broadcast_around = orig_around

@@ -9,6 +9,9 @@
 * ``eventNotice`` / ``eventCountdown`` / ``eventBgm``（HANDOFF-MODS §10）；
 * 轮询式统计（零核心 hook）；
 * 自带 JSONL 日志，IO 异常吞掉，绝不拖停活动。
+
+音频走 mod 自带 assets/：服务端静态路由 ``/resources/mods/<id>/assets/``
+直接暴露文件，事件消息下发 URL，前端 SoundManager 直接播放，不经编号索引。
 """
 from __future__ import annotations
 
@@ -28,6 +31,20 @@ _DEFAULT_LOG_DIR = _PROJECT_ROOT / "data" / "invasion-logs"
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off", ""}
+
+MOD_ID = "foreign-invasion"
+ASSETS_PREFIX = f"/resources/mods/{MOD_ID}/assets/"
+
+
+def _asset_url(name: Any) -> str | None:
+    """assets/ 下的文件名 → 可下发 URL；路径穿越/空格/非 ASCII 名一律拒绝。"""
+    if not isinstance(name, str) or not name:
+        return None
+    if any(c in name for c in ("/", "\\", "?", "#", " ", "..")):
+        return None
+    if not all(c.isascii() and (c.isalnum() or c in "_-.") for c in name):
+        return None
+    return ASSETS_PREFIX + name
 
 
 class InvasionLog:
@@ -247,9 +264,16 @@ class Invasion:
             elif k == "countdownseconds":
                 cfg["countdown_sec"] = _as_int(v, cfg["countdown_sec"], 5, 300)
             elif k == "bgm":
-                cfg["bgm"] = v if v.replace("_", "").replace("-", "").isalnum() else ""
+                vv = v.strip()
+                cfg["bgm"] = (vv if vv.lower().endswith((".mp3", ".wav", ".ogg"))
+                              and _asset_url(vv) else "")
             elif k == "sfx":
-                cfg["sfx"] = _as_int(v, cfg["sfx"], 0, 99999)
+                vv = v.strip()
+                if vv.lower().endswith((".mp3", ".wav", ".ogg")):
+                    if _asset_url(vv):
+                        cfg["sfx"] = vv
+                else:
+                    cfg["sfx"] = _as_int(vv, cfg["sfx"], 0, 99999)
             elif k == "scorenormal":
                 cfg["score_normal"] = _as_int(v, cfg["score_normal"], 0, 99)
             elif k == "scoreboss":
@@ -380,22 +404,30 @@ class Invasion:
     # ---- 通用事件通道 -----------------------------------------------------
 
     def _event_notice(self, title: str, text: str, *, level: str = "warn",
-                      seconds: int = 8, sfx: int | None = None,
+                      seconds: int = 8, sfx: Any = None,
                       flash: bool = False) -> None:
         msg: dict[str, Any] = {
-            "type": "eventNotice", "id": "foreign-invasion", "level": level,
+            "type": "eventNotice", "id": MOD_ID, "level": level,
             "title": title, "text": text, "seconds": seconds,
         }
-        if sfx:
+        # 数字 = 原版编号表；字符串 = assets/ 文件名 → 下发 URL，非法名静默丢弃。
+        if isinstance(sfx, str):
+            url = _asset_url(sfx)
+            if url:
+                msg["sfx"] = url
+        elif sfx:
             msg["sfx"] = sfx
         if flash:
             msg["flash"] = True
         self.w.broadcast_all(msg)
         self.log.event("notice", level=level, title=title, text=text,
-                       seconds=seconds, sfx=sfx or 0)
+                       seconds=seconds, sfx=msg.get("sfx", 0))
 
-    def _event_bgm(self, key: str | None) -> None:
-        self.w.broadcast_all({"type": "eventBgm", "id": "foreign-invasion", "key": key})
+    def _event_bgm(self, key: str | None, url: str | None = None) -> None:
+        msg: dict[str, Any] = {"type": "eventBgm", "id": MOD_ID, "key": key}
+        if url:
+            msg["url"] = url
+        self.w.broadcast_all(msg)
 
     def _announce(self, text: str) -> None:
         self.w.broadcast_all({"type": "systemMessage", "text": text})
@@ -403,20 +435,21 @@ class Invasion:
     def _cancel_countdown(self) -> None:
         if self.phase in ("notice", "countdown"):
             self.w.broadcast_all({"type": "eventCountdown",
-                                  "id": "foreign-invasion",
+                                  "id": MOD_ID,
                                   "seconds": 0, "cancel": True})
 
     def _begin_countdown(self, now: int, secs: int) -> None:
         self.phase = "countdown"
         msg: dict[str, Any] = {
-            "type": "eventCountdown", "id": "foreign-invasion",
+            "type": "eventCountdown", "id": MOD_ID,
             "label": "外服入侵", "title": "外服入侵", "seconds": secs,
         }
         bgm = self.cfg.get("bgm") or ""
-        if bgm:
-            msg["bgm"] = bgm        # 只预取不播放，开战 eventBgm 才切
+        bgm_url = _asset_url(bgm) if bgm else None
+        if bgm_url:
+            msg["bgmUrl"] = bgm_url   # 只预取不播放，开战 eventBgm 才切
         self.w.broadcast_all(msg)
-        self.log.event("countdown_start", seconds=secs, bgm=bgm or None)
+        self.log.event("countdown_start", seconds=secs, bgm=bgm_url or None)
 
     def _prestart(self, now: int, dt: datetime) -> None:
         if self.cfg.get("force"):
@@ -508,10 +541,11 @@ class Invasion:
         self._event_notice("外服入侵", text, seconds=7,
                            sfx=self.cfg["sfx"], flash=True)
         bgm = self.cfg.get("bgm") or ""
-        if bgm:
-            self._event_bgm(bgm)
+        bgm_url = _asset_url(bgm) if bgm else None
+        if bgm_url:
+            self._event_bgm(None, bgm_url)
         self.log.event("start", forced=forced, spawned=len(self.spawned_ids),
-                       bgm=bgm or None)
+                       bgm=bgm_url or None)
 
     def _stop(self, now: int) -> None:
         was_running = self.phase == "running"
@@ -525,7 +559,7 @@ class Invasion:
                 removed += 1
             self.stats["cleanup"] = removed
             self._settle(now)
-            if self.cfg.get("bgm"):
+            if _asset_url(self.cfg.get("bgm")):
                 self._event_bgm(None)
         self._cancel_countdown()
         self.phase = "idle"

@@ -15,10 +15,10 @@
 * 预告/结算走通用 ``eventNotice`` 消息（横幅 + 屏闪 + 音效），BGM 走通用
   ``eventBgm``，倒计时走通用 ``eventCountdown``（服务端只发一条，客户端
   按本地时钟自走）。核心没有一行攻城分支，其他 mod 可直接复用；
-* ``bgm=`` 默认为空（坑已挖好）：要启用专属曲，自己把 MP3 放进
-  ``resources/Audio/`` 并在 ``frontend/audio/audio_map.json`` 的 ``bgm``
-  表里登记一个 key，再把 key 填进 ``schedule.txt``。未配置时服务端不发
-  BGM 消息、前端也不额外下载任何字节。
+* ``bgm=`` 默认为空（坑已挖好）：要启用专属曲，把 MP3 放进本 mod 的
+  ``assets/`` 目录，把文件名填进 ``schedule.txt``（如 ``bgm=siege-v1.mp3``）。
+  服务端下发 ``/resources/mods/monster-siege/assets/<文件名>``，前端直接
+  播放，不经 ``audio_map.json`` 编号表。未配置时零额外下载（见 HANDOFF §10.6）。
 
 统计说明：
 * 结算统计走「轮询实体状态」方案，零核心改动；击杀者取 ``last_hiter_id``
@@ -45,6 +45,20 @@ _DEFAULT_LOG_DIR = _PROJECT_ROOT / "data" / "siege-logs"
 
 _TRUE = {"1", "true", "yes", "on"}
 _FALSE = {"0", "false", "no", "off", ""}
+
+MOD_ID = "monster-siege"
+ASSETS_PREFIX = f"/resources/mods/{MOD_ID}/assets/"
+
+
+def _asset_url(name: Any) -> str | None:
+    """assets/ 下的文件名 → 可下发 URL；路径穿越/空格/非 ASCII 名一律拒绝。"""
+    if not isinstance(name, str) or not name:
+        return None
+    if any(c in name for c in ("/", "\\", "?", "#", " ", "..")):
+        return None
+    if not all(c.isascii() and (c.isalnum() or c in "_-.") for c in name):
+        return None
+    return ASSETS_PREFIX + name
 
 
 @dataclass(frozen=True, slots=True)
@@ -289,10 +303,16 @@ class Siege:
             elif k == "teleporty":
                 cfg["teleport_y"] = _as_int(v, cfg["teleport_y"], 0, 1000)
             elif k == "bgm":
-                # 只收「字母数字/下划线/短横」的 key，避免把奇怪字符串发给前端。
-                cfg["bgm"] = v if v.replace("_", "").replace("-", "").isalnum() else ""
+                vv = v.strip()
+                cfg["bgm"] = (vv if vv.lower().endswith((".mp3", ".wav", ".ogg"))
+                              and _asset_url(vv) else "")
             elif k == "sfx":
-                cfg["sfx"] = _as_int(v, cfg["sfx"], 0, 99999)
+                vv = v.strip()
+                if vv.lower().endswith((".mp3", ".wav", ".ogg")):
+                    if _asset_url(vv):
+                        cfg["sfx"] = vv
+                else:
+                    cfg["sfx"] = _as_int(vv, cfg["sfx"], 0, 99999)
             elif k == "logdir":
                 cfg["log_dir"] = v or str(_DEFAULT_LOG_DIR)
         return cfg
@@ -378,56 +398,62 @@ class Siege:
     # ---- 通用事件广播（核心零活动代码）------------------------------------
 
     def _event_notice(self, title: str, text: str, *, level: str = "warn",
-                      seconds: int = 8, sfx: int | None = None,
+                      seconds: int = 8, sfx: Any = None,
                       flash: bool = False) -> None:
         msg: dict[str, Any] = {
-            "type": "eventNotice", "id": "monster-siege", "level": level,
+            "type": "eventNotice", "id": MOD_ID, "level": level,
             "title": title, "text": text, "seconds": seconds,
         }
-        if sfx:
+        # 数字 = 原版编号表；字符串 = assets/ 文件名 → 下发 URL，非法名静默丢弃。
+        if isinstance(sfx, str):
+            url = _asset_url(sfx)
+            if url:
+                msg["sfx"] = url
+        elif sfx:
             msg["sfx"] = sfx
         if flash:
             msg["flash"] = True
         if self.cfg.get("announce"):
             self.w.broadcast_all(msg)
         self.log.event("notice", level=level, title=title, text=text,
-                       seconds=seconds, sfx=sfx or 0)
+                       seconds=seconds, sfx=msg.get("sfx", 0))
 
-    def _event_bgm(self, key: str | None) -> None:
+    def _event_bgm(self, key: str | None, url: str | None = None) -> None:
         if not self.cfg.get("announce"):
             return
-        self.w.broadcast_all({"type": "eventBgm", "id": "monster-siege",
-                              "key": key})
+        msg: dict[str, Any] = {"type": "eventBgm", "id": MOD_ID, "key": key}
+        if url:
+            msg["url"] = url
+        self.w.broadcast_all(msg)
 
     def _cancel_countdown(self) -> None:
         """GM 手动开/停或窗口异常中断时把客户端倒计时层立即收掉。"""
         if self.phase in ("notice", "countdown") or self.teleport_pending:
             if self.cfg.get("announce"):
                 self.w.broadcast_all({"type": "eventCountdown",
-                                      "id": "monster-siege",
+                                      "id": MOD_ID,
                                       "seconds": 0, "cancel": True})
         self.teleport_pending = False
 
     def _begin_countdown(self, now: int, secs: int) -> None:
         self.phase = "countdown"
         bgm = self.cfg.get("bgm") or ""
+        bgm_url = _asset_url(bgm) if bgm else None
         msg: dict[str, Any] = {
-            "type": "eventCountdown", "id": "monster-siege",
+            "type": "eventCountdown", "id": MOD_ID,
             "label": "怪物攻城", "title": "怪物攻城", "seconds": secs,
         }
-        if bgm:
+        if bgm_url:
             # 客户端仅**预取**这首曲子（60 秒窗口内下完），不在倒计时阶段播放；
             # 避免开战瞬间与实时请求抢带宽。没配置就没有这个字段、零下载。
-            msg["bgm"] = bgm
-            if self.cfg.get("teleport"):
-                self.teleport_pending = True
-        elif self.cfg.get("teleport"):
+            msg["bgmUrl"] = bgm_url
+        if self.cfg.get("teleport"):
             self.teleport_pending = True
         if self.cfg.get("announce"):
             self.w.broadcast_all(msg)
             self.w.broadcast_all({"type": "systemMessage",
                                   "text": f"[怪物攻城] 距活动开始还有 {secs} 秒，即将传送至比奇城。"})
-        self.log.event("countdown_start", seconds=secs, bgm=bgm or None,
+        self.log.event("countdown_start", seconds=secs, bgm=bgm_url or None,
                        teleport_pending=self.teleport_pending)
 
     def _prestart(self, now: int, dt: datetime) -> None:
@@ -547,10 +573,11 @@ class Siege:
         self._event_notice("怪物攻城", "大批怪物正在涌入比奇城，勇士们准备迎战！",
                            seconds=7, sfx=self.cfg["sfx"], flash=True)
         bgm = self.cfg.get("bgm") or ""
-        if bgm:
-            self._event_bgm(bgm)      # 倒计时已预取，这里只切播放
+        bgm_url = _asset_url(bgm) if bgm else None
+        if bgm_url:
+            self._event_bgm(None, bgm_url)   # 倒计时已预取，这里只切播放
         self.log.event("start", forced=forced, waves=len(self.waves),
-                       bgm=bgm or None)
+                       bgm=bgm_url or None)
 
     def _stop(self, now: int) -> None:
         was_running = self.phase == "running"
@@ -560,8 +587,7 @@ class Siege:
         self.stats["cleanup"] = removed
         if was_running:
             self._settle(now, removed)
-            bgm = self.cfg.get("bgm") or ""
-            if bgm:
+            if _asset_url(self.cfg.get("bgm")):
                 self._event_bgm(None)  # null → 客户端回落主场景曲 play
             print(f"[siege] 活动结束: 存活清场={removed} "
                   f"击杀={self.stats['kills']} 阵亡={self.stats['deaths']} "
