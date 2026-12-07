@@ -4100,7 +4100,10 @@ class GameWorld(WorldExtra):
     def _gain_slave_exp(self, slave: Monster, killed: Monster) -> None:
         lv = slave.slave_exp_level
         more = SLAVE_UP_EXP[lv] if 0 <= lv < len(SLAVE_UP_EXP) else 0
-        next_exp = 100 + killed.level * 15 + more
+        # 火炬 ObjBase.pas:3676 `Result := 100 + (Abil.Level * 15) + more`：
+        # 基数是召唤兽**自身固有等级**（模板 Lv，本服 slave.level），不是被杀怪
+        # 等级。2026-12-07 按用户拍板还原；改前用 killed.level 属本服差异。
+        next_exp = 100 + slave.level * 15 + more
         slave.slave_exp += killed.level
         if slave.slave_exp > next_exp:
             slave.slave_exp -= next_exp

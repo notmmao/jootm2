@@ -239,7 +239,8 @@ document.addEventListener('DOMContentLoaded',()=>{
 
 NAV = [('index.html', '首页'), ('items.html', '物品'), ('skills.html', '技能'),
        ('monsters.html', '怪物'), ('maps.html', '地图'), ('npcs.html', 'NPC'),
-       ('dist.html', '分布'), ('drops.html', '掉落'), ('weapon-upgrade.html', '祈炼')]
+       ('dist.html', '分布'), ('drops.html', '掉落'), ('summons.html', '召唤兽'),
+       ('weapon-upgrade.html', '祈炼')]
 
 
 def page(title: str, body: str, page_file: str, depth: int = 0) -> str:

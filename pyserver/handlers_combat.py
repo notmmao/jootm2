@@ -1697,6 +1697,14 @@ class CombatHandlers:
                 w.send_system(p, "召唤失败。")
                 return False
             summon.slave_make_level = lv
+            # 火炬 ObjBase.pas:5991-5992 MakeSlave：
+            #   mon.SlaveMakeLevel := slevel; mon.SlaveExpLevel := slevel;
+            # 满级技能（lv=3）召唤物起手就是 3 级，只需再升 4 级到上限 7。
+            # 2026-12-07 按用户拍板还原（改前从 0 起）。
+            summon.slave_exp_level = lv
+            # 起手等级发生在属性复算之前：按原版 :5993 RecalcAbilitys 顺序，
+            # 初始 HP/DC 已被 ApplySlaveLevelAbilitys 抬高一档。
+            w._apply_slave_level(summon)
             p.summon_id = summon.id
             w.send_system(p, f"召唤了 {summon.name}。")
             return True

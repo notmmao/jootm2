@@ -564,6 +564,34 @@ def test_summon(w, p, sess):
     check("宠物升级提升 DC 加成", pet.slave_dc_bonus > 0)
     check("宠物 brief_json 带 nameColor",
           "nameColor" in pet.brief_json())
+
+    # 升级阈值基数：火炬 ObjBase.pas:3676 `100 + Abil.Level*15 + more`，
+    # Abil.Level = 召唤兽自身模板等级（slave.level），不是被杀怪等级。
+    # 2026-12-07 还原（改前用 killed.level）。用「低等级宝宝 + 高等级被杀怪」
+    # 区分两者：若误用被杀怪等级，阈值会虚高导致本次升不了级。
+    any_t = next(iter(w.monster_templates.values()))
+    low_t = replace(any_t, name="低阶宝宝", race=100, dc=8, maxDc=15, hp=60)
+    low = Monster(id=w.new_id(), name=low_t.name, x=p.x + 1, y=p.y,
+                  hp=60, max_hp=60, level=5, race=100, template=low_t,
+                  master_id=p.id, slave_make_level=3, slave_exp_level=0,
+                  spawn_x=p.x + 1, spawn_y=p.y)
+    w.add_actor(low, p.map)
+    boss_t = replace(any_t, name="高阶怪", level=90)
+    boss = Monster(id=w.new_id(), name=boss_t.name, x=p.x + 2, y=p.y,
+                   hp=9999, max_hp=9999, level=90, race=1, template=boss_t,
+                   spawn_x=p.x + 2, spawn_y=p.y)
+    # 正确阈值 = 100 + 5*15 + more(0) = 175；误用被杀怪等级则
+    # = 100 + 90*15 = 1450。预设已累加 100，再加被杀怪给的 90 = 190：
+    # 190 > 175 应升级；若误用被杀怪等级（190 < 1450）则不升级。
+    low.slave_exp = 100
+    w._gain_slave_exp(low, boss)
+    check("升级阈值用宝宝自身等级(5)而非被杀怪等级(90)",
+          low.slave_exp_level == 1,
+          f"lv={low.slave_exp_level} exp={low.slave_exp}")
+    w.actors.pop(low.id, None)
+    if low.map is not None:
+        low.map.remove(low.id)
+
     pet.race = 113
     pet.transformed = False
     pet.change_face_at = now_ms()

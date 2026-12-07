@@ -716,6 +716,11 @@ def run_success_paths() -> int:
         cast_skill(17, 3)   # 正前方格被占时造不出（MakeSlave 的 GetFrontPosition）
         check("召唤骷髅首次造出 1 只", len(alive_slaves("变异骷髅")) == 1, results)
         pet = alive_slaves("变异骷髅")[0] if alive_slaves("变异骷髅") else None
+        # 火炬 ObjBase.pas:5991-5992 MakeSlave：SlaveExpLevel := slevel。
+        # 3 级技能召唤物起手就是 3 级（2026-12-07 还原，改前从 0 起）。
+        check("召唤骷髅起手经验等级=技能等级3（ObjBase.pas:5992）"
+              f"（实际={getattr(pet, 'slave_exp_level', None)}）",
+              pet is not None and pet.slave_exp_level == 3, results)
         am_dura1 = int(p.equipment[_U_AL].get("durability", 0))
         cast_skill(17, 6)      # 宝宝存活期间连点（修复前这里会多出一堆）
         check(f"宝宝存活时不再造新（连点 6 次后场上存活={len(alive_slaves('变异骷髅'))}）",
