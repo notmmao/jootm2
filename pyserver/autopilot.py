@@ -245,9 +245,11 @@ def dynamic_dc_cap(p, preset: str, srv=None, w=None) -> float:
 def _dc_over(cfg: dict, dc: float) -> bool:
     """怪模板攻击下限 dc 是否超过容忍线。
 
-    2026-12-05 用户开关「无视怪物 DC」勾选后恒 False（什么怪都会打），
-    选怪/威胁判定/补刀锁/追击共用这一处口径。注意只放开 DC 这一条硬过滤，
-    AVOID_NAMES、血牛+高等级打不动、拉黑与 Bot 不抢真人目标仍照常生效。
+    勾选「无视保护」（内部字段沿用 ``ignore_monster_dc``，2026-12-07 用户
+    拍板改名与扩义）后恒 False：怪模板 dc 不再过滤，Boss/血牛也照打。
+    选怪/威胁判定/补刀锁/追击共用这一处口径。「守卫/练功师永久豁免」
+    （``_name_avoided``）与「血牛+高等级」（``_too_beefy``）另有两处判定，
+    同样随这个开关放开；拉黑、不可达与 Bot 不抢真人目标仍照常生效。
     """
     if bool(cfg.get("ignore_monster_dc")):
         return False
@@ -256,6 +258,32 @@ def _dc_over(cfg: dict, dc: float) -> bool:
     except (TypeError, ValueError):
         return False
     return float(dc or 0) > cap
+
+
+def _ignore_protection(cfg: dict) -> bool:
+    """「无视保护」开关是否勾选（字段名 ``ignore_monster_dc`` 保持不变）。"""
+    return bool(cfg.get("ignore_monster_dc"))
+
+
+def _name_avoided(cfg: dict, name: str) -> bool:
+    """怪名是否命中当前避让名单（四处选怪/威胁判定共用同一口径）。
+
+    * 未勾选「无视保护」：守卫 + BOSS 全部跳过（2026-11 起原语义）；
+    * 勾选后：只跳过 ``GUARD_AVOID``（守卫/练功师永久豁免），BOSS 放行。
+    """
+    keys = GUARD_AVOID if _ignore_protection(cfg) else AVOID_NAMES
+    return any(k in name for k in keys)
+
+
+def _too_beefy(cfg: dict, t, p) -> bool:
+    """「血牛 + 高等级」打不动项：HP > max(120, 5×自身 HP) 且等级差 > 10。
+
+    勾选「无视保护」后该条失效（用户 2026-12-07 拍板：什么怪都打）。
+    """
+    if _ignore_protection(cfg):
+        return False
+    return t.hp > max(120, p.max_hp * 5) and max(1, t.level) > p.level + 10
+
 
 # 按等级段的练级路线：只用于选怪加权与 HUD 建议，不做跨图自动导航
 # （一期保持简单：托管只打当前地图，买卖/换图仍由玩家自己做）。
@@ -273,9 +301,13 @@ ROUTES: tuple[dict, ...] = (
     {"until": 101, "map": "*", "monsters": (), "note": "按当前地图就近选怪"},
 )
 
-# 不打安全区守卫 / 练功师 / 明显的高级 BOSS，避免托管把自己送掉。
-AVOID_NAMES = ("弓箭护卫", "虎卫", "鹰卫", "刀卫", "练功师", "卫士",
-               "教主", "沃玛教主", "祖玛教主", "赤月恶魔", "触龙神")
+# 安全区守卫 / 练功师：**永久豁免**，不随「无视保护」开关放开。
+# （勾选后连守卫都打 = 托管的角色会被卫士围杀、或在练功师身上空转）
+GUARD_AVOID = ("弓箭护卫", "虎卫", "鹰卫", "刀卫", "练功师", "卫士", "恶魔弓箭手")
+# 明显的高级 BOSS：默认跳过（托管把自己送掉），勾选「无视保护」后才打。
+BOSS_NAMES = ("教主", "沃玛教主", "祖玛教主", "赤月恶魔", "触龙神")
+# 未开「无视保护」时的完整避让名单（守卫 + BOSS），保持旧语义不变。
+AVOID_NAMES = GUARD_AVOID + BOSS_NAMES
 
 MANUAL_TYPES = frozenset({
     "move", "attack", "dirAttack", "castMagic", "pickup", "useItem", "butch",
@@ -1088,7 +1120,11 @@ class AutoPilot:
     player_id: int
     preset: str = DEFAULT_PRESET
     no_butch: bool = False          # 用户独立开关：勾选后任何档位都不挖肉
-    ignore_monster_dc: bool = False # 用户独立开关：勾选后无视怪模板 dc 下限，什么怪都会打
+    ignore_monster_dc: bool = False # 用户独立开关「无视保护」（2026-12-07 改名扩义）：
+                                    # 勾选后 dc 下限、BOSS 名单与血牛+高等级都不再过滤，
+                                    # 什么怪都打；守卫/练功师仍永久豁免。
+                                    # 字段名与消息字段 ignoreDc 保持不变（兼容
+                                    # 既有 localStorage 偏好与 afk plan 存档）。
     bag_full_stop_override: int | None = None  # 满包停机覆写：None=按配置；
                                                # 离线代理固定 1（v1 回退停机）
     active: bool = True
@@ -1835,12 +1871,17 @@ class AutoPilot:
         self.set_status(f"放风筝 · 跑开拉开到 {KITE_SAFE_DIST} 格", now)
         return True
 
-    def _flee_threat(self, w, p, now: int):
+    def _flee_threat(self, w, p, now: int, cfg: dict | None = None):
         """回蓝期找要躲的怪：锁定玩家的（或刚让咱掉血的）最近一只。
 
         只看 ``Monster.target_id``（服务端 _acquire_target 每 600ms 刷新），
         避免用「HP 比上 tick 低」误判中毒/回血池结算；掉血记忆仅作兜底。
+        避让口径同 ``_name_avoided``：勾选「无视保护」后 Boss 也算威胁（连它
+        都要躲），但守卫/练功师仍忽略不计。``cfg`` 省略（测试/内部直接调）
+        = 开关关闭的原语义（按 ``AVOID_NAMES`` 全跳过）。
         """
+        if cfg is None:
+            cfg = {}
         gm = p.map
         if gm is None:
             return None
@@ -1848,7 +1889,7 @@ class AutoPilot:
         for a in gm.actors.values():
             if not isinstance(a, Monster) or not a.alive or a.master_id >= 0:
                 continue
-            if any(k in a.name for k in AVOID_NAMES):
+            if _name_avoided(cfg, a.name):
                 continue
             d = p.distance_to(a)
             if d > FLEE_TRIGGER_DIST or d >= best_d:
@@ -1966,7 +2007,7 @@ class AutoPilot:
             # 没蓝可放时不朝怪走、也不原地等死，被盯上就偷跑到射程外等回蓝。
             # 有蓝能打时仍走原逻辑（贴身强怪放风筝，其余正常输出）。
             if not _mage_can_cast(w, p):
-                threat = self._flee_threat(w, p, now)
+                threat = self._flee_threat(w, p, now, cfg)
                 if threat is not None and self._flee_step(srv, w, p, threat, now):
                     return
             if dist <= 8:
@@ -2020,9 +2061,9 @@ class AutoPilot:
         * 敌对活怪**正在锁定我**或**已贴身（≤1 格）**：一律算威胁，
           不管打不打得动——挨打本身就证明此刻不该跑去捡东西；
         * 战斗视野（cfg["sight"]）内**能打**的怪：过滤口径与
-          ``_choose_target`` 的硬条件一致（模板存在、不在 AVOID_NAMES、
-          未拉黑、dc ≤ dc_cap、非「血牛+高等级」打不动项；Bot 再排除
-          真人锁定怪）。有能打的怪就先清，清完自然恢复拾取。
+          ``_choose_target`` 的硬条件一致（模板存在、未命中 ``_name_avoided``、
+          未拉黑、dc ≤ dc_cap / 未勾「无视保护」、非「血牛+高等级」打不动项；
+          Bot 再排除真人锁定怪）。有能打的怪就先清，清完自然恢复拾取。
 
         召唤物不算威胁（宝宝贴着主人是常态，敌对玩家的宝宝也不会主动
         锁玩家）。脚下站着的掉落物仍由 ``_pickup`` 顺手捡——那不需要
@@ -2036,7 +2077,7 @@ class AutoPilot:
             if a.target_id == p.id or d <= 1:
                 return True
             t = a.template
-            if t is None or any(k in a.name for k in AVOID_NAMES):
+            if t is None or _name_avoided(cfg, a.name):
                 continue
             if self.unreachable.get(a.id, 0) > now:
                 continue
@@ -2044,7 +2085,7 @@ class AutoPilot:
                 continue
             if _dc_over(cfg, t.dc):
                 continue
-            if t.hp > max(120, p.max_hp * 5) and max(1, t.level) > p.level + 10:
+            if _too_beefy(cfg, t, p):
                 continue
             return True
         return False
@@ -2206,8 +2247,8 @@ class AutoPilot:
         return best
 
     def _choose_target(self, w, p, cfg, route, now: int):
-        # DC 容忍线由 adjust_cfg 注入 cfg；「无视怪物 DC」开关经同一个
-        # _dc_over 判定，直接调用（测试/内部）时用档位硬线兜底。
+        # DC 容忍线由 adjust_cfg 注入 cfg；「无视保护」开关经 _dc_over /
+        # _name_avoided / _too_beefy 三处判定，直接调用（测试/内部）时用档位硬线兜底。
         # 补刀锁定只在目标仍可打时成立。怪死了/走远/被拉黑/被真人抢走
         # （Bot）就立刻解锁，不然会抱着残血目标空转。
         if self.focus_id:
@@ -2262,7 +2303,7 @@ class AutoPilot:
             if self.avoid_real_targets and self._held_by_real(w, a, p):
                 continue        # Bot 决不抢真人目标锁里的怪
             t = a.template
-            if t is None or any(k in a.name for k in AVOID_NAMES):
+            if t is None or _name_avoided(cfg, a.name):
                 continue
             lv = max(1, t.level)
             # 怪物模板 level 主要用于经验惩罚，并不代表强度（1 级新手打
@@ -2270,10 +2311,10 @@ class AutoPilot:
             # 不能硬过滤——否则新手开托管会一只怪都选不到，直到熔断停机。
             # 动态 DC 线（2026-11-29）：随角色血量/防御/回血药变化，
             # 不再按等级段路线额外 +10——两套口径会互相打架。路线命中
-            # 仍保留下面的 1.5 倍选怪加权。勾选「无视怪物 DC」后这里放行。
+            # 仍保留下面的 1.5 倍选怪加权。勾选「无视保护」后这里放行。
             if _dc_over(cfg, t.dc):
                 continue
-            if t.hp > max(120, p.max_hp * 5) and lv > p.level + 10:
+            if _too_beefy(cfg, t, p):
                 continue
             d = p.distance_to(a)
             score = max(1, t.exp) / (1.0 + d * 0.8)
@@ -2313,13 +2354,13 @@ class AutoPilot:
                 continue
             if self.avoid_real_targets and self._held_by_real(w, a, p):
                 continue        # Bot 决不抢真人目标锁里的怪
-            if any(k in a.name for k in AVOID_NAMES):
+            if _name_avoided(cfg, a.name):
                 continue
             t = a.template
             # 与 _choose_target 共用同一条动态 DC 线（route 参数保留兼容）。
             if _dc_over(cfg, t.dc):
                 continue
-            if t.hp > max(120, p.max_hp * 5) and max(1, t.level) > p.level + 10:
+            if _too_beefy(cfg, t, p):
                 continue
             d = p.distance_to(a)
             if d < best_d:

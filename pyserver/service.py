@@ -634,7 +634,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         raw = msg.get("preset")
         preset = normalize_preset(raw) if raw is not None else None
         no_butch = (bool(msg.get("noButch")) if "noButch" in msg else None)
-        # 「无视怪物 DC」与档位解耦：勾选后任何怪的攻击下限都不再过滤。
+        # 「无视保护」与档位解耦（原「无视怪物 DC」，2026-12-07 改名扩义）：
+        # 勾选后怪的攻击下限、Boss 名单与血牛+高等级都不再过滤，守卫仍豁免。
+        # 消息字段 ignoreDc 与 AutoPilot.ignore_monster_dc 保持不变（兼容旧前端）。
         ignore_dc = (bool(msg.get("ignoreDc")) if "ignoreDc" in msg else None)
         cur = self.autopilot.get(p)
         if action in ("off", "stop") or (action == "toggle" and cur is not None
@@ -669,14 +671,14 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             self.autopilot.push_state(p)
             return
         if action == "option":
-            # 运行中即时切换独立开关（不挖肉 / 无视怪物 DC），不动档位。
+            # 运行中即时切换独立开关（不挖肉 / 无视保护），不动档位。
             if cur is not None:
                 if no_butch is not None:
                     cur.no_butch = bool(no_butch)
                 if ignore_dc is not None:
                     cur.ignore_monster_dc = ignore_dc
                 texts = ["不挖肉" if cur.no_butch else "挖肉",
-                         "无视怪物DC" if cur.ignore_monster_dc else "按DC选怪"]
+                         "无视保护" if cur.ignore_monster_dc else "按保护选怪"]
                 cur.set_status("已切换 · " + " · ".join(texts), now_ms(), force=True)
                 self.world.send_system(p, "[托管] 已切换为" + "、".join(texts) + "。")
             self.autopilot.push_state(p)

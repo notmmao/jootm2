@@ -2561,7 +2561,7 @@ class OfflineAgentManager:
         note = ""
         if clipped < minutes:
             note = f"（原计划 {minutes} 分钟，受余额/今日额度限制缩减）"
-        dc_note = "，无视怪物DC" if ignore_dc else ""
+        dc_note = "，无视保护" if ignore_dc else ""
         return True, (f"已设定离线修炼计划：下线后自动修炼 {clipped} 分钟"
                       f"（{PRESETS[key]['name']}档{dc_note}）{note}。"), info
 

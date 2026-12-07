@@ -399,6 +399,59 @@ def main() -> int:
                       str(c10[0]))
             p10.close()
 
+            print("\n[11] 幽灵盾14/神圣战甲15/魔法盾31/抗拒火环8/地狱雷光24 自施：落点为自己脚下")
+            p11 = mobile.new_page()
+            p11.on("pageerror", lambda e: errors.append(str(e)))
+            enter_game(p11, base, user, char, suffix="?touch=1")
+            p11.evaluate(SETUP)
+            # 基线对照（非断言，供报告引用）：旧代码对不在 SELF_MAGICS 里的
+            # 技能走 _gridFromXY(_lastMouse) —— 触屏 _lastMouse=(0,0)。
+            diag = p11.evaluate("""() => {
+                const sc = window.__sceneManager.current;
+                return {grid: sc._gridFromXY(0, 0), x: sc.self.x, y: sc.self.y};
+            }""")
+            print(f"  [基线对照] 改前落点 = {diag['grid']}，自身 = ({diag['x']},{diag['y']})")
+            t11 = p11.evaluate("""() => {
+                const sc = window.__sceneManager.current;
+                const names = [[14, '幽灵盾'], [15, '神圣战甲术'], [31, '魔法盾'],
+                               [8, '抗拒火环'], [24, '地狱雷光']];
+                const out = [];
+                for (const [mid, nm] of names) {
+                    sc.self.skills[mid] = {name: nm, level: 3, train: 0, key: 0};
+                    sc.self._action = 'stand'; sc.self._actionAt = 0;   // 每次重新空闲
+                    window.__sent = [];
+                    sc._castMagic(mid, null, true);   // 触屏技能键同款 smart 分支
+                    out.push({mid, nm, sent: window.__sent.slice()});
+                }
+                return {out, x: sc.self.x, y: sc.self.y};
+            }""")
+            for case in t11["out"]:
+                cs = casts_of(case["sent"])
+                check(f'{case["nm"]}{case["mid"]} 发出 1 个 castMagic',
+                      len(cs) == 1, str(case["sent"]))
+                if cs:
+                    check(f'{case["nm"]}{case["mid"]} 落点为自己脚下（非 (0,0) 换算格）',
+                          cs[0]["targetX"] == t11["x"] and cs[0]["targetY"] == t11["y"]
+                          and cs[0]["targetId"] == 0, str(cs[0]))
+            # 触屏点怪会留下 castTarget 锁：自施技能不得被它改落点（否则 buff
+            # 开在 3 格外，服务端只 buff 落点 3 格内玩家 → 自己吃不到）。
+            t11b = p11.evaluate("""() => {
+                const sc = window.__sceneManager.current;
+                sc.entities.set(9911, {id: 9911, type: 'monster', name: '怪9911',
+                                       x: 34, y: 34, hp: 50, maxHp: 50, dead: false});
+                sc.castTarget = 9911;
+                sc.self._action = 'stand'; sc.self._actionAt = 0;
+                window.__sent = [];
+                sc._castMagic(14, null, true);
+                return {sent: window.__sent.slice(), x: sc.self.x, y: sc.self.y};
+            }""")
+            c11b = casts_of(t11b["sent"])
+            check("有 castTarget 锁时幽灵盾仍落在自己脚下",
+                  len(c11b) == 1 and c11b[0]["targetX"] == t11b["x"]
+                  and c11b[0]["targetY"] == t11b["y"] and c11b[0]["targetId"] == 0,
+                  str(c11b))
+            p11.close()
+
             check("全程无 JS 异常", not errors, "; ".join(errors[:3]))
             browser.close()
             mobile.close(); desktop.close()

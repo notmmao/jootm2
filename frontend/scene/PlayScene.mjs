@@ -147,9 +147,12 @@ const SWORD_SKILLS = new Set([25, 26, 27]);
 const PASSIVE_MAGICS = new Set([3, 4, 7, 12]);
 
 // 自身/友方技能：不需要敌对目标怪，长按怪物菜单里不列出（ otherwise 点了也是空放）
-// 治愈术2 / 隐身18·19 / 召唤骷髅17 / 召唤神兽30 / 瞬息移动21 / 群体治愈29
+// 治愈术2 / 抗拒火环8 / 幽灵盾14 / 神圣战甲15 / 召唤骷髅17 / 隐身18·19 /
+// 瞬息移动21 / 地狱雷光24 / 群体治愈29 / 召唤神兽30 / 魔法盾31
+// （8/14/15/24/31 是 2026-12-07 补漏：它们同样是自身/自身周围生效，
+//   原先不在集合里，触屏按技能键落在鼠标 (0,0) 换算格上，超施法半径白扣蓝。）
 // 诱惑之光20 刻意不在此列——它是触屏菜单的核心用途。
-const SELF_MAGICS = new Set([2, 17, 18, 19, 21, 29, 30]);
+const SELF_MAGICS = new Set([2, 8, 14, 15, 17, 18, 19, 21, 24, 29, 30, 31]);
 
 // 移动端触屏技能键的「智能选目标」分类（用户 2026-12-03 拍板；桌面鼠标/键盘不传 smart）。
 // 只覆盖单体攻击与治愈术，其余技能（战士面向、地面/点目标、自身/群体）保持原有语义。
@@ -819,7 +822,7 @@ export class PlayScene extends Scene {
             + 'background:rgba(12,12,12,.92);border:1px solid #8a7a4a;';
         this._autoMenuEl = autoMenu;
         // 2026-12-05 用户拍板：安全/均衡/效率三档收敛为唯一的均衡档，
-        // 不再给玩家选择；下方用独立开关控制是否无视怪物 DC。
+        // 不再给玩家选择；下方用独立开关控制是否无视保护（原「无视怪物 DC」）。
         const presetRow = document.createElement('div');
         presetRow.style.cssText = `display:flex;align-items:center;gap:6px;height:${A_H}px;color:#ffe9a8;`;
         presetRow.appendChild(document.createTextNode('档位：均衡'));
@@ -843,12 +846,15 @@ export class PlayScene extends Scene {
         noButchLabel.appendChild(document.createTextNode('不挖肉'));
         autoMenu.appendChild(noButchLabel);
 
-        // 「无视怪物 DC」独立开关：勾选后选怪不再被怪物攻击下限过滤，什么怪都会打。
+        // 「无视保护」独立开关（原「无视怪物DC」，2026-12-07 用户拍板改名）：
+        // 勾选后选怪不再跳过 Boss 名单、高 DC 怪与高等级血牛，什么怪都会打；
+        // 守卫/练功师（autopilot.GUARD_AVOID）仍永久豁免，不随开关放开。
         // 与离线修炼共用同一偏好（localStorage），但各自发自己的消息。
         const ignoreDcLabel = document.createElement('label');
         ignoreDcLabel.id = 'autoPilotIgnoreDcLabel';
         ignoreDcLabel.style.cssText = noButchLabel.style.cssText;
-        ignoreDcLabel.title = '勾选后无视怪物的最小攻击(DC)，任何怪都会打；死亡风险自负';
+        ignoreDcLabel.title = '勾选后不再跳过 Boss 与高等级血牛，什么怪都会打'
+            + '（守卫/练功师仍豁免）；死亡风险自负';
         this._autoIgnoreDc = document.createElement('input');
         this._autoIgnoreDc.id = 'autoPilotIgnoreDc';
         this._autoIgnoreDc.type = 'checkbox';
@@ -856,7 +862,7 @@ export class PlayScene extends Scene {
         this._autoIgnoreDc.style.cssText = this._autoNoButch.style.cssText;
         this._autoIgnoreDc.addEventListener('change', () => this._changeIgnoreDc(this._autoIgnoreDc.checked));
         ignoreDcLabel.appendChild(this._autoIgnoreDc);
-        ignoreDcLabel.appendChild(document.createTextNode('无视怪物DC'));
+        ignoreDcLabel.appendChild(document.createTextNode('无视保护'));
         autoMenu.appendChild(ignoreDcLabel);
 
         // 「离线」入口：打开/关闭离线修炼面板（docs/OFFLINE-AFK-PROTOCOL.md）。
@@ -1151,7 +1157,7 @@ export class PlayScene extends Scene {
         let text = '';
         if (a.active) {
             text = `托管中 · ${name}档 · ${a.noButch ? '不挖肉' : '挖肉'}`
-                + ` · ${a.ignoreDc ? '无视怪DC' : '按DC选怪'}`
+                + ` · ${a.ignoreDc ? '无视保护' : '按保护选怪'}`
                 + ` · ${a.status || '搜索中'} · 手动操作自动接管`;
         } else if (a.paused) {
             text = `托管已暂停 · ${a.reason || '手动接管'} · 按 P 恢复`;
@@ -1256,12 +1262,13 @@ export class PlayScene extends Scene {
         presetRow.appendChild(minutes);
         p.appendChild(presetRow);
 
-        // 「无视怪物 DC」开关：与在线托管共用同一偏好，随 afk start 消息下发。
+        // 「无视保护」开关：与在线托管共用同一偏好，随 afk start 消息下发。
         const dcLabel = document.createElement('label');
         dcLabel.id = 'afkIgnoreDcLabel';
         dcLabel.style.cssText = `padding:4px 10px 0 10px;display:flex;align-items:center;`
             + `gap:6px;font-size:${FS}px;color:#ffe9a8;cursor:pointer;`;
-        dcLabel.title = '勾选后离线修炼无视怪物最小攻击(DC)，什么怪都会打';
+        dcLabel.title = '勾选后离线修炼不再跳过 Boss 与高等级血牛，什么怪都会打'
+            + '（守卫/练功师仍豁免）；死亡风险自负';
         const dcBox = document.createElement('input');
         dcBox.id = 'afkIgnoreDc';
         dcBox.type = 'checkbox';
@@ -1273,7 +1280,7 @@ export class PlayScene extends Scene {
             if (this._auto) this._auto.ignoreDc = dcBox.checked;
         });
         dcLabel.appendChild(dcBox);
-        dcLabel.appendChild(document.createTextNode('无视怪物DC（什么怪都打）'));
+        dcLabel.appendChild(document.createTextNode('无视保护（什么怪都打）'));
         p.appendChild(dcLabel);
 
         const btnRow = document.createElement('div');
@@ -1700,7 +1707,8 @@ export class PlayScene extends Scene {
             this.conn.send('castMagic', { magicId, targetX: this.self.dir, targetY: 0, targetId: 0 });
             return;
         }
-        // 自身/群体技能（隐身/召唤/瞬移/群疗/魔法盾）：落点用自己脚下。
+        // 自身/自身周围技能（隐身18·19/召唤17·30/瞬移21/群疗29/魔法盾31/
+        // 幽灵盾14/神圣战甲15/抗拒火环8/地狱雷光24）：落点用自己脚下。
         // 触屏从没悬停过鼠标，_lastMouse=(0,0) → _gridFromXY 会算出离角色十几格的
         // 坐标，超出服务端 8 格半径（Magic.pas:266）导致白扣蓝 + spellFail，
         // 表现就是「点了没反应」；原版这些技能本就不需要目标坐标。
@@ -1722,9 +1730,14 @@ export class PlayScene extends Scene {
         // 目标优先级：显式目标（触屏菜单点选）> 鼠标悬停 > 触屏锁定的 castTarget。
         // 触屏没有 hover，magicTarget 永远为 null；若不回退 castTarget，
         // targetId=0 → 服务端 CastTarget=nil → 诱惑之光/施毒等目标技能全部失效。
-        let t = explicitTarget || this.magicTarget;
+        // 例外：自施技能（治愈术2 除外——它可能要治别人）**不接受**任何目标接管，
+        // 落点恒为自己脚下。否则触屏点怪留下的 castTarget 锁会把幽灵盾/魔法盾的
+        // 光环开在 3 格外（handlers_combat.py:1596 只 buff 落点 3 格内的玩家），
+        // 自己吃不到 buff，表现还是「点了没反应」。
+        const selfPoint = selfCast && magicId !== 2;
+        let t = selfPoint ? null : (explicitTarget || this.magicTarget);
         if (t && GUARD_RACES.has(t.race)) t = null;   // 守卫不作法术目标
-        if ((!t || t.id === this.self.id || t.hp <= 0 || t.dead)
+        if (!selfPoint && (!t || t.id === this.self.id || t.hp <= 0 || t.dead)
                 && this.touch && this.touch.enabled && this.castTarget != null) {
             const locked = this.entities.get(this.castTarget);
             if (locked && locked.id !== this.self.id && locked.hp > 0 && !locked.dead

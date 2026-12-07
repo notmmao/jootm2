@@ -101,6 +101,47 @@ def main() -> int:
         _, boss = pick("沃玛教主", war30, cw30, 30)
         check("BOSS 仍被名单排除", boss is None)
 
+        print("\n=== 2b. 「无视保护」开关（2026-12-07 用户拍板：Boss 放开 / 守卫豁免）===")
+        # 同一只 Lv20 战士：开关开 → Boss 与血牛放行、守卫/练功师仍不选；
+        # 开关关 → 两样都不选（原语义不变）。字段名 ignore_monster_dc 不变。
+        war_on = AutoPilot(srv.autopilot, p.id, preset="balanced")
+        war_on.ignore_monster_dc = True
+        c_on = war_on.adjust_cfg(PRESETS["balanced"])
+        check("开关由 adjust_cfg 注入决策内核", c_on["ignore_monster_dc"] is True)
+        war_off = AutoPilot(srv.autopilot, p.id, preset="balanced")
+        c_off = war_off.adjust_cfg(PRESETS["balanced"])
+        check("默认关闭（原语义）", c_off["ignore_monster_dc"] is False)
+
+        b_off, boss_off = pick("沃玛教主", war_off, c_off, 20)
+        check("关闭时不选沃玛教主", boss_off is None)
+        b_on, tgt_on = pick("沃玛教主", war_on, c_on, 20)
+        check("开启后能选中沃玛教主（Boss 放开）",
+              tgt_on is not None and tgt_on.id == b_on.id,
+              f"tgt={getattr(tgt_on, 'name', None)}")
+        z_on, zuma_on = pick("祖玛教主", war_on, c_on, 20)
+        beefy = zuma_on is not None and zuma_on.id == z_on.id
+        check("开启后「血牛+高等级」也放行（祖玛教主 HP3000/Lv60 vs Lv20 角色）",
+              beefy, f"tgt={getattr(zuma_on, 'name', None)}")
+        z_off, zuma_off = pick("祖玛教主", war_off, c_off, 20)
+        check("关闭时祖玛教主被跳过", zuma_off is None)
+
+        g_off, guard_off = pick("弓箭护卫", war_off, c_off, 20)
+        check("关闭时不选弓箭护卫", guard_off is None)
+        g_on, guard_on = pick("弓箭护卫", war_on, c_on, 20)
+        check("开启后仍不选弓箭护卫（守卫永久豁免）", guard_on is None)
+        tr_on, train_on = pick("练功师", war_on, c_on, 20)
+        check("开启后仍不选练功师（永久豁免）", train_on is None)
+        # 兜底索敌 / 威胁判定同口径
+        b2 = spawn(srv, p, 4, 0, hp=200, name="沃玛教主")
+        near_on = war_on._nearest_monster(w, p, c_on, now_ms(), route_for(20))
+        check("开启后兜底索敌也能选 Boss",
+              near_on is not None and near_on.id == b2.id,
+              f"tgt={getattr(near_on, 'name', None)}")
+        check("开启后威胁判定算 Boss（不再白放过）",
+              war_on._nearby_threat(w, p, c_on, now_ms()))
+        check("关闭时威胁判定不算 Boss",
+              not war_off._nearby_threat(w, p, c_off, now_ms()))
+
         print("\n=== 3. 档位与配置覆盖 ===")
         setup(20, 1)                 # 统一回 Lv20 法师，档位横向可比
         mage_s = AutoPilot(srv.autopilot, p.id, preset="safe")

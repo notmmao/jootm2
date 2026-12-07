@@ -192,6 +192,21 @@ def main() -> int:
                            lambda m: m.get("preset") == "balanced")
         check("旧安全档归一为均衡档", st is not None)
 
+        print("\n=== 3b. 「无视保护」运行中切换（原「无视怪物 DC」改名扩义）===")
+        st = send_and_wait(ws, {"type": "autopilot", "action": "option",
+                                "ignoreDc": True},
+                           lambda m: m.get("ignoreDc") is True)
+        check("option ignoreDc=true 生效（字段名未改，兼容旧前端）", st is not None,
+              f"status={st.get('status') if st else None}")
+        check("状态文案切到「无视保护」", st is not None
+              and "无视保护" in str(st.get("status")), str(st.get("status") if st else None))
+        check("REST 同步可见 ignoreDc", api("/api/autopilot")["pilots"][0]["ignoreDc"] is True)
+        st = send_and_wait(ws, {"type": "autopilot", "action": "option",
+                                "ignoreDc": False},
+                           lambda m: m.get("ignoreDc") is False)
+        check("取消后文案回到「按保护选怪」", st is not None
+              and "按保护选怪" in str(st.get("status")), str(st.get("status") if st else None))
+
         print("\n=== 4. 关闭 / 断线即停 / 重登不恢复 ===")
         st = send_and_wait(ws, {"type": "autopilot", "action": "off"},
                            lambda m: not m.get("active"))

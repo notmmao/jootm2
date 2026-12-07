@@ -95,7 +95,9 @@ def main() -> int:
     stub.id = 777
     stub.x, stub.y = 52, 51
     stub.distance_to = lambda o: max(abs(stub.x - o.x), abs(stub.y - o.y))
-    threat = AutoPilot._flee_threat(pilot, w, stub, 1_000)
+    # 签名 (w, p, now, cfg)：cfg 显式传 {} = 「无视保护」开关关闭的原语义
+    # （守卫 + BOSS 全跳过）；开关打开后 Boss 也算威胁，见 test_autopilot_dc 2b。
+    threat = AutoPilot._flee_threat(pilot, w, stub, 1_000, {})
     check("锁定我的怪被识别为威胁", threat is p if hasattr(threat, "id") else threat is not None,
           f"threat={getattr(threat, 'name', threat)}")
     p.target_id = -1
