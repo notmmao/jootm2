@@ -347,6 +347,15 @@ class CombatHandlers:
                 return
             self.world.kill_monster(m, now, p)
             self._grant_exp(p, m)
+            # 托管/离线击杀计数（用户 2026-12-07）：改挂击杀事件。旧口径
+            # 「攻击动作返回后经验立即增加」对延迟结算的魔法恒失明——弹道
+            # ~600ms 后才在 _tick_pending_player_magic 落地发经验，施法返回
+            # 瞬间经验必未变，法师号 kills 恒 0（线上日志「毛」480 分钟
+            # 0 击杀却 +34.5 万经验）。近战/道士符/法师远程在此统一计数。
+            for _mgr in (getattr(self, "afk", None), getattr(self, "autopilot", None)):
+                _pilot = _mgr.get(p) if _mgr is not None else None
+                if _pilot is not None:
+                    _pilot.kills += 1
 
     # ---- 消息入口：普通攻击 --------------------------------------------
 

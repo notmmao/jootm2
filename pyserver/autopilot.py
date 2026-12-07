@@ -786,8 +786,12 @@ class MaintenanceFlow:
                 if t.stdMode == 40 or is_dig_junk(t):
                     cand, cand_t, reason = it, t, "肉" if t.stdMode == 40 else f"挖产物({t.name})"
                     break
-                if (t.stdMode not in (0, 3, 25, 4, 41)     # 技能书(4)/命运之书(41)绝不自动卖
-                        and t.price <= SUPPLY_SELL_MAX_PRICE):
+                from .afk import book_in_shop_goods
+                if ((t.stdMode == 4 and book_in_shop_goods(w, t))
+                        or (t.stdMode not in (0, 3, 25, 4, 41)
+                            and t.price <= SUPPLY_SELL_MAX_PRICE)):
+                    # 技能书(4)：商店出售（goods 清单）的自动卖（用户
+                    # 2026-12-07）；非商店书与命运之书(41) 绝不自动卖
                     cand, cand_t, reason = it, t, getattr(t, "name", t.stdMode)
                     break
         if cand is not None:
@@ -1735,7 +1739,6 @@ class AutoPilot:
         if self._step_busy(now):
             self.set_status(f"火符 · {target.name}", now)
             return True                  # 上一步没落地：保持远程意图，下一拍再放
-        exp_before = p.exp
         srv._cast_magic(p.session, {"type": "castMagic", "magicId": 13,
                                     "targetId": target.id,
                                     "targetX": target.x, "targetY": target.y})
@@ -1743,10 +1746,6 @@ class AutoPilot:
         self.last_cast_at = now
         self.last_cast_beat = max(t.delay, int(SPELL_INPUT_BASE_MS + t.delay / 10))
         self.set_status(f"火符 · {target.name}", now)
-        if p.exp != exp_before:
-            self.kills += 1
-            self.last_exp = p.exp
-            self.last_progress_at = now
         return True
 
     def _mage_fire(self, srv, w, p, target, now: int) -> bool:
@@ -1786,7 +1785,6 @@ class AutoPilot:
             if self._step_busy(now):
                 self.set_status(f"{t.name} · {target.name}", now)
                 return True             # 上一步没落地：保持站位意图，下一拍再放
-            exp_before = p.exp
             srv._cast_magic(p.session, {"type": "castMagic",
                                         "magicId": magic_id, "targetId": target.id,
                                         "targetX": target.x, "targetY": target.y})
@@ -1794,10 +1792,6 @@ class AutoPilot:
             self.last_cast_at = now
             self.last_cast_beat = max(t.delay, int(SPELL_INPUT_BASE_MS + t.delay / 10))
             self.set_status(f"{t.name} · {target.name}", now)
-            if p.exp != exp_before:
-                self.kills += 1
-                self.last_exp = p.exp
-                self.last_progress_at = now
             return True
         return False
 
@@ -2038,13 +2032,8 @@ class AutoPilot:
                 self.set_status(f"打怪中 · {target.name}", now)   # 上一步还没落地
             elif now - self.last_attack_at >= attack_interval_ms(p.level):
                 self.last_attack_at = now
-                exp_before = p.exp
                 srv._attack(p.session, {"type": "attack", "targetId": target.id})
                 self.set_status(f"打怪中 · {target.name}", now)
-                if p.exp != exp_before:
-                    self.kills += 1
-                    self.last_exp = p.exp
-                    self.last_progress_at = now
             elif now - self.last_attack_at < 200:
                 self.set_status(f"打怪中 · {target.name}", now)
         else:

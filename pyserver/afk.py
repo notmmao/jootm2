@@ -88,6 +88,25 @@ def is_dig_junk(t) -> bool:
     """该模板是否「挖出来就能卖的垃圾」（StdMode 42 且非任务收集品）。"""
     return t.stdMode == 42 and not str(t.name or "").startswith(
         DIG_JUNK_QUEST_PREFIXES)
+
+
+def book_in_shop_goods(w, t) -> bool:
+    """技能书是否出现在任一商人的补货清单里（=商店出售，卖掉可随时买回）。
+
+    用户 2026-12-07：商店出售的技能书清包时自动出售。判据必须用 goods
+    补货清单，不能用 ``_sell_price>0``——书店脚本按 +4 分类**收购**一切
+    技能书（原版 GetItemPrice 第二层，探针实测），爆出的稀有书也会被半价
+    收走，超出授权范围。结果按 world 实例缓存（NPC 表加载后不变）。
+    """
+    idx = getattr(w, "_shop_goods_idx", None)
+    if idx is None:
+        idx = set()
+        for npcs in getattr(w, "npcs_by_map", {}).values():
+            for npc in npcs:
+                for row in w.goods(npc):
+                    idx.add(int(row.get("index", 0)))
+        w._shop_goods_idx = idx
+    return int(t.index) in idx
 # 卖货时只找这么近的商人：1000×800 大图上某些杂物只有几十格外的 NPC 收，
 # 为几十金币跑 200 格纯属浪费挂机时间（实测补给占时 74%）。太远就不卖，
 # 满包靠 bagFullStop=0 继续打怪不拾取，经验照赚。
@@ -1200,7 +1219,8 @@ class OfflinePilot(AutoPilot):
         # _defend_blocker 会盯住一只打不死的怪每 tick return，实测卡死 20 分钟。
         if (self.supply_state in (SUPPLY_GOTO_TOWN, SUPPLY_GOTO_ANCHOR)
                 and self.supply_leg_try > 0
-                and (now - self.supply_defend_since) < 15_000
+                and (not self.supply_defend_since
+                     or now - self.supply_defend_since < 15_000)
                 and self._defend_blocker(srv, w, p, now)):
             if not self.supply_defend_since:
                 self.supply_defend_since = now
@@ -1248,11 +1268,14 @@ class OfflinePilot(AutoPilot):
         if p.map is None:
             return False
         blocker, best_d = None, 9
+        # 远程职业（法师/道士）可清 2 格走廊怪（2026-12-07 D411 复盘：矿区
+        # 走廊堵路怪常在 2 格外，1 格判据清不到，4 拍弃段）；近战仍只清贴身。
+        max_pick = 2 if p.job in (1, 2) else 1
         for a in w.nearby(p.map, p.x, p.y, 2):
             if not isinstance(a, Monster) or not a.alive or a.master_id >= 0:
                 continue
             d = p.distance_to(a)
-            if (d <= 1 or a.target_id == p.id) and d < best_d:
+            if (d <= max_pick or a.target_id == p.id) and d < best_d:
                 blocker, best_d = a, d
         if blocker is None:
             return False
@@ -1264,13 +1287,8 @@ class OfflinePilot(AutoPilot):
             return True
         if best_d <= 1 and now - self.last_attack_at >= attack_interval_ms(p.level):
             self.last_attack_at = now
-            exp_before = p.exp
             srv._attack(p.session, {"type": "attack", "targetId": blocker.id})
             self.set_status(f"补给 · 清理挡路 {blocker.name}", now)
-            if p.exp != exp_before:
-                self.kills += 1
-                self.last_exp = p.exp
-                self.last_progress_at = now
             return True
         return False
 
@@ -1437,10 +1455,12 @@ class OfflinePilot(AutoPilot):
             if mi in self.supply_unsellable:
                 continue
             if t.stdMode == 40 or is_dig_junk(t) or (
+                    t.stdMode == 4 and book_in_shop_goods(w, t)) or (
                     t.stdMode not in (0, 3, 25, 4, 41)
                     and (in_town or t.price <= SUPPLY_SELL_MAX_PRICE)):
-                # 技能书(4)/命运之书(41) 绝不自动卖（用户 2026-11-29）：书是
-                # learn-once 的养成资产，卖掉不可逆；要清包请手动存仓库。
+                # 技能书(4)：用户 2026-12-07 改口径——商店出售（goods 补货
+                # 清单里有的）技能书自动出售；非商店书与命运之书(41) 仍绝不
+                # 自动卖（用户 2026-11-29），留在包里不卖不丢。
                 cand, cand_t = it, t
                 break
         if cand is None and SUPPLY_SELL_FOR_ROOM \
@@ -1454,8 +1474,10 @@ class OfflinePilot(AutoPilot):
             best, best_t, best_p = None, None, 1 << 60
             for it in p.bag:
                 t = w.item_templates.get(int(it.get("index", 0)))
-                if t is None or t.stdMode in (0, 3, 25, 4, 41):
-                    continue          # 药品/卷轴/符/技能书不能卖（补给物资/养成资产）
+                if t is None or t.stdMode in (0, 3, 25, 41):
+                    continue          # 药品/卷轴/符/命运之书不卖
+                if t.stdMode == 4 and not book_in_shop_goods(w, t):
+                    continue          # 非商店出售的技能书不卖不丢（用户 2026-12-07）
                 mi = int(it.get("makeIndex", 0))
                 if mi in self.supply_unsellable:
                     continue
