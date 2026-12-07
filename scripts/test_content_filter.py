@@ -119,7 +119,7 @@ def main():
     check("0版怪不在名单内不动", out["僵尸10"] == hot and "僵尸10" not in changed)
     check("名单外高爆表不被算法误伤", out["未知高爆怪"] == hot and "未知高爆怪" not in changed)
 
-    # wiki 生成器（gen_website.py）必须复用同一策略：默认剥离，--no-policy 回全集
+    # wiki 生成器（wiki/gen_website.py）必须复用同一策略：默认剥离，--no-policy 回全集
     from dataclasses import replace
     sys.path.insert(0, str(ROOT / "scripts"))
     import gen_website as G

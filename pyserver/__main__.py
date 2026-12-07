@@ -69,7 +69,7 @@ async def amain(args: argparse.Namespace) -> int:
     await server.start()
     print(f"[main] jootm2 (python) started on port {cfg.port}")
     print(f"[main]   client   : http://localhost:{cfg.port}/")
-    site_hint = "" if cfg.website_root.is_dir() else "  (未生成：先跑 python scripts/gen_website.py)"
+    site_hint = "" if cfg.website_root.is_dir() else "  (未生成：先跑 python wiki/gen_website.py)"
     print(f"[main]   website  : http://localhost:{cfg.port}{cfg.website_prefix}/{site_hint}")
     print(f"[main]   ws       : ws://localhost:{cfg.port}/ws")
     print(f"[main]   migration: {len(MIGRATED_TYPES)}/{len(ALL_TYPES)} message types ported")

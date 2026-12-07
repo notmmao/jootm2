@@ -262,8 +262,8 @@ def cmd_use(name: str, db_arg: str | None) -> None:
     print(f"[use] 生效树 {pairs['gamedata.root']} + 数据库 {pairs['db.file']}，重启 pyserver 换世界")
     site = ROOT / pairs["website.root"]
     if not site.is_dir():
-        cmd = ("python scripts/gen_website.py" if name == "main" else
-               f"python scripts/gen_website.py --tree {name} --out {pairs['website.root']}")
+        cmd = ("python wiki/gen_website.py" if name == "main" else
+               f"python wiki/gen_website.py --tree {name} --out {pairs['website.root']}")
         print(f"[use] 静态站 {pairs['website.root']} 尚未生成：{cmd}")
     else:
         print(f"[use] 静态站 {pairs['website.root']}（/site，随世界同切）")

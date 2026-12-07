@@ -29,11 +29,29 @@
 - 刷怪点 = `MonGen.txt`，图标规则与客户端 `actorData.mjs` 一致（`getMonImgLib` / `getMonOffset` / 站姿 dir=4），带 1px 黑色描边保证浅色地面上可见。
 
 ## 产物与结构
-- `scripts/gen_website.py`：主流程（`--tree` 裸树名或路径、`--out`、`--skip-existing-maps`、`--no-policy`、`--open`）；默认读生效指针。
-- `scripts/website_assets.py`：CSS / 搜索 JS / 导航 / 页面壳（改样式只动这里）。
-- `scripts/render_maps.py`：大地图 1px/格（even-sample 背景 + mid/fr/area 全分辨率 + 颜色查找表）与小图真实合成（阈值 `SMALL_TILES = 4000`）；怪物图标函数保留但 wiki 生成时传空 spawns（标注走 HTML 覆盖层）。
-- `scripts/wil_extract.py`：WIL/WIX 帧解码（8 位索引色 + 共享调色板 / RGB565），零第三方依赖。
-- 输出：纯静态 HTML + `assets/`（style.css、app.js、icons/、maps/），`file://` 也能直接看。
+> 2026-12-07 起生成器本体从 `scripts/` 迁到 `wiki/` 并分层；`scripts/` 保留同名薄转发入口
+> （`gen_website.py` / `website_assets.py` / `compress_website.py` / `rebuild_wiki.py`），
+> 历史调用方（`switch_data.py`、`test_content_filter.py`、`publish_wiki.sh`）无需改动即可继续工作。
+
+- `wiki/gen_website.py`：**只做 CLI 编排**（`--tree` 裸树名或路径、`--out`、`--skip-existing-maps`、`--no-policy`、`--open`）；默认读生效指针。
+- `wiki/data/`：**纯数据表，零渲染逻辑** —— `formulas.py`（`FORMULA_GROUPS`/`FSTATE`）、`skill_formulas.py`、`mapinfo_flags.py`、`summons.py`、`jobs.py`、`items.py`。改数值/文案只动这里。
+- `wiki/core/`：`data.py`（装载 + content_policy 剥离 + 派生索引）、`render.py`（HTML 片段构造器）、`icons.py`（WIL 图标 + 地图底图）、`maps.py`（标注覆盖层：环形展开 / 守卫过滤 / MapInfo 标志 chip）。
+- `wiki/pages/`：每个模块一组页面 —— `index` / `items` / `skills` / `monsters` / `maps` / `npcs` / `dist` / `drops` / `summons`，另有 `jobs.py`（三职业基础数据）与 `formulas.py`（公式总览）两个首页区块。
+- `wiki/assets.py`：CSS / 搜索 JS / 导航 / 页面壳（改样式只动这里）；`page()` 额外发 llms.txt 规定的 `rel="alternate"` / `rel="describedby"`。
+- `wiki/llms.py`：llms.txt 接入（见下节）。
+- `wiki/compress_website.py` / `wiki/rebuild_wiki.py`：无损调色板压缩 / 一键重建（gen → compress → 可选发布）。
+- `wiki/static/`：手工维护页（`weapon-upgrade.html`），生成时原样复制进站点。
+- `scripts/render_maps.py`：**留在 `scripts/`**（地图渲染还被 wiki 之外的工具依赖，`wiki/` 通过 `sys.path` 跨目录引用）—— 大地图 1px/格（even-sample 背景 + mid/fr/area 全分辨率 + 颜色查找表）与小图真实合成（阈值 `SMALL_TILES = 4000`）；怪物图标函数保留但 wiki 生成时传空 spawns（标注走 HTML 覆盖层）。
+- `scripts/wil_extract.py`：**留在 `scripts/`** —— WIL/WIX 帧解码（8 位索引色 + 共享调色板 / RGB565），零第三方依赖。
+- 输出：纯静态 HTML + `assets/`（style.css、app.js、icons/、maps/）+ `llms.txt` / `*.md`，`file://` 也能直接看。
+
+## llms.txt 接入（2026-12-07，llmstxt.org v2.1）
+- 全部由 `wiki/llms.py` 从数据树生成，不手写：
+  - 根 `llms.txt`：H1 + blockquote 摘要 + `Base URL: https://list.notmmao.com/mir2-wiki/` + 使用说明 + 「核心页面」/「分区索引」两个 H2 文件列表（精选导览，不替代 sitemap）。
+  - 分区 `maps/llms.txt` / `mon/llms.txt` / `npc/llms.txt`：列出各自目录下**全部**明细页的 `.md`；省略 `Base URL`，相对链接按文件自身 URL 解析，因此同一份产物挂在阿里云 `/site` 下也能正确解析。
+  - `.md` 版本：9 个聚合页（`index/items/skills/monsters/maps/npcs/dist/drops/summons`）+ 全部明细页（每图 / 每怪 / 每 NPC），与 HTML 同 URL 仅扩展名不同。当前树共 745 个文件、约 1.4MB。
+- HTML head 双向声明：每个页面发 `rel="alternate" type="text/markdown"`（指向本页 `.md`）与 `rel="describedby"`（指向覆盖它的 llms.txt —— 明细页指向所在分区文件）；手工页 `weapon-upgrade.html` 只有 `describedby`。
+- **发布必须带 `--include`**：`list2-publish` 的 `publish.py` 按后缀排除 `.md`/`.txt`，`wiki/rebuild_wiki.py::include_args()` 按产物目录实际内容生成 include 列表（根 `llms.txt` + 根级 `*.md` + `maps`/`mon`/`npc` 三个目录整体纳入），不改动用户级 skill。`scripts/publish_wiki.sh --fast` 走同款逻辑。
 
 ## 服务端挂载（`/site`）
 - **当前访问方式（2026-11-17）：302 跳转到 list2**。`website.redirect`（默认 `https://list.notmmao.com/mir2-wiki/`）非空时，`/site` 前缀请求 302 到该地址，路径与 query 原样透传（含中文路径 URL 编码），跳转响应 `no-cache` 不缓存。站点本身已发布到 Vercel CDN（见「部署与同步」）。用 **302 而非 301** 是因用户在观察期，随时可把 `website.redirect` 设空回退到本地。
@@ -70,9 +88,14 @@
 5. `/site` 挂载：`test_pyserver.py` 99 PASS；301、404、`..` 穿越、Range/HEAD 实测通过。
 6. 性能：见上节压测数据；全量生成约 3 分钟。
 
-- 公式总览（2026-11-30）：首页新增「游戏公式总览」，8 个折叠分类共 71 条公式 + 33 条技能系数速查，全部由 `gen_website.py` 内的 `FORMULA_GROUPS` / `SKILL_FORMULA` 数据表渲染（技能系数直接读 Magic.csv），不手改 HTML。每条带「本服状态」徽章：原版一致 / 本服差异 / 本服配置 / 服务端未实现。覆盖掷点舍入、物理攻击与命中、法术与状态、成长经验修炼、掉落经济强化（含原版武器祈炼公式）、恢复与 PK、刷怪地图。权威依据为火炬 Delphi 源码，本服差异（线性 HP/MP、魔法盾 15×(lv+1)%、圣言 55、PK 15 秒/点、周末节日取 max）明确标注。武器升级 3 条公式（材料折算 / 成功率 / 首次命中鉴定）于 2026-11-30 由「服务端未实现」改为「原版一致」，服务端实现见 `pyserver/weapon_upgrade.py`。
+- 公式总览（2026-11-30）：首页新增「游戏公式总览」，8 个折叠分类共 71 条公式 + 33 条技能系数速查，全部由 `gen_website.py` 内的 `FORMULA_GROUPS` / `SKILL_FORMULA` 数据表渲染（技能系数直接读 Magic.csv），不手改 HTML。每条带「本服状态」徽章：原版一致 / 本服差异 / 本服配置 / 服务端未实现。覆盖掷点舍入、物理攻击与命中、法术与状态、成长经验修炼、掉落经济强化（含原版武器祈炼公式）、恢复与 PK、刷怪地图。权威依据为火炬 Delphi 源码，本服差异（魔法盾 15×(lv+1)%、圣言 55、PK 15 秒/点、周末节日取 max）明确标注。**HP/MP/攻魔道原为「本服差异」，2026-12-07 修正为「原版一致」**：`809511a` 已把 `world.level_max_hp/max_mp/level_dc` 对齐原版曲线（运行时 `world.py:974/975/790`），`db.py` 的线性式仅供存量角色迁移回填、不是运行时公式。武器升级 3 条公式（材料折算 / 成功率 / 首次命中鉴定）于 2026-11-30 由「服务端未实现」改为「原版一致」，服务端实现见 `pyserver/weapon_upgrade.py`。
 
 - MapInfo 地图标志规格（2026-12-04）：`_load_maps()` 解析 `[图号 标题]` 行 `]` 后的标志段（与 pyserver `gamedata.parse_map_info` 同口径）。maps.html 三处落地：列表新增「标志」列（base token chips，悬停出释义）；tab 栏追加按标志过滤（行 `data-cat` 变多 token 空格列表，app.js 过滤改「整串相等 ∥ token 包含」——整串分支保住 NPC 页含空格类目「固定 NPC」，标志计数只统计已显示图）；底部「MapInfo 地图标志」规格表（`gen_website.py::MAPINFO_FLAGS` 数据表，公式总览同模式：火炬蓝本行号 + 本树登记统计 + 本服状态徽章）。列表只列有 `.map` 的图（缺 .map 不显示、徽标移除；详情页仍生成，出入口链接可达）。地图详情页同样渲染标志 chips。原版证据正文在 `GAME.md` §7，不复制进本文。
+
+## 首页排版修正（2026-12-07）
+- 技能系数速查表：原 `.fgrp td:nth-child(3){min-width:290px}` 误命中 9 列技能表的第 3 列（职业），撑到 290px。改为只对 4 列公式表生效（`.ftable`），技能表独立 `.skilltable`：技能名列 96px 不换行、职业列 48px 居中、效果式列 300px+ 允许换行。实测各列 37/96/48/127/122/105/119/108/354，无横向溢出。
+- 快速检索列表：原先内联 `style="padding:0"` 覆盖了已有 `#gresults` 规则（边框/滚动/内边距）导致贴边；去掉内联并把 `list-style:none` 并入既有规则，实测 `padding:6px 16px`。
+- 本服 HP/MP 文案同步对齐事实（见上条）。
 
 ## 已知边界（不要当 bug 重复排查）
 - MapInfo 登记 445 张，其中 71 张数据包内没有 `.map`（如 8000 系列、T000x）→ 站点标「缺 .map」；这是数据缺文件，不是引用错误。

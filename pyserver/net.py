@@ -639,7 +639,7 @@ class Server:
                     # 跳转本身不缓存，日后改地址/回退能立即生效
                     "Cache-Control": "no-cache",
                 }, head_only=req.method == "HEAD")
-            # 数据库静态站点（scripts/gen_website.py 生成到 data/website）
+            # 数据库静态站点（wiki/gen_website.py 生成到 data/website）
             if req.path == self.config.website_prefix:
                 # 页面里的链接都是相对路径；补斜杠，否则 base 变成站点根
                 return Response(301, {"Location": self.config.website_prefix + "/",
