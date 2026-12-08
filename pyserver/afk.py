@@ -182,15 +182,33 @@ SUPPLY_JUNK_MAX_PRICE = 100
 # 旧口径只清「战士蓝药 / 法道 4 瓶以上红药」，战士整包红药、法师整包蓝药
 # 永远不清——满包时宁可停拾取也不动药，装备掉在地上捡不了。现在各类药
 # 超出保留线就清（弱药先出手），卖不掉（商人拒收/无商人）则满包时丢弃。
-#   战士：红=主消耗品留 20（背包 46 的近半，靠红吃饭）；蓝不耗 → 0（全清）。
+#   战士：红=主消耗品留 20（背包 46 的近半，靠红吃饭）；蓝不耗 → 0（全清），
+#         但会了半月(25)/烈火(26) 后挥刀耗蓝 → 保留线提到 6（见
+#         player_potion_keep，用户 2026-12-08）。
 #   法师：蓝=输出命脉留 18；红=保命底牌 6（多一个都占格）。
 #   道士：治愈术续航，红蓝各留 10 对半。
 POTION_KEEP = {0: (20, 0), 1: (6, 18), 2: (10, 10)}   # job → (红, 蓝)
+# 战士会半月(25)/烈火(26) 后挥刀/蓄力耗蓝（每刀 3 蓝 = Magic.csv defSpell=3，
+# 客户端预检 MP≥3 与之一致），蓝药不再全清、保留 6 瓶（用户 2026-12-08）。
+WARRIOR_MP_SKILL_KEEP = 6
 
 
 def potion_keep(job: int) -> tuple[int, int]:
     """该职业的红/蓝药保留线上限（超出即为可清的过剩药）。"""
     return POTION_KEEP.get(job, POTION_KEEP[0])
+
+
+def player_potion_keep(p) -> tuple[int, int]:
+    """按玩家技能修正的保留线：战士会半月/烈火 → 蓝药保留线提到 6。
+
+    清包（excess_potion_cands）、补给触发（_supply_check_trigger）、
+    补给买药（_supply_buy）三条链路统一走这里，口径一致——不会出现
+    「一边按 6 保留、一边按 0 清光」的分裂。其余职业与基准表相同。
+    """
+    hp_keep, mp_keep = potion_keep(p.job)
+    if p.job == 0 and (25 in p.skills or 26 in p.skills):
+        mp_keep = max(mp_keep, WARRIOR_MP_SKILL_KEEP)
+    return hp_keep, mp_keep
 
 
 def is_dual_potion(t) -> bool:
@@ -243,7 +261,7 @@ def excess_potion_cands(w, p) -> list:
     ``have - keep`` 就是**纯红/纯蓝**该出手的瓶数；双回药本身不进池
     （用户 2026-11-29：太阳水/强效太阳水不许清，一瓶顶两瓶用）。
     """
-    hp_keep, mp_keep = potion_keep(p.job)
+    hp_keep, mp_keep = player_potion_keep(p)
     hp_have, mp_have = count_potions(w, p)
     hp_pool, mp_pool = [], []      # (回复量小=先出手, item, tpl)
     for it in p.bag:
@@ -976,7 +994,7 @@ class OfflinePilot(AutoPilot):
                 self.set_status(f"长途赶路 · 熔断顺延 "
                                 f"{self.travel_grace}/{grace_max}", now, force=True)
                 return False
-            rest_max = max(0, int(getattr(cfg, "afk_stall_relogin_max", 3)))
+            rest_max = max(0, int(getattr(cfg, "afk_stall_relogin_max", 10)))
             if self.remaining > 1 and self.rest_count < rest_max:
                 self.manager._begin_rest(self, p, now)
                 return True
@@ -1012,14 +1030,16 @@ class OfflinePilot(AutoPilot):
             # 法/道任一类见底都算（蓝是输出、红是保命）；战士只看红。
             # 触发线 = min(时长目标, keep) // 2：买货封顶就是 min(est,keep)，
             # 触发线必须不高于它，否则短会话（est<keep）补满仍触发 → 死循环。
-            hp_keep, mp_keep = potion_keep(p.job)
+            hp_keep, mp_keep = player_potion_keep(p)
             est = self._supply_potion_target()
             hp_trig = max(2, min(est, hp_keep) // 2)
             mp_trig = max(2, min(est, mp_keep) // 2)
             if p.job in (1, 2):
                 if hp == 0 or mp == 0 or hp < hp_trig or (mp_keep and mp < mp_trig):
                     why = "药水不足"
-            elif hp < hp_trig:
+            elif hp < hp_trig or (p.job == 0 and mp_keep and mp < mp_trig):
+                # 战士：没学半月/烈火时 mp_keep=0 只看红；学了则蓝也监控
+                # （用户 2026-12-08：挥刀耗蓝，断蓝就退化普攻）。
                 why = "药水不足"
         if not why:
             # 身上的武器/衣服磨到阈值以下也该补给一次（否则只有「背包满/药尽」
@@ -1386,9 +1406,10 @@ class OfflinePilot(AutoPilot):
         """过剩药水清理（用户 2026-11-27 设立，2026-11-29 扩到三职业全类）：
         挑一件超出 ``POTION_KEEP`` 保留线的药水去卖，返回 (item, tpl) 或 None。
 
-        * **战士**（job 0）：蓝药保留线 0 → 全卖（不耗蓝）；红药留 20，
-          打怪爆多了也照样清——旧口径红药完全不动，战士捡一堆小蓝+爆的
-          红照样满包捡不了装备。
+        * **战士**（job 0）：红药留 20，打怪爆多了也照样清——旧口径红药
+          完全不动，战士捡一堆小蓝+爆的红照样满包捡不了装备。蓝药保留线
+          0 → 全卖（不耗蓝）；会了半月/烈火后提到 6（player_potion_keep，
+          用户 2026-12-08）。
         * **法师**（job 1）：红药超 6 瓶、蓝药超 18 瓶的部分逐瓶卖。
         * **道士**（job 2）：红蓝各超 10 瓶的部分卖。
 
@@ -1415,7 +1436,8 @@ class OfflinePilot(AutoPilot):
 
         药(StdMode 0) 的处置走过剩药水清理（用户 2026-11-27 设立，
         2026-11-29 扩到三职业）：各类药超出 ``POTION_KEEP`` 保留线的部分
-        逐瓶卖（弱药先出手），keep 线内保住——战士蓝 keep=0 等于全卖。
+        逐瓶卖（弱药先出手），keep 线内保住——战士蓝 keep=0（没学半月/烈火）
+        等于全卖，学了则 keep=6（用户 2026-12-08）。
         卷轴(3)/符(25) 是补给物资，**只有回城卷例外**（用户 2026-11-29）：
         超过 ``TOWN_SCROLL_KEEP``（4 张）的多余回城卷照卖，4 张及以内一张
         不动。这与「不足 2 张才补买」的 ``_supply_buy_town_scroll`` 是两条
@@ -2072,8 +2094,9 @@ class OfflinePilot(AutoPilot):
 
         各类药的**买入封顶 = min(按时长粗估的目标, 该职业保留线)**——保留线
         同时是卖货下限与买货上限，进城一趟不会先卖后买亏差价。战士蓝药
-        keep=0 → 永不回购；法/道红药只补到保命线（6/10），蓝是主消耗补到
-        时长目标与 keep 的较小值。
+        keep=0（没学半月/烈火）→ 永不回购，学了则保留 6（用户 2026-12-08）；
+        法/道红药只补到保命线（6/10），蓝是主消耗补到时长目标与 keep 的
+        较小值。
 
         金币不够一瓶 → 熔断计失败。
 
@@ -2084,7 +2107,7 @@ class OfflinePilot(AutoPilot):
             return
         if self._supply_buy_amulet(srv, w, p, now):
             return
-        hp_keep, mp_keep = potion_keep(p.job)
+        hp_keep, mp_keep = player_potion_keep(p)
         want_mp = mp_keep > 0
         loose = self._supply_potion_offers(srv, w, p, want_mp)
         packs = self._supply_pack_offers(srv, w, p, want_mp)
@@ -2767,7 +2790,7 @@ class OfflineAgentManager:
         不改动全服刷怪表，只让卡在空图的那一个角色等刷新。
         """
         cfg = self.service.config
-        minutes = max(1, int(getattr(cfg, "afk_stall_relogin_minutes", 10)))
+        minutes = max(1, int(getattr(cfg, "afk_stall_relogin_minutes", 15)))
         pilot.rest_count += 1
         pilot.rest_until = now + minutes * 60_000
         pilot.rest_name = p.name
@@ -2834,8 +2857,8 @@ class OfflineAgentManager:
         if watches:
             self._watchers[p.id] = watches
         pilot.set_status("刷新等待结束 · 重新上线继续修炼", now, force=True)
-        # 本次 tick 的分钟账期从重登时刻重新起算：休整的 10 分钟不该一回来
-        # 就被立刻扣掉（_last_charge_at 在休息期间必然已过期）。
+        # 本次 tick 的分钟账期从重登时刻重新起算：休整期间的那些分钟不该
+        # 一回来就被立刻扣掉（_last_charge_at 在休息期间必然已过期）。
         self._last_charge_at = now
         self._log_event(pilot, p, "rest_end", count=pilot.rest_count,
                         map=p.map.name if p.map else "", x=p.x, y=p.y,

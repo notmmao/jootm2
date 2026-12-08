@@ -160,8 +160,8 @@ class ServerConfig:
     # 角色离场后地图会整图重刷；这 10 分钟不扣修炼时长。
     afk_stall_relogin_enabled: int = 1
     afk_stall_ms: int = 180_000        # 零进展判定时长（与在线托管 STUCK_MS 同默认）
-    afk_stall_relogin_minutes: int = 10
-    afk_stall_relogin_max: int = 3      # 单轮最多自动休息几次，防空图无限循环
+    afk_stall_relogin_minutes: int = 15  # 休整时长（用户 2026-12-08：怪刷得慢，等够一轮 MonGen）
+    afk_stall_relogin_max: int = 10      # 单轮最多自动休息几次，防空图无限循环
     afk_stall_travel_grace: int = 3     # 「赶路中」最多顺延几次 3 分钟熔断
     afk_claim_minutes: int = 240
     afk_claim_per_day: int = 1
@@ -404,8 +404,8 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         afk_death_stop=as_int("afk.deathStop", None, None, 3),
         afk_stall_relogin_enabled=max(0, as_int("afk.stallRelogin", None, None, 1)),
         afk_stall_ms=max(1000, as_int("afk.stallMs", None, None, 180_000)),
-        afk_stall_relogin_minutes=max(1, as_int("afk.stallReloginMinutes", None, None, 10)),
-        afk_stall_relogin_max=max(0, as_int("afk.stallReloginMax", None, None, 3)),
+        afk_stall_relogin_minutes=max(1, as_int("afk.stallReloginMinutes", None, None, 15)),
+        afk_stall_relogin_max=max(0, as_int("afk.stallReloginMax", None, None, 10)),
         afk_stall_travel_grace=max(0, as_int("afk.stallTravelGrace", None, None, 3)),
         afk_claim_minutes=as_int("afk.claimMinutes", None, None, 240),
         afk_claim_per_day=as_int("afk.claimPerDay", None, None, 1),

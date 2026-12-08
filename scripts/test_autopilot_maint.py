@@ -107,7 +107,7 @@ def make_env(meat=(), equipment=None, repair_npc=True, repair_price_ok=True,
 
     p = SimpleNamespace(
         bag=bag, equipment=eq, x=8, y=8, job=0, id=1, name="T",
-        map=p_map, session=object(),
+        map=p_map, session=object(), skills=set(),
         bag_item=lambda mi: next((x for x in bag if int(x.get("makeIndex", 0)) == mi), None),
     )
 
@@ -319,14 +319,26 @@ busy = (pilot.maint is not None)
 check("流程占用 maint 槽位", busy)
 
 print("\n[11] POTION_KEEP 三职业保留线（用户 2026-11-29：药水太满也要清）")
-from pyserver.afk import POTION_KEEP, potion_keep, excess_potion_cands  # noqa: E402
+from pyserver.afk import (POTION_KEEP, potion_keep, player_potion_keep,  # noqa: E402
+                          excess_potion_cands)
 check("战士(20,0) 法师(6,18) 道士(10,10)",
       potion_keep(0) == (20, 0) and potion_keep(1) == (6, 18) and potion_keep(2) == (10, 10))
+# 战士技能修正保留线（用户 2026-12-08：会半月/烈火耗蓝 → 蓝保留 6）
+check("战士没学 25/26 → 蓝 keep 仍 0",
+      player_potion_keep(SimpleNamespace(job=0, skills=set())) == (20, 0))
+check("战士会半月 → 蓝 keep 6",
+      player_potion_keep(SimpleNamespace(job=0, skills={25: {"level": 0}})) == (20, 6))
+check("战士只学烈火 → 蓝 keep 6",
+      player_potion_keep(SimpleNamespace(job=0, skills={26: {"level": 0}})) == (20, 6))
+check("法师/道士不受修正",
+      player_potion_keep(SimpleNamespace(job=1, skills={25: {"level": 0}})) == (6, 18)
+      and player_potion_keep(SimpleNamespace(job=2, skills={25: {"level": 0}})) == (10, 10))
 # 纯函数：战士 22红+3蓝 → 过剩 = 红2 + 蓝3；战士蓝 prio 最先，其次红
 _env_w = SimpleNamespace(item_templates={701: SimpleNamespace(stdMode=0, acMin=50, macMin=0, price=80),
                                          702: SimpleNamespace(stdMode=0, acMin=0, macMin=30, price=80)})
-_env_p = SimpleNamespace(job=0, bag=[item(i, 701, std_mode=0) for i in range(1, 23)]
-                               + [item(i, 702, std_mode=0) for i in range(31, 34)])
+_env_p = SimpleNamespace(job=0, skills=set(),
+                         bag=[item(i, 701, std_mode=0) for i in range(1, 23)]
+                         + [item(i, 702, std_mode=0) for i in range(31, 34)])
 cands = excess_potion_cands(_env_w, _env_p)
 mis = [int(i.get("makeIndex")) for i, _t in cands]
 check("战士过剩=蓝3+红2 共5件", len(cands) == 5, f"n={len(cands)}")
@@ -353,9 +365,10 @@ check("太阳水识别为双回药", is_dual_potion(_env_w2.item_templates[711])
       and not is_dual_potion(_env_w2.item_templates[701]))
 # 战士：18 纯红 + 3 太阳水 + 2 强效 → 红 have=23 keep=20 → 只卖 3 瓶纯红；
 # 蓝 have=5 keep=0，但双回药不进池 → 蓝不卖、太阳水一瓶不动
-_env_p4 = SimpleNamespace(job=0, bag=[item(i, 701, std_mode=0) for i in range(1, 19)]
-                               + [item(i, 711, std_mode=0) for i in range(41, 44)]
-                               + [item(i, 712, std_mode=0) for i in range(51, 53)])
+_env_p4 = SimpleNamespace(job=0, skills=set(),
+                          bag=[item(i, 701, std_mode=0) for i in range(1, 19)]
+                          + [item(i, 711, std_mode=0) for i in range(41, 44)]
+                          + [item(i, 712, std_mode=0) for i in range(51, 53)])
 check("双回药各计红蓝一份", count_potions(_env_w2, _env_p4) == (23, 5),
       f"hp/mp={count_potions(_env_w2, _env_p4)}")
 c4 = excess_potion_cands(_env_w2, _env_p4)
