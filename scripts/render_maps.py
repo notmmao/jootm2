@@ -527,6 +527,8 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--tree', default=None, help='gamedata 树（默认生效指针）')
     ap.add_argument('--src', default=None, help='地图目录（默认 resources/Map）')
+    ap.add_argument('--tiles', default=None,
+                    help='WIL 瓦片源目录（默认 resources/Data，可指向外部客户端 Data 只读引用）')
     ap.add_argument('--out', required=True)
     ap.add_argument('--only', default=None, help='只渲染指定图号')
     ap.add_argument('--skip-if-exists', action='store_true')
@@ -542,6 +544,9 @@ def main() -> None:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     spawns = load_spawns(tree)
+    if a.tiles:
+        global DATA
+        DATA = Path(a.tiles).resolve()
     if a.src:
         global MAPDIR
         MAPDIR = Path(a.src).resolve()

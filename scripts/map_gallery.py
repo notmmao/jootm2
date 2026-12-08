@@ -2,12 +2,19 @@
 """为批量渲染的地图 PNG 生成 index.html 图册（纯静态，无依赖）。
 
 两个标注维度（都可点击标签过滤）：
-1. 来源：新增（resources/Map 没有同名图，大小写不敏感）/ 已有同名（当前版本已存在）
-2. 瓷片兼容性评分（引用的 Tiles/Objects 帧在本项目 WIL 中可解码的比例）：
+1. 来源：新增（参照目录没有同名图，大小写不敏感）/ 已有同名（参照目录已存在）
+2. 瓷片兼容性评分（引用的 Tiles/Objects 帧在指定 WIL 源中可解码的比例）：
    - 可用   ≥90%（绿）/ 部分可用 30%~90%（黄）/ 需新瓷片 <30%（红）
 
-评分缓存到同目录 scores.json；地图文件在 data/tmp/map2010_classic（新增）与
-data/tmp/map2010_overlap（同名已有）两个暂存目录里查找。
+评分缓存到 PNG 目录下 scores.json。地图文件在 --maps 指定的暂存目录里查找
+（默认 data/tmp/map2010_classic + data/tmp/map2010_overlap，即 map2010 图册）。
+
+用法：
+  python scripts/map_gallery.py <png目录> [maps目录逗号分隔] [参照目录] [WIL源目录]
+  python scripts/map_gallery.py data/tmp/map2010_png                # map2010 图册（默认）
+  python scripts/map_gallery.py data/tmp/anniv10_png \
+      data/tmp/anniv10_classic resources/Map \
+      client_original/传奇10周年客户端/Data                          # 10周年客户端图册
 """
 from __future__ import annotations
 
@@ -29,13 +36,25 @@ SOURCE = {
     'new': ('新增', '#1565c0'),
     'old': ('已有同名', '#607d8b'),
 }
-MAP_DIRS = (ROOT / 'data' / 'tmp' / 'map2010_classic',
-            ROOT / 'data' / 'tmp' / 'map2010_overlap')
 
 
-def score_map(p: Path, png_dir: Path) -> dict | None:
-    from render_maps import LIBS
+def make_libs(tiles_dir: Path):
+    """构造指向指定 WIL 源目录的 Libs（只读引用）。"""
+    import render_maps
 
+    class DirLibs(render_maps.Libs):
+        def wil(self, name):
+            if name not in self.wils:
+                try:
+                    self.wils[name] = render_maps.WIL(tiles_dir, name)
+                except FileNotFoundError:
+                    self.wils[name] = None
+            return self.wils[name]
+
+    return DirLibs()
+
+
+def score_map(p: Path, libs) -> dict | None:
     data = p.read_bytes()
     if len(data) < 52:
         return None
@@ -51,7 +70,7 @@ def score_map(p: Path, png_dir: Path) -> dict | None:
     bidx = {v & 0x7FFF for v in bg}
     bidx.discard(0)
     bidx.discard(0x7FFF)
-    okr = (sum(1 for i in bidx if LIBS.frame_rgba('Tiles', i - 1)) / len(bidx)
+    okr = (sum(1 for i in bidx if libs.frame_rgba('Tiles', i - 1)) / len(bidx)
            ) if bidx else 1.0
     fidx: dict[str, set[int]] = {}
     for v, a in zip(fr, area):
@@ -63,7 +82,7 @@ def score_map(p: Path, png_dir: Path) -> dict | None:
     for lib, s in fidx.items():
         for i in s:
             frn += 1
-            if LIBS.frame_rgba(lib, i - 1):
+            if libs.frame_rgba(lib, i - 1):
                 frr += 1
     frr_ratio = frr / frn if frn else 1.0
     score = (okr + frr_ratio) / 2
@@ -71,9 +90,9 @@ def score_map(p: Path, png_dir: Path) -> dict | None:
     return {'bg': round(okr, 2), 'fr': round(frr_ratio, 2), 'grade': grade}
 
 
-def build_scores(png_dir: Path, have: set[str]) -> dict[str, dict]:
+def build_scores(png_dir: Path, map_dirs: list[Path], have: set[str], libs) -> dict[str, dict]:
     lookup: dict[str, Path] = {}
-    for d in MAP_DIRS:
+    for d in map_dirs:
         for p in d.glob('*.map'):
             lookup.setdefault(p.stem.lower(), p)
     out: dict[str, dict] = {}
@@ -82,7 +101,7 @@ def build_scores(png_dir: Path, have: set[str]) -> dict[str, dict]:
         p = lookup.get(stem)
         if p is None:
             continue
-        s = score_map(p, png_dir)
+        s = score_map(p, libs)
         if s is None:
             continue
         s['src'] = 'old' if f'{stem}.map' in have else 'new'
@@ -92,13 +111,18 @@ def build_scores(png_dir: Path, have: set[str]) -> dict[str, dict]:
 
 def main() -> None:
     png_dir = Path(sys.argv[1])
+    map_dirs = [Path(x) for x in sys.argv[2].split(',')] if len(sys.argv) > 2 \
+        else [ROOT / 'data' / 'tmp' / 'map2010_classic', ROOT / 'data' / 'tmp' / 'map2010_overlap']
+    ref_dir = Path(sys.argv[3]) if len(sys.argv) > 3 else ROOT / 'resources' / 'Map'
+    tiles_dir = Path(sys.argv[4]) if len(sys.argv) > 4 else ROOT / 'resources' / 'Data'
+    have = {p.name.lower() for p in ref_dir.glob('*.map')}
+
     cache = png_dir / 'scores.json'
-    have = {p.name.lower() for p in (ROOT / 'resources' / 'Map').glob('*.map')}
     if cache.is_file():
         scores = json.loads(cache.read_text(encoding='utf-8'))
         print(f'评分缓存: {len(scores)} 条')
     else:
-        scores = build_scores(png_dir, have)
+        scores = build_scores(png_dir, map_dirs, have, make_libs(tiles_dir))
         cache.write_text(json.dumps(scores, ensure_ascii=False, indent=0), encoding='utf-8')
         print(f'评分完成: {len(scores)} 条')
 
