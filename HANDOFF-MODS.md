@@ -274,3 +274,9 @@ self.w.broadcast_all({"type": "eventBgm", "id": "<mod-id>", "key": None,
 - **向后兼容**：`eventStatus` 是纯追加消息，旧前端忽略、旧 mod 不注册——混合部署安全。核心与前端在镜像内，mod 目录走 scp，部署两步缺一不可（§10.5）。
 
 **测试基线（本轮）**：`test_mod_siege` 139/0（+8 条）、`test_mod_invasion` 61/0（+6 条）、`test_pyserver` 152/0、`test_tick_systems` 191/1（MonItems 尾随空格为 HEAD 既有失败）、`test_all_messages` 120/3+bot 9/1（均为 HEAD 既有失败）、`test_guard_vs_wild` 20/0、`test_audio.mjs` 23/23、`py_compile` + `node --check` 干净；实服 E2E（Playwright 双客户端，探针与临时 DB 已按规清理）**10/0**，关键断言：B 活动中上线后 `window.__sound.bgmAudio.src` 已指向 mod 自带 mp3（登录恢复切曲的浏览器级证据）。**未提交、未部署**——上线需：①镜像重建（核心+前端）；②scp 两 mod 目录；③`docker compose restart`。
+
+## 15. 每个 mod 建需求说明 readme.md（2026-12-08，用户要求）
+
+**口径**：每个 mod 目录内建一份 `readme.md`，只写该 mod 的期望与原始需求、不写任何实现细节（实现说明仍在 HANDOFF-MODS.md）；新建 mod 必须先有它——用户没说清第一性需求时先提问确认，不得编造。7 个现有 mod（chenchen/chenchen5/ddtl-sample/foreign-invasion/monster-siege/shiwang-gate/wagon）已按用户口述润色建齐。
+
+**门禁**：规则与判据的唯一实体在 `mods/CLAUDE.md`（第 3、4 条）；配套改动：①`scripts/deploy_image.sh` §3a 门禁放行 `readme.md`、其余 `.md` 混入仍中止，整目录 scp 后统一 `find … -name readme.md -delete`（需求文档入库不上服务器）；②`.gitignore` 为被整目录排除的三个实验 mod（chenchen5/ddtl-sample/wagon）加「放行目录→排除内容→放行 readme」三段式，chenchen 补一行，7 个 readme 全部可入库（`git check-ignore` 实测）。**未提交**。

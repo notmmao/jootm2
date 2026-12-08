@@ -70,3 +70,17 @@ assets/
 # 例外：mod 自带音频资产目录（HANDOFF §10.6），与生图存档无关
 !mods/foreign-invasion/assets/
 !mods/monster-siege/assets/
+# 每个 mod 的需求说明 readme.md 必须入库可追溯（mods/CLAUDE.md 门禁，用户
+# 2026-12-08 要求）。被 mods/*/ 整目录排除的，用「放行目录→排除内容→放行
+# readme」三段式；monster-siege/foreign-invasion/shiwang-gate 已整目录放行，
+# chenchen 在其目录块后补一行即可。
+!mods/chenchen/readme.md
+!mods/chenchen5/
+mods/chenchen5/*
+!mods/chenchen5/readme.md
+!mods/ddtl-sample/
+mods/ddtl-sample/*
+!mods/ddtl-sample/readme.md
+!mods/wagon/
+mods/wagon/*
+!mods/wagon/readme.md

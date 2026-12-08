@@ -6,7 +6,8 @@
 
 1. Agent 面向的文档（CLAUDE.md、笔记、草稿、临时文件）**只允许放在 `mods/` 根**，绝不放进任何 mod 子目录（`mods/<id>/`）。判据：`scripts/deploy_image.sh` §3a 对 enabled 清单里的 mod 执行 `scp -r mods/<id>` **整目录原样上传**，mod 子目录里的任何多余文件都会被带上线。
 2. 本文件（`mods/CLAUDE.md`）位于根目录，天然不会被 scp——部署脚本只上传各 mod 目录与 `mods.server.json`，不要为此改脚本或加排除逻辑。
-3. 单个 mod 的实现说明写在 `HANDOFF-MODS.md` 对应章节，不在 mod 目录内另建 README/CLAUDE.md。
+3. **每个 mod 目录必须有 `readme.md`（门禁）**：只写这个 mod 的期望与原始需求，**不写任何实现细节**（实现说明一律在 `HANDOFF-MODS.md` 对应章节）。新建 mod 时若用户没有说清第一性需求，先提问确认再落笔，不得替用户编造需求。`readme.md` 允许放 mod 目录内（唯一例外）：入库可追溯，部署脚本上传后会从服务器侧删除，不上线。
+4. 除 `readme.md` 外，mod 目录内不得有其他 `.md`；部署脚本 §3a 的门禁会对此报错中止。
 
 ## 开关与部署
 

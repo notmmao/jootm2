@@ -44,13 +44,19 @@ for mid in $MOD_IDS; do
     *[!A-Za-z0-9_-]*|"") echo "!! mods.server.json 含非法 mod id: $mid"; exit 1 ;;
   esac
   [ -d "mods/$mid" ] || { echo "!! mod 目录不存在: mods/$mid"; exit 1; }
-  # 门禁：mod 目录整目录 scp，CLAUDE.md/README 等 Agent 文档只能放 mods/ 根（见 mods/CLAUDE.md）
-  if ls "mods/$mid"/*.md >/dev/null 2>&1; then
-    echo "!! mods/$mid/ 内含 .md 文档，会被整目录 scp 上线；请移到 mods/ 根或删除"; exit 1
+  # 门禁：mod 目录整目录 scp，readme.md 是唯一放行的 .md（需求文档，见
+  # mods/CLAUDE.md）；其余 .md（CLAUDE.md/笔记等）混入即中止。
+  bad_md=$(ls "mods/$mid"/*.md 2>/dev/null | grep -v "/readme\.md$" || true)
+  if [ -n "$bad_md" ]; then
+    echo "!! mods/$mid/ 内含 readme.md 以外的 .md，会被整目录 scp 上线；请移到 mods/ 根或删除:"
+    echo "$bad_md"
+    exit 1
   fi
   echo "==> scp mod: $mid"
   scp -q -r "mods/$mid" "$SERVER:/root/jootm2/mods/"
 done
+# 需求文档不上服务器：整目录 scp 顺带带上去的 readme.md 统一删除
+ssh "$SERVER" "find /root/jootm2/mods -maxdepth 2 -name readme.md -delete"
 scp -q mods/mods.server.json "$SERVER:/root/jootm2/mods/mods.json"
 scp -q docker-compose.yml "$SERVER:/root/jootm2/docker-compose.yml"
 ssh "$SERVER" "cd /root/jootm2 && docker compose up -d"
