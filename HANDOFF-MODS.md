@@ -247,3 +247,7 @@ self.w.broadcast_all({"type": "eventBgm", "id": "<mod-id>", "key": None,
 **测试基线（本轮）**：守卫 20/0、攻城 mod 131/0、bots 43/0、入侵 56/0、pyserver 152/0、tick_systems 191/1（MonItems 尾随空格为 HEAD 既有失败）、all_messages 120/3+bot 9/1（技能修炼点/消息覆盖/Bot 还手均为 HEAD 既有失败）、`node --check frontend/scene/PlayScene.mjs` 通过。
 
 **结算坑（2026-12-08 用户实测「怪杀完了不结算」）**：本地日志显示活动共刷 56 只、只记到 41 只击杀——第 2 波 15 只沃玛勇士落在 `(649,646)` 东门，离主战场 `(334,266)` 400+ 格，玩家杀完城里的怪仍有活怪，`wave_index` 到末尾但 `_alive_count()≠0`，自动结算一直不触发。已把第 2 波落点挪回主战场 `(334,266)`（与「波次中心必须等于传送落点」拍板一致），并给 GM `@攻城 status` 增加「漏怪=名字(坐标)」前 3 只诊断。**排查口径**：结算条件是「全部批次刷完 且 全部活动怪死亡」，缺一不可；玩家说「杀完了」先用 status 的存活/漏怪字段核实，别直接改结算判定。
+
+## 13. mods/CLAUDE.md 与部署门禁（2026-12-08）
+
+新增 `mods/CLAUDE.md`（mod 目录 Agent 规则，C 类）：文档/草稿只放 `mods/` 根、绝不进 mod 子目录（`deploy_image.sh` §3a 对 enabled mod 整目录 scp），本地 `mods.json` 与 `mods.server.json` 的分工，未经授权不同步服务器 mod 配置。配套在 `deploy_image.sh` §3a 加机械门禁：任一 enabled mod 目录内出现 `*.md` 即报错中止，防止 Agent 文档被整目录带上服务器（现有 7 个 mod 目录实测无 .md，不误伤）。本轮未提交、未部署。

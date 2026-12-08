@@ -44,6 +44,10 @@ for mid in $MOD_IDS; do
     *[!A-Za-z0-9_-]*|"") echo "!! mods.server.json 含非法 mod id: $mid"; exit 1 ;;
   esac
   [ -d "mods/$mid" ] || { echo "!! mod 目录不存在: mods/$mid"; exit 1; }
+  # 门禁：mod 目录整目录 scp，CLAUDE.md/README 等 Agent 文档只能放 mods/ 根（见 mods/CLAUDE.md）
+  if ls "mods/$mid"/*.md >/dev/null 2>&1; then
+    echo "!! mods/$mid/ 内含 .md 文档，会被整目录 scp 上线；请移到 mods/ 根或删除"; exit 1
+  fi
   echo "==> scp mod: $mid"
   scp -q -r "mods/$mid" "$SERVER:/root/jootm2/mods/"
 done
