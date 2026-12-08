@@ -3,7 +3,7 @@
 > 本文档记录**原版游戏实际如何运行**，作为 jootm2 复刻开发的行为依据与验证标尺。它不是策划案、当前实现清单或任务列表。
 > 建立日期：2026-12-03。最近证据复核：2026-12-08。
 >
-> **更新边界**：本文只维护相对稳定的原版行为、蓝本差异与证据，取得新证据时阶段性更新。测试 PASS/FAIL、提交 hash、当前消息/条目数量、当轮修复进度等易变状态一律写入 `HANDOFF-PYSERVER.md`，不在本文维护。
+> **更新边界**：本文只维护相对稳定的原版行为、蓝本差异与证据，取得新证据时阶段性更新。测试 PASS/FAIL、当前消息/条目数量、当轮修复进度等易变状态一律写入 `HANDOFF-PYSERVER.md`，不在本文维护。
 >
 > **重要前提**：本项目**未运行原版客户端/服务端做实机逐帧验证**，故 `VERIFIED` 条目目前为零。
 > 本项目拥有两套 Delphi 源码；静态源码证据充分**不等于**实机验证，也不等于两套蓝本行为相同。每条 `SOURCE` 必须能回溯到明确蓝本的 `.pas` 文件、行号或原始数据。
@@ -245,6 +245,8 @@ else:                              exp - Round((exp/15) * (player_level - (mon_l
 - `SOURCE` SAFE 标志使全图即安全区，且**只拦玩家↔玩家**：`DirectAttack`（`ObjBase.pas:5250`）与 `CheckAttackRule2`（:7922-7924）以双方 RC_USERHUMAN 为条件，打怪、怪物攻击玩家、怪物进图与 MonGen 刷怪均不受影响；安全区内攻击他人判定直接 FALSE，**无额外惩罚**。`InSafeZone`（:3818-3839）除 SAFE 图外还认红名村（BADMANHOMEMAP）与任一 StartPoints ±10 格（写死常量），与 §6「安全区」行一致；`InGuildWarSafeZone` 半径 ±60（:3842-3855）。
 - `SOURCE` FIGHT3 除共享 FIGHT 全部结算豁免外，另有行会战专用行为：进出名字变色（同会蓝/异会紫，`ObjBase.pas:3906-3911`）、战场死亡计数 ≤3（:2763-2775）、重连 HP≤0 满血随机复活（UsrEngn.pas:1795-1805）、仅战场图可开行会比赛命令（:10186）。DARK/DAY 经 SM_NEWMAP/SM_CHANGEMAP/SM_DAYCHANGING 第 5 参数下发（:12287/:12325/:12342）；SAFE/FIGHT 区域角标经 SM_AREASTATE=708 位掩码下发（:11763-11772；AREA_FIGHT=$01/AREA_SAFE=$02，`Grobal2.pas:587-589/:784`），其余标志纯服务端。
 - `SOURCE（GameOfMir 旁支，非本服蓝本）` GOM 的 `TMapFlag` 扩展标志 MUSIC/EXPRATE/PKWIN*/DECHP*/RUNHUMAN/RUNMON/NOGUILDRECALL/NODEARRECALL/NOMASTERRECALL/NOTHROWITEM/NODROPITEM/NOHORSE/NOCHAT（[GOM] `LocalDB.pas:633-815`）火炬没有；且 GOM `:810` 解析 NOHORSE 时误写 `boNOPOSITIONMOVE`（蓝本自身 bug）。本服数据怪癖：`NOREBONNECT`×2 为原包笔误（匹配不到、无效果）；`DARKNORECALL`×1 连写经前缀匹配只命中 DARK。
+- `SOURCE` 火炬「未知暗殿」（M001）为官方隐藏地图：`[M001 未知暗殿] NORECALL NORECONNECT(E603)`（火炬 `MapInfo.txt:1529`），无门行、入口只有 NPC 两条——①E603 老人仅周六/日 20 点时段开放（脚本 `dayofweek`+`hour` 条件，火炬 `Market_Def/9Equ-E603.txt:90-101`），须「山洞凭证」（山洞蝙蝠/尸王3 掉），`checkhum M001 200` 限 200 人、`TimeRecall 180` 限 3 小时（`:124-134`；TimeRecall 引擎支持 `LocalDB.pas:1487`、`ObjNpc.pas:1252`、超时强制送回 `ObjBase.pas:11825-11828`）；②传送员 20000 金币 + 未知暗殿凭证随时直送（火炬 `Npc_Def/传送员-0.txt:309-316`，凭证由沃玛统领/骷髅统领 1/50、蚁系 1/500 等掉落）。殿内 MonGen 22 行为「普通怪 × 同名+1 削弱版变体」混编（沃玛教主1×400、白野猪1×100、尸王1×24 等）；变体共性：HP 大减、DC 变 0~X 单发爆发、攻速 3000ms（沃玛教主 HP2200/DC35-60 → 沃玛教主1 HP100/DC0-20；鹿 HP25/DC2-4 → 鹿1 HP1200/DC0-100），变体专属掉「神秘」任务系列。NORECALL 消费于群体召回指令（`ObjBase.pas:11041/11067`），NORECONNECT 消费于重登进图送回回程图（`:8798-8800`）。**本服已整体移除该机制**（2026-12-08 用户拍板：M001 进内容策略地图黑名单 + 老人 NPC 剥离 + 传送员 M001 分支删除；实现与本服定制登记见 `HANDOFF-PYSERVER.md` 与 wiki「本服差异」页）。
+- `SOURCE` 「幻境」不是原版概念：火炬与 GameOfMir 两套蓝本全树检索「幻境」零命中；幻境十层（H0xx）与幻境凭证属 Gee 引擎私服/后期版本（证据仅在本仓 176 私服对照包，见 `docs/handoff/archive-2026-11-e.md` 的定性）。原版 T 系为具名普通地图（T0002 桃源之门、T0005 相思墓穴、T0008 静寂神庙等，火炬 `MapInfo.txt:2928-2962`），部分也刷「+1」系变体怪（白野猪1/尸王1/邪恶蝎蛇1 在 T0008），与幻境无关。本服无幻境地图。
 - 多地图、门、复活与重生的当前实现状态见 HANDOFF。
 - 本服刷怪密度、洞门开关及资源目录运维规则不属于稳定原版规格，分别见 `HANDOFF-PYSERVER.md` 与 `CLAUDE.md`，本文不复制。
 

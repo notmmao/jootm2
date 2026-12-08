@@ -13,7 +13,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 | 文档 | 角色 |
 |---|---|
 | `GAME.md` | **原版游戏行为规格（Game Behavior Specification）**：只记录相对稳定的原版行为、蓝本差异与证据，按 `VERIFIED`/`SOURCE`/`INFERRED`/`UNKNOWN` 标注证据等级，并给出明确蓝本的 Delphi 源码行号；取得新原版证据时阶段性更新，不随每次代码改动更新。涉及游戏机制的实现、评审与差异判定，先查这里 |
-| `HANDOFF-PYSERVER.md` | **本分支的主交接文档（多个 Agent 协作，每次改动后必须更新）**：维护当前实现状态、用户拍板、已知缺陷、每轮改动与验证数字；测试 PASS/FAIL、提交 hash、消息/条目数量和修复进度只写这里。每轮改动在末尾追加 `## §N 标题（日期）`，达到该文件「文档维护规则」的行数上限时把最老轮次整块移入 `docs/handoff/` 归档并同步索引 |
+| `HANDOFF-PYSERVER.md` | **本分支的主交接文档（多个 Agent 协作，每次改动后必须更新）**：维护当前实现状态、用户拍板、已知缺陷、每轮改动与验证数字；测试 PASS/FAIL、消息/条目数量和修复进度只写这里。**轮次内禁止记录「已提交/未提交」状态与提交 hash**（2026-12-08 用户纠正：提交状态 git 本身可见，记了每次提交后还得再改一轮 HANDOFF）。每轮改动在末尾追加 `## §N 标题（日期）`，达到该文件「文档维护规则」的行数上限时把最老轮次整块移入 `docs/handoff/` 归档并同步索引 |
 | `HANDOFF-MODS.md` | **mod 内容包系统的独立交接文档（mod 相关改动的唯一活文档）**：开关用法、目录/图集格式契约、外观号段、实现落点、已验证结论与二期候选。做任何 mod 相关任务**先读它**；每轮 mod 改动在其 `## 8. 轮次记录` 追加一条，与 HANDOFF-PYSERVER 的 §N 并行（PYSERVER 侧只放当轮指向链接，不重复内容） |
 | `docs/handoff/archive-*.md` | 历史轮次的逐字归档（只读不改），追历史根因时查 |
 | `HANDOFF.md` | 远澜原版 Java 交接文档，**保持与上游基线零改动、永不编辑**；玩法数值、协议语义、特效帧号的权威参考 |
@@ -36,7 +36,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 6. 实现与原版行为不一致时，优先修正实现，而不是修改规格；如属用户拍板的本服定制，在 `HANDOFF-PYSERVER.md` 标 `[实现: 本服定制]` 并保留原版规格不改。
 7. 实际调查发现 `GAME.md` 有误时，必须提供证据（明确蓝本的 `.pas` 行号、常量、截图或实验记录）再更新文档，并保留必要的变更说明。
 8. 原版规格与重制版设计决策分开记录，不得混为一谈。`docs/GAME_DATA_REFERENCE/` 是 996/官服实测资料，**不是 Delphi 原版权威**，只能用于定位差异与生成假设，不得据此硬改数值。
-9. 只有新增或纠正原版证据、解决 `UNKNOWN`、确认蓝本差异时才更新 `GAME.md`；测试数字、提交 hash、当前失败清单、消息/条目数量、实现进度与每轮修复结果只更新 `HANDOFF-PYSERVER.md`，不得复制进 `GAME.md`。
+9. 只有新增或纠正原版证据、解决 `UNKNOWN`、确认蓝本差异时才更新 `GAME.md`；测试数字、当前失败清单、消息/条目数量、实现进度与每轮修复结果只更新 `HANDOFF-PYSERVER.md`，不得复制进 `GAME.md`（提交状态与提交 hash 两边都不写）。
 10. **凡对原服做出有意调整（数值 / 机制定制，用户拍板），落地时必须同步登记到 wiki「本服差异」页**：在 `wiki/data/differences.py` 的 `DIFF_ROWS` 最前追加一行（日期 / 对象 / 原版行为 / 本服调整 / 动机），并重跑 `D:\Python310\python.exe wiki/gen_website.py --skip-existing-maps` 重建。该页是本服与原版差异的唯一公开登记处；排查「与原版不一致」时先查它，查无登记才按 bug 处理。bug 修复与向原版对齐的改动不登记。**该页对外发布**：五个字段不得出现 HANDOFF 小节、提交 hash 等仓库内部引用，追根依据（HANDOFF 轮次）写在该条目的行内注释里。
 
 **证据等级与实现状态的关系**：`GAME.md` 的 `VERIFIED`/`SOURCE`/`INFERRED`/`UNKNOWN` 只描述原版证据强度；`HANDOFF` 系文档的 `[数据]/[EXE]/[简化]`、`[实现: …]`、`TODO(规则核实)`、`MVP 暂定` 描述结论来源或当前实现状态。两者正交，不得用当前实现反向证明原版行为，也不得把每轮实现状态复制进 `GAME.md`。
