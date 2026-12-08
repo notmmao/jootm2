@@ -526,6 +526,7 @@ def load_spawns(tree: Path) -> dict[str, list[tuple[int, int, int, int]]]:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument('--tree', default=None, help='gamedata 树（默认生效指针）')
+    ap.add_argument('--src', default=None, help='地图目录（默认 resources/Map）')
     ap.add_argument('--out', required=True)
     ap.add_argument('--only', default=None, help='只渲染指定图号')
     ap.add_argument('--skip-if-exists', action='store_true')
@@ -541,6 +542,9 @@ def main() -> None:
     out = Path(a.out)
     out.mkdir(parents=True, exist_ok=True)
     spawns = load_spawns(tree)
+    if a.src:
+        global MAPDIR
+        MAPDIR = Path(a.src).resolve()
     ids = sorted({p.stem for p in MAPDIR.glob('*.map')}
                  | {p.stem for p in MAPDIR.glob('*.MAP')})
     if a.only:
