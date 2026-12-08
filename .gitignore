@@ -52,6 +52,9 @@ mods/*/
 # 尸王守门僵尸是纯文本数据 mod（mod.json + MonGen 六行，无图集），
 # 线上 mods.json 启用了它、scp 依赖入库，整目录放行（用户 2026-12-05 拍板）。
 !mods/shiwang-gate/
+# 沃玛·尸王掉落补充是纯文本数据 mod（mod.json + MonItems 四文件，无图集），
+# 整目录放行便于追溯与 scp（用户 2026-12-08 拍板）。
+!mods/woma-shiwang-loot/
 # 琛琛是给用户小儿子定制的纯对话 NPC：只放行 Market_Def 下的对话 TXT
 # （纯文本、需版本追踪），Data/ 图集与 art/ 出图（含人物照片衍生物）仍不入库。
 !mods/chenchen/

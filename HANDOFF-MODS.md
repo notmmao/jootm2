@@ -1,6 +1,6 @@
 # jootm2 mod 系统交接文档
 
-> **最后更新**：2026-12-07（§9 怪物攻城观感五件套、§10 通用事件通道「§10.6 mod 自带音频资产」、§11 外服入侵 mod；§11 已完成本地端到端实测并修复 3 个通用缺陷；用户授权线上启用 foreign-invasion，随本次镜像部署生效；两个 mod 均已支持自带 assets/ 音频；§11 坑⑧ 记录用户实测四个行为问题修复；§9 修 GM 强制攻城下一拍被非窗口分支清场）
+> **最后更新**：2026-12-08（§15 每 mod 建 readme 门禁、§13 mods/CLAUDE.md 与部署门禁、§16 woma-shiwang-loot 掉落补充 mod 本地启用）
 > **定位**：mod 内容包系统的**唯一活文档**——结构契约、开关用法、号段、验证结论、待办都记这里。
 > mod 相关轮次（§238 起）已随主文件瘦身归档至 `docs/handoff/archive-2026-12-a.md`（节号不变，只读归档性质）；两者冲突时以本文档为准。
 
@@ -280,3 +280,11 @@ self.w.broadcast_all({"type": "eventBgm", "id": "<mod-id>", "key": None,
 **口径**：每个 mod 目录内建一份 `readme.md`，只写该 mod 的期望与原始需求、不写任何实现细节（实现说明仍在 HANDOFF-MODS.md）；新建 mod 必须先有它——用户没说清第一性需求时先提问确认，不得编造。7 个现有 mod（chenchen/chenchen5/ddtl-sample/foreign-invasion/monster-siege/shiwang-gate/wagon）已按用户口述润色建齐。
 
 **门禁**：规则与判据的唯一实体在 `mods/CLAUDE.md`（第 3、4 条）；配套改动：①`scripts/deploy_image.sh` §3a 门禁放行 `readme.md`、其余 `.md` 混入仍中止，整目录 scp 后统一 `find … -name readme.md -delete`（需求文档入库不上服务器）；②`.gitignore` 为被整目录排除的三个实验 mod（chenchen5/ddtl-sample/wagon）加「放行目录→排除内容→放行 readme」三段式，chenchen 补一行，7 个 readme 全部可入库（`git check-ignore` 实测）。**未提交**。
+
+## 16. woma-shiwang-loot 掉落补充 mod（2026-12-08，本地启用，未上线）
+
+**需求**：25-30 级过渡吃力——25+ 装备集中在盟重虫洞/猪洞/祖玛系与沃玛教主身上。用户拍板：目标怪=沃玛系普通怪（沃玛战士/勇士/火焰沃玛，lv30-31，现零 25+ 掉落）+ 尸王（矿区 lv40）；**只加不减**；只投过渡档（NeedLevel ≤26），NeedLevel ≥30 档（骷髅头盔等，40 级人物的装备带）与 boss 味重装备（天尊四件套/天珠项链/幽灵手套）不投，保打 boss 意义；概率分层防倒灌（每件装备保持 教主 > 尸王 > 白野猪统领 > 沃玛小怪）。前期调查结论：白野猪0 在石墓七层量产 28 只/120min 且与本体白野猪共用一张表（content_policy reset 白野猪→白野猪0），故白野猪**不加 buff**（否则小怪数量×boss 掉率）；尸王头/尸王殿/石墓尸王等变体表不动。
+
+- **落点（零代码，MonItems 整文件覆盖分层）**：`mods/woma-shiwang-loot/{mod.json,readme.md,gamedata/Mir200/Envir/MonItems/}`——尸王.txt（基表 46 行全文拷贝+追加 7 条目）与沃玛战士/沃玛勇士/火焰沃玛（基表 19/10/4 行+同款追加）。尸王追加：炼狱/银蛇/魔杖各 1/100、记忆项链/记忆头盔各 1/200、思贝儿/三眼各 1/120；沃玛三小怪：三武 1/500、记忆 1/600、思贝儿/三眼 1/300。`mods/mods.json` enabled 追加（mods.server.json 未动，等授权）。掉落判定链不受 content_policy 影响（reset 名单 5 对不含目标怪，探针已断言）。
+- **验证**：`test_pyserver` 152/0；进程内探针 4 项 PASS（带 mod 四表前缀逐条一致+追加精确 / 关 mod 逐字还原 / 基线四表无目标物品 / policy 不误伤）；实服 8082 横幅含 mod、smoke_ws 全通。详细数字与探针脚本留存（`data/tmp/wsl_probe.py`）见 HANDOFF-PYSERVER §274。
+- **边界与待拍板**：①**已入库**（用户 2026-12-08 拍板）：.gitignore 照 shiwang-gate 模式整目录放行 `!mods/woma-shiwang-loot/`；②上线=mods.server.json 追加 id + scp mod 目录 + `docker compose restart`，等用户授权；③基表将来本体改动不会自动流进 mod（整文件覆盖），改基表时需人工同步 mod 拷贝；④概率为初值，上线后按掉落 JSONL（world_extra.py:865）实测再调。
