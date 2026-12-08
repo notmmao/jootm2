@@ -988,6 +988,14 @@ class SoundManager {
                 if (msg.url) this.setBgmUrl(msg.url, msg);
                 else this.setBgm(msg.key || 'play');
                 break;
+            case 'eventStatus':
+                // §10.7 活动状态快照：活动进行中登录/重连也恢复 BGM（同 URL
+                // 幂等不重播）。收态（active:false）不回落——活动结束的 BGM
+                // 回落由 mod 的 eventBgm(key:null) 负责，这里只管「切上去」。
+                if (msg.active === false) break;
+                if (msg.bgmUrl) this.setBgmUrl(msg.bgmUrl, msg);
+                else if (msg.bgm) this.setBgm(msg.bgm);
+                break;
             case 'spaceMove':
                 this.play(SFX.spaceMoveIn, { gap: 300 });
                 break;

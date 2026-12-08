@@ -782,6 +782,77 @@ try:
 finally:
     srv.mod_logic = _orig_logic
 
+# ---- 10) 活动状态快照：登录恢复 + 指示器（HANDOFF-MODS §10.7）----------
+print("[event-status]")
+FakeDatetime._fixed = datetime(2026, 12, 5, 14, 30, 0)   # 周六窗口内，路径确定
+cfg9, db9, _p9, svc9 = make_service()
+w9 = svc9.world
+cfg10_dir = write_cfg(
+    tmp / "c10",
+    BASE_SCHEDULE.replace("announce=0", "announce=1")
+    .replace("log=0", f"log=1\nlogDir={logdir.as_posix()}\nbgm=siege_test.mp3\n"),
+    BASE_WAVES,
+)
+siege10 = s.Siege(svc9, cfg10_dir)
+ev9: list[dict] = []
+_bc9 = w9.broadcast_all
+w9.broadcast_all = lambda m: ev9.append(dict(m))
+try:
+    t0 = now_ms()
+    siege10._begin_countdown(t0, 60)
+    snap = w9.event_states.get("monster-siege")
+    check("倒计时注册快照", snap is not None and snap["phase"] == "countdown"
+          and snap.get("bgmUrl") == "/resources/mods/monster-siege/assets/siege_test.mp3",
+          str(snap))
+    check("倒计时快照广播 eventStatus",
+          any(m.get("type") == "eventStatus" and m.get("phase") == "countdown"
+              for m in ev9), str(ev9[-1:]))
+    ev9.clear()
+    siege10._start(t0 + 61_000, forced=True)
+    siege10.on_tick(t0 + 61_000)
+    check("running 快照带批次/存活明细与 BGM",
+          w9.event_states.get("monster-siege", {}).get("phase") == "running"
+          and isinstance(w9.event_states["monster-siege"].get("details"), list)
+          and w9.event_states["monster-siege"].get("bgmUrl")
+          == "/resources/mods/monster-siege/assets/siege_test.mp3",
+          str(w9.event_states.get("monster-siege")))
+    sess10 = RealSession()
+    login(svc9, sess10, "SiegeLate")
+    st10 = [m for m in sess10.messages if m.get("type") == "eventStatus"]
+    check("活动进行中登录单播恢复", len(st10) == 1
+          and st10[0].get("phase") == "running"
+          and st10[0].get("remaining", 0) > 0
+          and any(d.get("label") == "批次" for d in st10[0].get("details", [])),
+          str(st10))
+    # 存活变化 → 下一拍广播新快照；无变化不重复广播（签名比对）
+    # 时刻推进注意 500ms 节流与批次 2 的 1000ms 延迟，都在 61s 基准上取
+    ev9.clear()
+    siege10.on_tick(t0 + 61_500)
+    check("无变化不重复广播",
+          not any(m.get("type") == "eventStatus" for m in ev9),
+          str([m for m in ev9 if m.get("type") == "eventStatus"]))
+    victim = next((mid for mid in siege10.spawned_ids
+                   if isinstance((mv := w9.actor(mid)), Monster) and mv.alive), None)
+    ev9.clear()
+    if victim is not None:
+        w9.remove_actor(victim)
+        siege10.on_tick(t0 + 62_100)
+    sts2 = [m for m in ev9 if m.get("type") == "eventStatus"]
+    check("存活变化触发快照更新", victim is None or len(sts2) == 1, str(sts2))
+    ev9.clear()
+    siege10._stop(now_ms())
+    check("结束注销快照并广播收态",
+          "monster-siege" not in w9.event_states
+          and any(m.get("type") == "eventStatus" and m.get("active") is False
+                  for m in ev9), str(ev9[-2:]))
+    sess11 = RealSession()
+    login(svc9, sess11, "SiegeAfter")
+    check("结束后登录无 eventStatus",
+          not any(m.get("type") == "eventStatus" for m in sess11.messages))
+finally:
+    w9.broadcast_all = _bc9
+    db9.close()
+
 db.close()
 db2.close()
 print(f"\n结果: {PASS} PASS / {FAIL} FAIL")

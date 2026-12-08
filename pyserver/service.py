@@ -566,6 +566,8 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                    f"{world.map_titles.get(target_map.name, target_map.name)}。")
         # 登录时下发离线修炼的待读报告/通知（重启续挂、结算摘要等）。
         self.afk.on_login(p)
+        # 活动进行中登录/重连：补发活动状态快照（BGM 恢复 + 指示器，§10.7）。
+        world.push_event_status(p)
         # 活动状态提示（周末双倍 / 法定节假日双倍经验，各一行，不打扰战斗）。
         notice = weekend.login_text(self.config)
         if notice:

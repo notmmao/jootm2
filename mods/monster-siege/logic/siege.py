@@ -239,6 +239,7 @@ class Siege:
         self.last_guard_scan = 0
         self.last_tick_ms = 0
         self.stats: dict[str, Any] = self._new_stats()
+        self._last_state_sig: tuple[int, int] | None = None  # 指示器快照签名
         self.log = SiegeLog(_DEFAULT_LOG_DIR)
         self.reload()
 
@@ -475,6 +476,32 @@ class Siege:
         self.countdown_until = 0
         self.gm_pending_start = False
 
+    # ---- 活动状态快照（HANDOFF-MODS §10.7：登录恢复 + 常驻指示器）--------
+
+    def _push_state(self, snapshot: dict[str, Any] | None) -> None:
+        """注册/更新/注销活动状态快照；旧核心无登记表时静默降级（无恢复）。"""
+        try:
+            self.w.set_event_state(MOD_ID, snapshot)
+        except AttributeError:
+            pass
+
+    def _window_end_ms(self, now_val: int) -> int:
+        """本窗口的结束时刻（ms）：强制场次按窗口时长，自动场次按 end_min。"""
+        if self.cfg.get("force") or self.forced:
+            return now_val + self._forced_window_ms()
+        end = self.cfg["end_min"]
+        dt = datetime.now()
+        end_ms = int(dt.replace(hour=end // 60, minute=end % 60, second=0,
+                                microsecond=0).timestamp() * 1000)
+        if end_ms <= now_val:              # 跨午夜窗口：结束点在明天
+            end_ms += 86_400_000
+        return end_ms
+
+    def _state_details(self) -> list[dict[str, Any]]:
+        """指示器详情面板的公共数据（§10.7 拍板：不含个人数据）。"""
+        return [{"label": "批次", "value": f"{self.wave_index}/{len(self.waves)}"},
+                {"label": "攻城怪存活", "value": self._alive_count()}]
+
     def _begin_countdown(self, now: int, secs: int) -> None:
         self.phase = "countdown"
         self.countdown_until = now + secs * 1000
@@ -502,6 +529,9 @@ class Siege:
             self.w.broadcast_all(msg)
             self.w.broadcast_all({"type": "systemMessage",
                                   "text": f"[怪物攻城] 距活动开始还有 {secs} 秒，即将传送至比奇城战场。"})
+            self._push_state({"title": "怪物攻城", "phase": "countdown",
+                              "ends_at_ms": self.countdown_until,
+                              "hint": msg["hint"], "bgmUrl": bgm_url})
         self.log.event("countdown_start", seconds=secs, bgm=bgm_url or None,
                        teleport_pending=self.teleport_pending)
 
@@ -526,8 +556,11 @@ class Siege:
                 self._event_notice("怪物攻城 · 战前预告",
                                    f"距怪物攻城开始还有约 {mins} 分钟，请速回比奇城备战！",
                                    seconds=8, sfx=self.cfg["sfx"], flash=True)
+                self._push_state({"title": "怪物攻城", "phase": "notice",
+                                  "ends_at_ms": now + secs * 1000})
         elif self.phase in ("notice", "countdown"):
             self.phase = "idle"
+            self._push_state(None)         # 窗口异常中断：收掉指示器
 
     # ---- 传送到场 ---------------------------------------------------------
 
@@ -638,6 +671,9 @@ class Siege:
             self._event_bgm(None, bgm_url)   # 倒计时已在播；同 URL 幂等，不掐断
         self.log.event("start", forced=forced, waves=len(self.waves),
                        bgm=bgm_url or None)
+        # running 快照不在 _start 里推：on_tick 的签名比对（sig=None → 首推）
+        # 会在同一拍内带最新批次/存活数发出，避免重复广播。
+        self._last_state_sig = None
 
     def _stop(self, now: int) -> None:
         was_running = self.phase == "running"
@@ -661,6 +697,8 @@ class Siege:
         self.phase = "idle"
         self.forced = False
         self.forced_until = 0
+        self._push_state(None)             # 注销快照：前端收掉指示器
+        self._last_state_sig = None
         self.log.event("stop", was_running=was_running, cleanup=removed)
 
     def _settle(self, now: int, removed: int) -> None:
@@ -978,6 +1016,17 @@ class Siege:
         self._spawn_due_waves(now)
         self._assign_guards()
         self._poll_stats(now)
+        # 状态快照只在真变化时广播（批次推进/怪被杀）：签名比对防刷屏，
+        # remaining 由 ends_at_ms 在发送时刻换算，不参与签名。
+        sig = (self.wave_index, self._alive_count())
+        if sig != self._last_state_sig and self.cfg.get("announce"):
+            self._last_state_sig = sig
+            # running 快照必须带 bgmUrl：它整份覆盖 countdown 快照，中途登录
+            # 的玩家只拿得到 running 版，缺了它登录恢复就切不了活动曲。
+            self._push_state({"title": "怪物攻城", "phase": "running",
+                              "ends_at_ms": self._window_end_ms(now),
+                              "details": self._state_details(),
+                              "bgmUrl": _asset_url(self.cfg.get("bgm"))})
         # 全部批次已刷完且活动怪全灭 → 立即结算收场，不再空场挂到窗口结束。
         # _stop 内部会 _settle 全服战报并发 eventBgm(key=None) 让前端回落
         # 主场景曲；suppress 置位防止同一窗口被重新拉起，非窗口分支会自动

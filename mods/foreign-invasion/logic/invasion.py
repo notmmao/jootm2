@@ -221,6 +221,7 @@ class Invasion:
         self._bot_boss: dict[int, bool] = {}
         self._player_alive: dict[int, bool] = {}
         self.stats: dict[str, Any] = self._new_stats()
+        self._last_state_sig: tuple[int, int, int] | None = None  # 指示器快照签名
         self.log = InvasionLog(_DEFAULT_LOG_DIR)
         self.reload()
 
@@ -453,6 +454,34 @@ class Invasion:
                                   "id": MOD_ID,
                                   "seconds": 0, "cancel": True})
 
+    # ---- 活动状态快照（HANDOFF-MODS §10.7：登录恢复 + 常驻指示器）--------
+
+    def _push_state(self, snapshot: dict[str, Any] | None) -> None:
+        """注册/更新/注销活动状态快照；旧核心无登记表时静默降级（无恢复）。"""
+        try:
+            self.w.set_event_state(MOD_ID, snapshot)
+        except AttributeError:
+            pass
+
+    def _window_end_ms(self, now_val: int) -> int:
+        """本窗口的结束时刻（ms）：强制场次按窗口时长，自动场次按 end_min。"""
+        if self.cfg.get("force") or self.forced:
+            return now_val + self._window_ms()
+        end = self.cfg["end_min"]
+        dt = datetime.now()
+        end_ms = int(dt.replace(hour=end // 60, minute=end % 60, second=0,
+                                microsecond=0).timestamp() * 1000)
+        if end_ms <= now_val:              # 跨午夜窗口：结束点在明天
+            end_ms += 86_400_000
+        return end_ms
+
+    def _state_details(self) -> list[dict[str, Any]]:
+        """指示器详情面板的公共数据（§10.7 拍板：不含个人数据）。"""
+        alive = sum(1 for v in self._bot_alive.values() if v)
+        return [{"label": "入侵者", "value": alive},
+                {"label": "击倒入侵者", "value": self.stats["losses"]},
+                {"label": "我方阵亡", "value": self.stats["kills"]}]
+
     def _begin_countdown(self, now: int, secs: int) -> None:
         self.phase = "countdown"
         msg: dict[str, Any] = {
@@ -464,6 +493,9 @@ class Invasion:
         if bgm_url:
             msg["bgmUrl"] = bgm_url   # 只预取不播放，开战 eventBgm 才切
         self.w.broadcast_all(msg)
+        self._push_state({"title": "外服入侵", "phase": "countdown",
+                          "ends_at_ms": now + secs * 1000,
+                          "bgmUrl": bgm_url})
         self.log.event("countdown_start", seconds=secs, bgm=bgm_url or None)
 
     def _prestart(self, now: int, dt: datetime) -> None:
@@ -485,8 +517,11 @@ class Invasion:
                     "外服入侵 · 战前预告",
                     f"距外服帮派「{self.cfg['guild']}」入侵还有约 {mins} 分钟，比奇城戒备！",
                     seconds=8, sfx=self.cfg["sfx"], flash=True)
+                self._push_state({"title": "外服入侵", "phase": "notice",
+                                  "ends_at_ms": now + secs * 1000})
         elif self.phase in ("notice", "countdown"):
             self.phase = "idle"
+            self._push_state(None)         # 窗口异常中断：收掉指示器
 
     # ---- bot 生成 / 销毁 --------------------------------------------------
 
@@ -563,6 +598,9 @@ class Invasion:
             self._event_bgm(None, bgm_url)
         self.log.event("start", forced=forced, spawned=len(self.spawned_ids),
                        bgm=bgm_url or None)
+        # running 快照不在 _start 里推：on_tick 的签名比对（sig=None → 首推）
+        # 会在同一拍内带最新统计发出，避免重复广播。
+        self._last_state_sig = None
 
     def _stop(self, now: int) -> None:
         was_running = self.phase == "running"
@@ -582,6 +620,8 @@ class Invasion:
         self.phase = "idle"
         self.forced = False
         self.forced_until = 0
+        self._push_state(None)             # 注销快照：前端收掉指示器
+        self._last_state_sig = None
         self.log.event("stop", was_running=was_running, removed=removed)
         print(f"[invasion] 活动结束: 清场={removed} "
               f"本服阵亡={self.stats['kills']} 入侵者倒地={self.stats['losses']}")
@@ -709,6 +749,16 @@ class Invasion:
         if self.phase != "running":
             self._start(now, forced=bool(self.cfg.get("force")))
         self._poll_stats(now)
+        # 状态快照只在真变化时广播（击倒/阵亡统计变化）：签名比对防刷屏。
+        alive = sum(1 for v in self._bot_alive.values() if v)
+        sig = (alive, self.stats["losses"], self.stats["kills"])
+        if sig != self._last_state_sig:
+            self._last_state_sig = sig
+            # running 快照必须带 bgmUrl（覆盖 countdown 快照，中途登录恢复用）。
+            self._push_state({"title": "外服入侵", "phase": "running",
+                              "ends_at_ms": self._window_end_ms(now),
+                              "details": self._state_details(),
+                              "bgmUrl": _asset_url(self.cfg.get("bgm"))})
 
     def on_gm(self, p, args: list[str]) -> bool:
         if not args or args[0].lower() not in ("入侵", "invasion"):

@@ -624,6 +624,30 @@ export class PlayScene extends Scene {
         this._eventBannerTimer = 0;
         this._eventCountdownTimer = 0;
 
+        // 活动状态指示器（§10.7）：右上角常驻胶囊（阶段色点+标题+MM:SS 本地
+        // 自走），点击展开详情面板。它是唯一可点击的活动 DOM——pointer-events
+        // 必须 auto，但不进 canvas 渲染热路径。
+        this.eventStatusEl = document.createElement('div');
+        this.eventStatusEl.style.cssText = 'position:absolute;right:130px;top:4px;'
+            + 'display:none;pointer-events:auto;cursor:pointer;z-index:31;'
+            + 'font-family:SimSun,serif;font-size:13px;color:#f2e4c0;'
+            + 'text-shadow:1px 1px 0 #000;padding:4px 10px;'
+            + 'background:rgba(20,10,6,.88);border:1px solid #b8862f;'
+            + 'box-shadow:0 0 0 1px #000;border-radius:3px;white-space:nowrap;';
+        this.eventStatusEl.addEventListener('click', () => this._toggleEventStatusPanel());
+        root.appendChild(this.eventStatusEl);
+        this.eventStatusPanelEl = document.createElement('div');
+        this.eventStatusPanelEl.style.cssText = 'position:absolute;right:130px;top:30px;'
+            + 'display:none;pointer-events:auto;z-index:31;font-family:SimSun,serif;'
+            + 'font-size:13px;color:#f2e4c0;text-shadow:1px 1px 0 #000;'
+            + 'min-width:200px;max-width:320px;padding:8px 12px;'
+            + 'background:rgba(20,10,6,.94);border:2px solid #b8862f;'
+            + 'box-shadow:0 0 0 2px #000,0 4px 18px rgba(0,0,0,.7);';
+        root.appendChild(this.eventStatusPanelEl);
+        this._eventStatus = null;          // 当前展示的快照 {id,title,phase,...}
+        this._eventStatusTimer = 0;        // MM:SS 本地自走
+        this._eventStatusPanelOpen = false;
+
         // 昼夜时段图标（原版 FState.pas:3236-3245 —— Prguse[15]早/[12]白/[13]傍/[14]晚 @ (748, Top+79)）
         // 注意：本服不需要蜡烛照明，因此只画图标，不做任何黑暗/视野渲染
         this.dayIconEl = document.createElement('img');
@@ -3150,6 +3174,11 @@ export class PlayScene extends Scene {
                 // 服务端只发一条 deadline，客户端按本地时钟自走，绝不每秒轮询网络。
                 this._onEventCountdown(msg);
                 break;
+            case 'eventStatus':
+                // §10.7 活动状态快照：常驻指示器 + 详情面板；活动进行中登录/
+                // 重连由此恢复显示（BGM 恢复在 SoundManager 的同名 case）。
+                this._onEventStatus(msg);
+                break;
             case 'dayChanging':
                 // 原版 SM_DAYCHANGING（ObjBase.pas:5726）连 DarkLevel 一起下发，
                 // 不只是换图标：地下地图由 _underground 覆盖成恒暗。
@@ -4742,6 +4771,100 @@ export class PlayScene extends Scene {
         };
         render();
         this._eventCountdownTimer = setInterval(render, 200);
+    }
+
+    /**
+     * §10.7 活动状态快照（eventStatus 消息）：常驻胶囊 + 点击详情。
+     * 与 eventCountdown 互补——那是预告期大字倒计时，这条覆盖整个活动期
+     * （预告/倒计时/战斗），并支撑活动进行中登录/重连的显示恢复。
+     * 收态（active:false）只收掉对应 id 的指示器；BGM 回落不在前端这里做。
+     */
+    _onEventStatus(msg) {
+        const el = this.eventStatusEl;
+        if (!el) return;
+        if (msg.active === false) {
+            if (this._eventStatus && this._eventStatus.id === String(msg.id)) {
+                this._eventStatus = null;
+                clearInterval(this._eventStatusTimer);
+                this._eventStatusTimer = 0;
+                el.style.display = 'none';
+                this.eventStatusPanelEl.style.display = 'none';
+            }
+            return;
+        }
+        const remaining = Math.max(0, Number(msg.remaining) || 0);
+        this._eventStatus = {
+            id: String(msg.id || ''),
+            title: String(msg.title || '活动'),
+            phase: String(msg.phase || 'running'),
+            hint: String(msg.hint || ''),
+            details: Array.isArray(msg.details) ? msg.details : [],
+            deadline: Date.now() + remaining * 1000,
+            hasRemaining: remaining > 0,
+        };
+        this._renderEventStatus();
+        if (!this._eventStatusTimer) {
+            this._eventStatusTimer = setInterval(() => this._renderEventStatus(), 500);
+        }
+    }
+
+    /** 胶囊与详情面板的渲染：500ms 一拍只改文本/开关面板，不重建 DOM。 */
+    _renderEventStatus() {
+        const st = this._eventStatus;
+        const el = this.eventStatusEl;
+        if (!st || !el) return;
+        const left = st.hasRemaining
+            ? Math.max(0, Math.ceil((st.deadline - Date.now()) / 1000)) : 0;
+        const running = st.phase === 'running';
+        const time = st.hasRemaining
+            ? `${String(Math.floor(left / 60)).padStart(2, '0')}:`
+              + `${String(left % 60).padStart(2, '0')}`
+            : (running ? '进行中' : '即将开始');
+        const dot = document.createElement('span');
+        dot.style.color = running ? '#ff6a4a' : '#ffd76a';
+        dot.textContent = '●';
+        el.replaceChildren(dot, document.createTextNode(` ${st.title} ${time} ▾`));
+        el.style.display = 'block';
+        if (this._eventStatusPanelOpen) this._renderEventStatusPanel();
+    }
+
+    _toggleEventStatusPanel() {
+        if (!this._eventStatus) return;
+        this._eventStatusPanelOpen = !this._eventStatusPanelOpen;
+        if (this._eventStatusPanelOpen) this._renderEventStatusPanel();
+        else if (this.eventStatusPanelEl) this.eventStatusPanelEl.style.display = 'none';
+    }
+
+    _renderEventStatusPanel() {
+        const st = this._eventStatus;
+        const el = this.eventStatusPanelEl;
+        if (!st || !el) return;
+        el.replaceChildren();
+        const title = document.createElement('div');
+        title.textContent = `${st.title} · ${st.phase === 'running' ? '进行中' : '即将开始'}`;
+        title.style.cssText = 'font-size:15px;color:#ffd76a;margin-bottom:4px;';
+        el.appendChild(title);
+        const left = st.hasRemaining
+            ? Math.max(0, Math.ceil((st.deadline - Date.now()) / 1000)) : 0;
+        const time = st.hasRemaining
+            ? `${String(Math.floor(left / 60)).padStart(2, '0')}:`
+              + `${String(left % 60).padStart(2, '0')}`
+            : '—';
+        const trow = document.createElement('div');
+        trow.textContent = `剩余时间 ${time}`;
+        el.appendChild(trow);
+        for (const d of st.details) {
+            const row = document.createElement('div');
+            row.textContent = `${String(d.label || '')} ${String(d.value ?? '')}`;
+            el.appendChild(row);
+        }
+        if (st.hint) {
+            const hint = document.createElement('div');
+            hint.textContent = st.hint;
+            hint.style.cssText = 'margin-top:6px;color:#c9b98a;';
+            el.appendChild(hint);
+        }
+        el.style.display = 'block';
     }
 
     _renderSysMsgs() {
@@ -7414,6 +7537,7 @@ export class PlayScene extends Scene {
         this._closeActorMenu();
         clearTimeout(this._eventBannerTimer);
         clearInterval(this._eventCountdownTimer);
+        clearInterval(this._eventStatusTimer);
         if (this.touch) { this.touch.destroy(); this.touch = null; window.__touchControls = null; }
         if (this.edgeGesture) { this.edgeGesture.destroy(); this.edgeGesture = null; }
         if (this.tradePartyUI) { this.tradePartyUI.destroy(); this.tradePartyUI = null; }

@@ -188,3 +188,7 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **新口径**：只认比奇城技能书店「陈家铺子老板」（脚本 `5Bbo-陈家铺子老板`，地图 0104）货架上的 7 本；**背包每种保留 1 本，多出来的才卖**；其余技能书（含 16 本高级书、15 本无商店书）与命运之书(41) 一律不卖不丢。用户原话：①7 本能买回的可以直接卖；②陈家铺子货架书背包留 1 本、多余卖；③其它都不要卖。
 - **实现**：`afk.py` 删除 `book_in_shop_goods`（全商人 goods 集合），改为 `BOOK_STORE_SCRIPT` / `BOOK_KEEP_PER_NAME=1` + `book_store_idx(w)`（只取该脚本 NPC 的货架 index，world 实例缓存）+ `may_sell_book(w,p,t)`（在货架上 且 背包内同 index 数量 > 1）。三处调用同步替换：`afk.py _supply_sell` 主候选、满包腾格分支、`autopilot.py MaintenanceFlow` 卖货（在线清包按钮同口径）。判据仍用 goods 而非 `_sell_price>0`（书店按 +4 分类收购一切书，稀有书会被半价误收）。
 - **验证**：探针（真实 GameService + 虚拟背包）货架 = `[14,15,16,19,27,28,29]`；基本剑术 3 本逐次判定 `[True, True, False]`（卖 2 剩 1）；大火球 2 本 True；幽灵盾 3 本 / 召唤骷髅 2 本 False。回归：`test_autopilot_maint` 78/0、`test_afk_supply` 101/0、`test_afk_maintain` 53/0、`test_afk_offline` 57/0。`CLAUDE.md` 技能书边界同步改写（含「不要再按全服任一商人 goods 判」的警告）。**未提交**。
+
+## §271 活动状态快照 eventStatus：活动中登录恢复 BGM + 常驻状态指示器（2026-12-08）
+
+本轮主体是 mod 活动（怪物攻城/外服入侵）能力，详见 `HANDOFF-MODS.md` §14 与 §10.7（eventStatus 通用契约）：核心 `world.py` 新增活动状态登记表 `set_event_state`/`push_event_status`，`service.py` 登录链路补发快照；前端 `SoundManager.mjs`（eventStatus 恢复 BGM）与 `PlayScene.mjs`（右上角常驻胶囊 + 点击详情面板）各加一个 case；两 mod 在 phase 变化与统计变化点注册快照（签名比对防刷屏）。部署两步（镜像重建 + mod 目录 scp）缺一不可。验证数字见 `HANDOFF-MODS.md` §14。**未提交**。

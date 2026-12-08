@@ -36,7 +36,7 @@ from .util import (
     SLAVE_COLORS, SLAVE_UP_EXP,
     NAME_COLOR_DEFAULT, NAME_COLOR_PK1, NAME_COLOR_PK2, NAME_COLOR_PKFLAG,
     SUPER_GUARD_RACES, SUPER_GUARD_VIEW, YSET_SHAPES,
-    calc_get_exp, delphi_round, java_div, java_round, init_meat_quality,
+    calc_get_exp, delphi_round, java_div, java_round, init_meat_quality, now_ms,
     slot_accepts, slot_for,
 )
 from .world_extra import BODY_LEATHERY, WorldExtra
@@ -1516,6 +1516,13 @@ class GameWorld(WorldExtra):
         # 则完全走原版 home 逻辑，零全局影响。
         self.event_revive_points: dict[str, tuple[str, int, int]] = {}
 
+        # 活动状态登记表（通用能力，mod 专用，HANDOFF-MODS §10.7）：event_id ->
+        # 快照 dict（id/title/phase/ends_at_ms/bgm/bgmUrl/hint/details）。
+        # 只存不推：推送只发生在登录单播（push_event_status）与 mod 更新快照
+        # 时的全服广播（set_event_state）；ends_at_ms 在发送时换算成 remaining
+        # 秒数，客户端本地自走，绝不轮询网络。
+        self.event_states: dict[str, dict] = {}
+
         self.available_maps = scan_available_maps(config.map_dir, config.mods)
         # 磁盘文件名大小写不统一（d710.map / D701.map），MapInfo.txt 里的
         # gate id 也不统一（D710 / D701）。Windows 文件系统不敏感所以一直
@@ -2681,6 +2688,44 @@ class GameWorld(WorldExtra):
 
     def event_revive_point(self, name: str) -> tuple[str, int, int] | None:
         return self.event_revive_points.get(name)
+
+    # -- 活动状态登记表（通用能力，mod 专用，HANDOFF-MODS §10.7）------------
+
+    @staticmethod
+    def _event_status_msg(snapshot: dict) -> dict:
+        """快照 → eventStatus 消息：ends_at_ms 换算成 remaining 秒（发送时刻）。"""
+        msg = {k: v for k, v in snapshot.items()
+               if k in ("id", "title", "phase", "bgm", "bgmUrl", "hint",
+                        "details") and v is not None}
+        msg["type"] = "eventStatus"
+        end = snapshot.get("ends_at_ms")
+        msg["remaining"] = max(0, int((end - now_ms()) / 1000)) if end else 0
+        return msg
+
+    def set_event_state(self, event_id: str, snapshot: dict | None) -> None:
+        """mod 注册/更新活动快照（snapshot=None 注销并通知前端收掉指示器）。
+
+        每次调用都全服广播一条 eventStatus——调用方必须只在状态真变化时调
+        （phase 转变、批次推进、存活数变化），不得每 tick 调。
+        """
+        event_id = str(event_id)
+        if snapshot is None:
+            if self.event_states.pop(event_id, None) is not None:
+                self.broadcast_all({"type": "eventStatus", "id": event_id,
+                                    "active": False})
+            return
+        snap = dict(snapshot)
+        snap["id"] = event_id
+        self.event_states[event_id] = snap
+        self.broadcast_all(self._event_status_msg(snap))
+
+    def push_event_status(self, p) -> None:
+        """登录/重连时把当前全部活动快照单发给该玩家（旧前端静默忽略）。"""
+        for snap in list(self.event_states.values()):
+            try:
+                p.session.send_text(encode(self._event_status_msg(snap)))
+            except Exception:
+                pass   # 会话刚建立时的偶发失败不值得中断登录流程
 
     # -- 玩家状态：回血 / buff / 毒 ---------------------------------------
 

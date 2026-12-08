@@ -406,7 +406,41 @@ def main() -> int:
         check("旧配置零 URL（向后兼容）",
               all("url" not in m and "bgmUrl" not in m
                   and (m.get("type") != "eventNotice" or m.get("sfx") == 100)
-                  for m in events), str(events))
+                  for m in events if m.get("type") in
+                  ("eventNotice", "eventCountdown", "eventBgm")),
+              str(events))
+
+        print("\n=== 9. 活动状态快照：登录恢复 + 指示器（§10.7）===")
+        events.clear()
+        state_inv = mod.Invasion(srv, write_cfg(tmp / "state-cfg"))
+        state_inv.on_gm(human, ["入侵", "start"])
+        state_inv.on_tick(now_ms() + 1000)     # 首推 running 快照（签名 None）
+        sts_bc = [m for m in events if m.get("type") == "eventStatus"]
+        check("running 快照全服广播", any(m.get("phase") == "running"
+              and m.get("remaining", 0) > 0 for m in sts_bc), str(sts_bc[:2]))
+        s2 = FakeSession()
+        login(srv, s2, "InvadeLate")
+        sts = [m for m in s2.messages if m.get("type") == "eventStatus"]
+        check("活动进行中登录单播恢复", len(sts) == 1
+              and sts[0].get("phase") == "running"
+              and sts[0].get("remaining", 0) > 0
+              and any(d.get("label") == "击倒入侵者"
+                      for d in sts[0].get("details", [])),
+              str(sts))
+        events.clear()
+        state_inv.on_tick(now_ms() + 1600)
+        check("无变化不重复广播", not any(m.get("type") == "eventStatus"
+              for m in events), str(events[:2]))
+        events.clear()
+        state_inv._stop(now_ms())
+        cleared = [m for m in events if m.get("type") == "eventStatus"
+                   and m.get("active") is False]
+        check("结束注销并广播收态", len(cleared) == 1
+              and "foreign-invasion" not in srv.world.event_states, str(cleared))
+        s3 = FakeSession()
+        login(srv, s3, "InvadeAfter")
+        check("结束后登录无 eventStatus",
+              not any(m.get("type") == "eventStatus" for m in s3.messages))
 
     finally:
         srv.world.broadcast_all = orig_broadcast

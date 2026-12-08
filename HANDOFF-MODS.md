@@ -251,3 +251,26 @@ self.w.broadcast_all({"type": "eventBgm", "id": "<mod-id>", "key": None,
 ## 13. mods/CLAUDE.md 与部署门禁（2026-12-08）
 
 新增 `mods/CLAUDE.md`（mod 目录 Agent 规则，C 类）：文档/草稿只放 `mods/` 根、绝不进 mod 子目录（`deploy_image.sh` §3a 对 enabled mod 整目录 scp），本地 `mods.json` 与 `mods.server.json` 的分工，未经授权不同步服务器 mod 配置。配套在 `deploy_image.sh` §3a 加机械门禁：任一 enabled mod 目录内出现 `*.md` 即报错中止，防止 Agent 文档被整目录带上服务器（现有 7 个 mod 目录实测无 .md，不误伤）。本轮未提交、未部署。
+
+### 10.7 活动状态快照 eventStatus（2026-12-08，登录恢复 + 常驻指示器）
+
+**引擎层通用能力**。解决「BGM/公告只在活动开始的瞬间广播，掉线重连或活动中上线的玩家什么都收不到」的问题。核心新增活动状态登记表，mod 注册快照，核心负责登录单播；前端新增常驻胶囊指示器。任何 mod 想要「活动中可加入」都照此接入。
+
+- **核心 API（`pyserver/world.py`）**：`GameWorld.set_event_state(event_id, snapshot | None)` 注册/覆盖/注销快照（注销时广播收态 `{"type":"eventStatus","id","active":false}`，且只在真的删掉时才广播）；`push_event_status(p)` 登录/重连时把全部快照单发给该玩家（`service.py` enterGame 在 `afk.on_login` 之后调用）。快照字段全通用：`{id, title, phase("notice"/"countdown"/"running"), ends_at_ms, bgm, bgmUrl, hint, details:[{label,value}]}`——**`ends_at_ms` 在发送时刻换算成 `remaining` 秒**，晚登录的玩家拿到的剩余时间永远新鲜，客户端按本地时钟自走，绝不轮询网络。
+- **消息 `eventStatus`（服务端→前端）**：`set_event_state` 每次调用都全服广播（调用方必须只在真变化时调）；`remaining>0` 前端显示 MM:SS，`phase=running` 阶段色点红色。`bgm`/`bgmUrl` 存在时 SoundManager 走 `setBgmUrl`/`setBgm` 幂等播放（同 URL 不重播）——**BGM 恢复就靠这条**。收态（`active:false`）只收指示器，BGM 回落仍由 mod 的 `eventBgm(key:null)` 负责。旧前端静默忽略。
+- **前端落点**：`SoundManager.mjs` 加 `case 'eventStatus'`（只管音频）；`PlayScene.mjs` 加 `case 'eventStatus'` + 右上角常驻胶囊 `eventStatusEl`（`right:130px top:4px`，避开小地图；阶段色点+标题+MM:SS）+ 点击展开详情面板 `eventStatusPanelEl`（阶段/剩余/`details` 逐行/`hint`），`textContent` 构建不拼 HTML，`onExit()` 清定时器。与 `eventCountdown`（预告大字倒计时）互补并存。
+- **mod 义务（两个现有 mod 同构，`logic/siege.py` / `logic/invasion.py` 各约 30 行）**：①`_push_state(snapshot|None)` 薄封装（旧核心 `AttributeError` 静默降级）；②notice/countdown/running 转变点注册快照，`_stop` 注销；③running 期用**签名比对**（攻城=`(wave_index, alive)`、入侵=`(alive, losses, kills)`）只在真变化时更新；④**running 快照必须带 `bgmUrl`**——它整份覆盖 countdown 快照，中途登录的玩家只拿得到 running 版，缺了就恢复不了活动曲（本轮实测踩坑）；⑤窗口结束时刻 `_window_end_ms()`：强制场次按窗口时长，自动场次按 `end_min` 当天换算（跨午夜 +24h）。
+- **拍板（2026-12-08 用户）**：详情面板仅公共数据（批次/存活/战果统计），个人击杀列二期候选；指示器形态=常驻胶囊+点击展开。
+- **验证**：`test_mod_siege` 139/0、`test_mod_invasion` 61/0（新增 8+6 条断言：countdown/running 快照、登录单播恢复、无变化不重复广播、结束注销收态、结束后登录无消息）；实服 E2E 双客户端 10/0（GM 开活动→A 胶囊出现/详情展开/BGM 切曲；B 活动中上线→胶囊自动出现+面板数据完整+**浏览器实际把活动曲切到 SoundManager**；@攻城 stop 两端胶囊收掉、无脚本错误）。
+
+## 14. 活动中登录恢复 BGM + 常驻状态指示器（2026-12-08）
+
+**根因**：事件通道三条消息（§10.1）都是「广播即忘」——`broadcast_all` 发完不留状态；登录链路（`service.py`）也没有任何活动快照补发。玩家掉线重连或活动开始后才上线，收不到 `eventCountdown`/`eventBgm`，既不切 BGM 也没有任何提示（用户报障原话：活动开始后上线「就没有触发，也没有提示」）。战斗期（running）此前没有任何 HUD 展示。
+
+**改动**：
+- **核心**：`world.py` 登记表 `event_states` + `set_event_state`/`push_event_state`（契约见 §10.7）；`service.py:570` 登录链路在 `afk.on_login` 后补发快照。
+- **前端**：`SoundManager.mjs` `case 'eventStatus'` 恢复 BGM；`PlayScene.mjs` 常驻胶囊 + 点击详情面板（§10.7 前端落点）。
+- **mod**：`siege.py`/`invasion.py` 同构接入（§10.7 mod 义务④ 的 bgmUrl 覆盖坑是本轮实测发现并当场修复的）。
+- **向后兼容**：`eventStatus` 是纯追加消息，旧前端忽略、旧 mod 不注册——混合部署安全。核心与前端在镜像内，mod 目录走 scp，部署两步缺一不可（§10.5）。
+
+**测试基线（本轮）**：`test_mod_siege` 139/0（+8 条）、`test_mod_invasion` 61/0（+6 条）、`test_pyserver` 152/0、`test_tick_systems` 191/1（MonItems 尾随空格为 HEAD 既有失败）、`test_all_messages` 120/3+bot 9/1（均为 HEAD 既有失败）、`test_guard_vs_wild` 20/0、`test_audio.mjs` 23/23、`py_compile` + `node --check` 干净；实服 E2E（Playwright 双客户端，探针与临时 DB 已按规清理）**10/0**，关键断言：B 活动中上线后 `window.__sound.bgmAudio.src` 已指向 mod 自带 mp3（登录恢复切曲的浏览器级证据）。**未提交、未部署**——上线需：①镜像重建（核心+前端）；②scp 两 mod 目录；③`docker compose restart`。
