@@ -397,6 +397,17 @@ class CombatHandlers:
         p.dir = direction_from(p.x, p.y, m.x, m.y)
         p.target_id = m.id
         w.broadcast_move(p)
+        # 原版 HitHit 结算顺序（ObjBase.pas:5610-5647）：①半月扣蓝在入口
+        # （命中判定之前，miss/挥空同样扣）；②有目标先鉴定待定升级结果
+        # （:5629-5634，成功写加点/失败碎武器，命中与否都鉴定）；③伤害掷点
+        # 与烈火/攻杀预约解除（_Attack 开头 :5364-5385，命中与否都解除）
+        # 也先于命中判定——模式互斥由客户端消息保证（烈火 MP≥7 > 攻杀 >
+        # 半月 MP≥3，ClMain.pas:2417-2433），本刀是烈火/攻杀就不扣半月蓝。
+        identify_on_hit(w, p)
+        dam = roll_dc_with_luck(p)
+        sword_hit, bonus = self._sword_flag(p, dam, False)
+        if sword_hit in (26, 7):
+            dam += bonus
         if not hit_check(p, m):
             # 原版未命中：SM_HIT 照发（有挥击动作），但 nPower := 0 不触发
             # StruckDamage → 目标端不播受击、不飘数字（此处额外广播一条
@@ -406,13 +417,6 @@ class CombatHandlers:
                              "x": m.x, "y": m.y},
                               m.x, m.y, SIGHT_RANGE)
             return
-        # 原版 HitHit（ObjBase.pas:5637-5641）：有目标且命中时先鉴定待定
-        # 升级结果（成功写加点 / 失败碎武器），本刀再用鉴定后的属性结算。
-        identify_on_hit(w, p)
-        dam = roll_dc_with_luck(p)
-        sword_hit, bonus = self._sword_flag(p, dam, False)
-        if sword_hit in (26, 7):
-            dam += bonus
         dmg = max(1, dam - (m.template.ac if m.template else 0))
         dmg = green_poison_bonus(m, dmg)
         m.hp = max(0, m.hp - dmg)
@@ -469,10 +473,29 @@ class CombatHandlers:
                 w.send_system(p, "攻杀！")
                 return 7, 5 + skill_level(p, 7)
         if p.wide_hit_on:
-            return 25, 0
+            if self._wide_hit_mp_gate(p):
+                return 25, 0
+            return 0, 0                # 蓝耗尽降级普通攻击，不落到刺杀分支
         if p.long_hit_on:
             return 12, 0
         return 0, 0
+
+    def _wide_hit_mp_gate(self, p) -> bool:
+        """半月每刀扣蓝（原版 HitHit 入口，火炬 ObjBase.pas:5610-5617）：
+        ``hitmode = HM_WIDEHIT`` 且 ``PWideHitSkill <> nil`` 时 ``MP > 0`` 则
+        ``DamageSpell(GetSWSpell + DefSpell)``（公式与 GetSpellPoint 相同，
+        即 ``spell_cost``）并 ``HealthSpellChanged``；MP 已空则本刀降级
+        ``RM_HIT`` 普通攻击。DamageSpell 下限 0（ObjBase.pas:3606-3610）。
+        """
+        if not has_skill(p, 25):
+            return False
+        if p.mp <= 0:
+            return False
+        t = self.world.magic_templates.get(25)
+        if t is not None:
+            p.mp = max(0, p.mp - spell_cost(t, skill_level(p, 25)))
+            self.world.send_stats(p)
+        return True
 
     def _pvp_block_reason(self, p, target) -> str:
         """玩家目标是否被 PvP 闸门挡下（返回拒绝理由，"" = 放行）。
@@ -496,6 +519,14 @@ class CombatHandlers:
         p.dir = direction_from(p.x, p.y, target.x, target.y)
         p.target_id = target.id
         w.broadcast_move(p)
+        # 同 _attack_monster：鉴定/模式判定/半月扣蓝/烈火攻杀解除都在命中
+        # 判定前（原版 _Attack 对玩家同一套顺序，ObjBase.pas:5364-5385）。
+        identify_on_hit(w, p)
+        raw = roll_dc_with_luck(p)
+        sword_hit, bonus = self._sword_flag(p, raw, True)
+        # 原版 Inc(nPower, m_nHitPlus) 发生在扣 AC 之前（ObjBase.pas:22122-22133）
+        if sword_hit in (26, 7):
+            raw += bonus
         if not hit_check(p, target):
             # 原版 _Attack 对玩家目标同样掷命中（目标命中点 > 0 才可能被闪避）
             w.broadcast_around(target.map, {"type": "attack", "attackerId": p.id,
@@ -503,13 +534,6 @@ class CombatHandlers:
                              "x": target.x, "y": target.y},
                               target.x, target.y, SIGHT_RANGE)
             return
-        # 同 _attack_monster：PvP 命中时也走 HitHit 的升级鉴定。
-        identify_on_hit(w, p)
-        raw = roll_dc_with_luck(p)
-        sword_hit, bonus = self._sword_flag(p, raw, True)
-        # 原版 Inc(nPower, m_nHitPlus) 发生在扣 AC 之前（ObjBase.pas:22122-22133）
-        if sword_hit in (26, 7):
-            raw += bonus
         dmg = max(1, raw - target.combat.get("acMax", 0))
         target.hp = max(0, target.hp - dmg)
         wear = random.randint(2, 6) - self._weapon_strong(p)
@@ -685,7 +709,12 @@ class CombatHandlers:
             self._attack_player(p, front)
             return
         raw = roll_dc_with_luck(p)
-        sword_hit = 25 if p.wide_hit_on else (12 if p.long_hit_on else 0)
+        # 挥空同样进 HitHit（客户端对空气也发 CM_WIDEHIT → HitHit(nil, …)），
+        # 半月扣蓝门在挥空前生效；蓝空降级普通攻击而非刺杀（原版 hitmode := RM_HIT）。
+        if p.wide_hit_on:
+            sword_hit = 25 if self._wide_hit_mp_gate(p) else 0
+        else:
+            sword_hit = 12 if p.long_hit_on else 0
         if sword_hit == 12:
             self._sword_long_attack(p, sword_second_dam(p, raw, 12, 5), None)
         elif sword_hit == 25:
