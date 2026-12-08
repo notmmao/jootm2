@@ -1365,6 +1365,7 @@ class AutoPilot:
             self._taoist_support(srv, w, p, now)     # 召唤骷髅 / 幽灵盾 / 神圣战甲
             if not self.active:
                 return
+            self._warrior_switches(srv, w, p, now)   # 战士自动开半月弯刀
             self._pickup(srv, w, p, cfg, now)
             self._fight(srv, w, p, cfg, now)
         except Exception as e:  # 单个 pilot 出错不能拖垮 100ms tick
@@ -1374,6 +1375,15 @@ class AutoPilot:
         self.set_status(self.status, now)
 
     # ---- 药水捆自动解包（用户 2026-11-29：在线托管要与离线挂机一致）----
+    def _warrior_switches(self, srv, w, p, now: int) -> None:
+        """战士自动开半月弯刀（用户 2026-12-08）：学了技能 25 就保持开启。
+        开关本身不扣 MP（原版 ClientSpellXY case 分支，ObjBase.pas:9423-9441），
+        每刀挥击扣蓝在近战结算 ``_wide_hit_mp_gate`` 里按原版收取；蓝耗尽时
+        挥刀自动降级普通攻击，不需要托管额外喝蓝。动作走既有 ``_cast_magic``
+        handler（本文件头注释：所有动作不绕过既有门禁）。"""
+        if p.job == 0 and 25 in p.skills and not p.wide_hit_on:
+            srv._cast_magic(p.session, {"type": "castMagic", "magicId": 25})
+
     def _maybe_unbind(self, srv, w, p, now: int) -> bool:
         """**同类散药喝空**且该资源确有缺口时，才拆对应类型的药捆（StdMode31 → 6 瓶）。
 
@@ -1430,22 +1440,22 @@ class AutoPilot:
                                           "makeIndex": int(potion.get("makeIndex", 0))})
                 self.set_status("喝药中", now)
         # 法师没有治愈术，蓝见底就只能站桩挨打；道士没蓝则治愈/火符全哑
-        # （用户 2026-11-26：施法没蓝就要补蓝药）。喝蓝改为「空蓝才喝」：
+        # （用户 2026-11-26：施法没蓝就要补蓝药）；战士会半月/烈火后每刀
+        # 耗蓝（用户 2026-12-08）。喝蓝改为「空蓝才喝」：
         # 当前蓝量（含 inc_spell 回蓝池）连最便宜的一招都放不出来时才补，
         # 不再按固定蓝线 35% 一掉就灌（用户 2026-11-18 反馈太激进）。
-        if p.job in (1, 2):
-            need = _min_spell_cost(w, p)
-            if need is not None:
-                available = p.mp + int(getattr(p, "inc_spell", 0) or 0)
-                if available < need:
-                    mana = _find_mana_potion(w, p)
-                    if (mana is not None
-                            and now - self.last_mp_potion_at >= POTION_INTERVAL_MS
-                            and now_ms() - getattr(p, "last_use_item_at", 0) >= 300):
-                        self.last_mp_potion_at = now
-                        srv._use_item(p.session, {"type": "useItem",
-                                                  "makeIndex": int(mana.get("makeIndex", 0))})
-                        self.set_status("补充魔法值", now)
+        need = _min_spell_cost(w, p)
+        if need is not None:
+            available = p.mp + int(getattr(p, "inc_spell", 0) or 0)
+            if available < need:
+                mana = _find_mana_potion(w, p)
+                if (mana is not None
+                        and now - self.last_mp_potion_at >= POTION_INTERVAL_MS
+                        and now_ms() - getattr(p, "last_use_item_at", 0) >= 300):
+                    self.last_mp_potion_at = now
+                    srv._use_item(p.session, {"type": "useItem",
+                                              "makeIndex": int(mana.get("makeIndex", 0))})
+                    self.set_status("补充魔法值", now)
         # 背包压力：满包不再直接回城停机。先停挖肉（肉占格、金币不占），
         # 再按品质从差到好丢弃多余的肉，保住「挖肉赚钱」又避免打一会就回城。
         # 实在塞满（全是装备/药水等非肉物品）才退回原行为：回城并停机。
@@ -2488,7 +2498,9 @@ def _min_spell_cost(w, p):
     """该职业「吃饭技能」里的最低耗蓝；一招都没学返回 None（无需补蓝）。
 
     法师 = 单体输出三招；道士 = 治愈术(2)/灵魂火符(13)——托管道士没蓝就
-    没法回血没法远程输出（用户 2026-11-26 要求补蓝逻辑覆盖道士）。
+    没法回血没法远程输出（用户 2026-11-26 要求补蓝逻辑覆盖道士）；
+    战士 = 会半月弯刀(25)/烈火剑法(26) 才有蓝耗（每刀/每次蓄力
+    ``spell_cost``，Magic.csv defSpell=3/7），不学则 None 不喝蓝。
     「空蓝才喝」的判据：当前蓝量（含回蓝池）连最便宜的一招都放不出来，
     才值得喝蓝药。`spell_cost` 与 `_cast_magic` 用同一公式
     （handlers_combat.py:60），避免判据和实际扣蓝口径不一致。
@@ -2497,6 +2509,10 @@ def _min_spell_cost(w, p):
         skills = TAOIST_MP_SKILLS
     elif p.job == 1:
         skills = MAGE_ATTACK_SKILLS
+    elif p.job == 0:
+        skills = [s for s in (25, 26) if s in p.skills]
+        if not skills:
+            return None
     else:
         return None
     best = None
