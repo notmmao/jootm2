@@ -18,6 +18,7 @@ from pathlib import Path
 
 from wiki.core.data import Data, NEED_EXPS, i, norm_item, safe_name
 from wiki.core.render import _calc_rate, _rate_text
+from wiki.data.differences import DIFF_ROWS
 from wiki.data.formulas import FSTATE, FORMULA_GROUPS
 from wiki.data.jobs import JOB_NAME, JOB_NAME_LIST
 from wiki.data.mapinfo_flags import FLAG_INFO, MAPINFO_FLAGS
@@ -294,6 +295,26 @@ def md_drops(d: Data) -> str:
     return '\n'.join(L)
 
 
+def md_differences(d: Data) -> str:
+    L = _head('本服差异',
+              '本服相对原版（Delphi 蓝本）有意做出的调整登记表（Markdown 版本，与 HTML 版同源）。'
+              'bug 修复与向原版对齐的改动不在此列。')
+    L += [md_table(['日期', '对象', '原版行为', '本服调整', '动机'],
+                   [list(r) for r in DIFF_ROWS]), '']
+    return '\n'.join(L)
+
+
+def md_mods(d: Data) -> str:
+    from wiki.pages.mods import load_mods
+    rows = load_mods()
+    L = _head('模组',
+              '线上启用的 mod 内容包清单（Markdown 版本，与 HTML 版同源，按部署顺序）：'
+              '来源 mods.server.json，本地未启用的不列。')
+    L += [md_table(['mod', '名称', '版本', '简介'],
+                   [[r['id'], r['name'], r['version'], r['desc']] for r in rows]), '']
+    return '\n'.join(L)
+
+
 def md_summons(d: Data) -> str:
     L = _head('召唤兽升级',
               '骷髅 / 神兽 / 诱惑怪共用一套升级规则与召唤池。等级上限 = 施法技能等级 × 2 + 1，'
@@ -476,6 +497,8 @@ def root_llms_txt(d: Data) -> str:
          '- [怪物分布](dist.md): 每张图的怪物种类与数量汇总',
          f'- [掉落](drops.md): 按怪物与按物品双向掉落表（{len(d.drops)} 张 MonItems 表）',
          '- [召唤兽升级](summons.md): 骷髅 / 神兽 / 诱惑怪的升级规则与逐级属性',
+         '- [本服差异](differences.md): 本服相对原版有意调整的登记表',
+         '- [模组](mods.md): 本服 mod 内容包清单（启用状态 / 简介）',
          '- [武器祈炼](weapon-upgrade.html): 武器升级流程、成功率与材料折算（手工维护页，仅 HTML）',
          '', '## 分区索引', '',
          f'- [地图明细索引](maps/llms.txt): {len(d.map_title)} 张地图的明细页'
@@ -549,6 +572,8 @@ AGGREGATE_MD = (
     ('dist.md', md_dist),
     ('drops.md', md_drops),
     ('summons.md', md_summons),
+    ('differences.md', md_differences),
+    ('mods.md', md_mods),
 )
 
 

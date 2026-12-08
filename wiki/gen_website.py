@@ -15,7 +15,7 @@
 本文件只做 CLI 编排；实现分层：
   wiki/data/   纯数据表（公式 / 技能系数 / 地图标志 / 召唤兽规则 / 职业与物品口径）
   wiki/core/   数据装载、渲染辅助、图标与地图底图、地图标注覆盖层
-  wiki/pages/  各页面域（首页 / 物品 / 技能 / 怪物 / 地图 / NPC / 分布 / 掉落 / 召唤兽）
+  wiki/pages/  各页面域（首页 / 物品 / 技能 / 怪物 / 地图 / NPC / 分布 / 掉落 / 召唤兽 / 本服差异 / 模组）
   wiki/static/ 手工维护页（原样复制进站点）
 scripts/ 保留同名薄转发入口供历史调用方使用。
 """
@@ -35,18 +35,21 @@ from wiki import assets as A                                          # noqa: E4
 from wiki.core.data import Data                                       # noqa: E402
 from wiki.core.icons import render_map_images, sync_icons             # noqa: E402
 from wiki.llms import write_llms                                      # noqa: E402
+from wiki.pages.differences import page_differences                   # noqa: E402
 from wiki.pages.dist import page_dist                                 # noqa: E402
 from wiki.pages.drops import page_drops                               # noqa: E402
 from wiki.pages.index import page_index                               # noqa: E402
 from wiki.pages.items import page_items                               # noqa: E402
 from wiki.pages.maps import page_maps                                 # noqa: E402
 from wiki.pages.monsters import page_mon_detail, page_monsters        # noqa: E402
+from wiki.pages.mods import page_mods                                 # noqa: E402
 from wiki.pages.npcs import page_npcs                                 # noqa: E402
 from wiki.pages.skills import page_skills                             # noqa: E402
 from wiki.pages.summons import page_summons                           # noqa: E402
 
 PAGES = (page_index, page_items, page_skills, page_monsters, page_mon_detail,
-         page_maps, page_npcs, page_dist, page_drops, page_summons)
+         page_maps, page_npcs, page_dist, page_drops, page_summons,
+         page_differences, page_mods)
 
 
 def resolve_tree(arg: str | None) -> Path:

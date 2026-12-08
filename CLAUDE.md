@@ -37,6 +37,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 7. 实际调查发现 `GAME.md` 有误时，必须提供证据（明确蓝本的 `.pas` 行号、常量、截图或实验记录）再更新文档，并保留必要的变更说明。
 8. 原版规格与重制版设计决策分开记录，不得混为一谈。`docs/GAME_DATA_REFERENCE/` 是 996/官服实测资料，**不是 Delphi 原版权威**，只能用于定位差异与生成假设，不得据此硬改数值。
 9. 只有新增或纠正原版证据、解决 `UNKNOWN`、确认蓝本差异时才更新 `GAME.md`；测试数字、提交 hash、当前失败清单、消息/条目数量、实现进度与每轮修复结果只更新 `HANDOFF-PYSERVER.md`，不得复制进 `GAME.md`。
+10. **凡对原服做出有意调整（数值 / 机制定制，用户拍板），落地时必须同步登记到 wiki「本服差异」页**：在 `wiki/data/differences.py` 的 `DIFF_ROWS` 最前追加一行（日期 / 对象 / 原版行为 / 本服调整 / 动机），并重跑 `D:\Python310\python.exe wiki/gen_website.py --skip-existing-maps` 重建。该页是本服与原版差异的唯一公开登记处；排查「与原版不一致」时先查它，查无登记才按 bug 处理。bug 修复与向原版对齐的改动不登记。**该页对外发布**：五个字段不得出现 HANDOFF 小节、提交 hash 等仓库内部引用，追根依据（HANDOFF 轮次）写在该条目的行内注释里。
 
 **证据等级与实现状态的关系**：`GAME.md` 的 `VERIFIED`/`SOURCE`/`INFERRED`/`UNKNOWN` 只描述原版证据强度；`HANDOFF` 系文档的 `[数据]/[EXE]/[简化]`、`[实现: …]`、`TODO(规则核实)`、`MVP 暂定` 描述结论来源或当前实现状态。两者正交，不得用当前实现反向证明原版行为，也不得把每轮实现状态复制进 `GAME.md`。
 

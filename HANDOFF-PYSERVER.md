@@ -192,3 +192,13 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 ## §271 活动状态快照 eventStatus：活动中登录恢复 BGM + 常驻状态指示器（2026-12-08）
 
 本轮主体是 mod 活动（怪物攻城/外服入侵）能力，详见 `HANDOFF-MODS.md` §14 与 §10.7（eventStatus 通用契约）：核心 `world.py` 新增活动状态登记表 `set_event_state`/`push_event_status`，`service.py` 登录链路补发快照；前端 `SoundManager.mjs`（eventStatus 恢复 BGM）与 `PlayScene.mjs`（右上角常驻胶囊 + 点击详情面板）各加一个 case；两 mod 在 phase 变化与统计变化点注册快照（签名比对防刷屏）。部署两步（镜像重建 + mod 目录 scp）缺一不可。验证数字见 `HANDOFF-MODS.md` §14。**未提交**。
+
+## §272 wiki 新增「本服差异」页并立登记规则（2026-12-08）
+
+- **背景**：用户要求在 wiki 上新增一个页面记录本服相对原服的有意调整（首个条目：2026-12-07 弓箭守卫 AC/MAC 归零），并在 `CLAUDE.md` 立规则，要求今后凡对原服的调整都登记到该页。只登记用户拍板的本服定制，不深挖历史差异。
+- **实现**：数据表 `wiki/data/differences.py`（`DIFF_ROWS` 五元组：日期/对象/原版行为/本服调整/动机与依据，新条目按时间新→旧插最前）+ 页面 `wiki/pages/differences.py`（`differences.html`）；按「新增聚合页同步三处」注册：`gen_website.py` PAGES、`llms.py`（`md_differences` + AGGREGATE_MD + 根 llms.txt 核心页面列表）、`assets.py` NAV（本服差异，置于召唤兽与祈炼之间）。HTML 与 Markdown 共用 `DIFF_ROWS` 单一数据源。
+- **CLAUDE.md 规则**：GAME.md 规格节新增第 10 条——凡对原服有意调整，落地时必须在 `wiki/data/differences.py` 登记并重跑生成器；该页是差异唯一公开登记处，排查「与原版不一致」先查它，查无登记才按 bug 处理。
+- **验证**：`wiki/gen_website.py --skip-existing-maps` 重建成功（页面 768 个），`differences.html`/`differences.md` 内容正确、导航与根 llms.txt 均有入口；`scripts/test_content_filter.py` 45/0 PASS。数据核实：`Monster.csv` 三行 race112（弓箭手 106/弓箭护卫 112/恶魔弓箭手 146）AC/MAC 均为 0，与登记一致。**未提交**（产物 `data/website` gitignored，线上 wiki 待下次部署同步）。
+- **追加（同日，用户要求）**：mod 内容包系统也登记进本服差异页（2026-12-01 条目：整体新增系统 + 号段占用，依据 HANDOFF-MODS §2/§3/§4）；重建后页面「2 条登记」，`test_content_filter.py` 复跑 45/0 PASS。
+- **追加二（同日，用户要求）**：新增模组独立页 `wiki/pages/mods.py`（`mods.html`/`mods.md`），列出全部 7 个内容包（启用 mod 按 mods.json 加载顺序在前 + 未启用目录按名排后），列 = mod id / 名称 / 版本 / 状态（「本地」读 mods.json、「线上」读 mods.server.json 部署清单双口径）/ 简介（readme.md「期望」段首段）。同三处注册 + 根 llms.txt；数据直接读 mods/ 清单文件（事实陈列不含公式，不走 pyserver/mods.py 运行期加载）。初版曾带「内容统计」列，用户反馈不必要已删；随后口径改为**只列线上启用的 mod**（读 mods.server.json 部署清单，按部署顺序，删「状态」列，本地未启用的 ddtl-sample/chenchen5/wagon 不上站）。重建后页面 769 个、llms 747 个，`test_content_filter.py` 45/0 PASS。
+- **追加三（同日，用户要求）**：本服差异页去仓库内部引用——wiki 是对外内容，「依据：HANDOFF-MODS §12 / 提交 3924724」等全部从页面移除；追根依据改为 `wiki/data/differences.py` 每条的行内注释（内部可查、不上站），表头「动机与依据」改「动机」，mod 条目顺带去掉 AtlasLib 库名与 raw>0 实现细节。`CLAUDE.md` 第 10 条同步补「该页对外发布，字段不得出现 HANDOFF / 提交 hash」的硬约束。回归 45/0 PASS。
