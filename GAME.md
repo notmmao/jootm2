@@ -1,7 +1,7 @@
 # GAME.md — 《热血传奇》（Mir 2 / 1.80 风格）原版行为规格
 
 > 本文档记录**原版游戏实际如何运行**，作为 jootm2 复刻开发的行为依据与验证标尺。它不是策划案、当前实现清单或任务列表。
-> 建立日期：2026-12-03。最近证据复核：2026-12-03。
+> 建立日期：2026-12-03。最近证据复核：2026-12-08。
 >
 > **更新边界**：本文只维护相对稳定的原版行为、蓝本差异与证据，取得新证据时阶段性更新。测试 PASS/FAIL、提交 hash、当前消息/条目数量、当轮修复进度等易变状态一律写入 `HANDOFF-PYSERVER.md`，不在本文维护。
 >
@@ -149,7 +149,11 @@ else:                              exp - Round((exp/15) * (player_level - (mon_l
 - `SOURCE（GameOfMir 旁支）` 怪物掉落判定 `Random(MonItem.MaxPoint) <= MonItem.SelPoint`（`UsrEngn.pas:1549-1581`、`LocalDB.pas:1387/:1415-1416`）；MonItems 行格式、金币数量与耐久细节有 L3 二手记录，火炬待逐项复核。
 - `SOURCE` 样例怪物（L7 `Monster.csv:7/9`）：稻草人 Lv10/EXP36/HP25/DC1-2；沃玛战士 Lv30/EXP780/HP265/DC14-28。样例物品（L7 `StdItems.csv:3-8`）：金创药(小量) HP+20、魔法药(小量) MP+30、布衣 AC2-2/MAC0-1、木剑 DC2-5；药品 AC=HP、MAC=MP（`docs/GAMEDATA_GUIDE.md:187-198`）。
 - `SOURCE` 火炬玩家死亡背包按 `Random(3)=0` 逐件判掉，`PKLevel>=2` 时 `boDropall` 允许全掉（`ObjBase.pas:2395-2398/:2424`）。丢金币允许全丢的火炬依据见 `ObjBase.pas:6794-6804`；GameOfMir 的拒绝全丢属于旁支差异。
-- `UNKNOWN` 武器升级的火炬公式尚未逐行核对；本服当前公式与验证结果只记 `HANDOFF-PYSERVER.md`。
+- `SOURCE` 火炬 NPC 普通修理：入口 `CM_USERREPAIRITEM` → `TUserHuman.ServerGetUserRepairItem`（校验同图且 NPC 距离 ≤15 格，火炬 `ObjBase.pas:12195-12197/:13592/:13606`）→ `TMerchant.UserRepairItem`（火炬 `ObjNpc.pas:2746-2811`）。修理价 `cost := Round((price div 3) / DuraMax * (DuraMax - Dura))`，DuraMax=0 时取整价（`:2766-2779`）；StdMode 43（矿石）不可修（`:2775`）；城主商人收 5% 税（`:2784-2785`）。修理本体为 `DuraMax -= (DuraMax-Dura) div 30; Dura := DuraMax`（`:2800-2801`）——**普通修理单调减小持久上限，永不恢复**。GameOfMir 同式（其 `ObjNpc.pas:2483-2484`），除数可配置 `nRepairItemDecDura`（默认 30），且满持久直接 FAIL 不扣钱（`:2453`）；火炬无此检查但 (0) div 30=0 等效无损耗。
+- `SOURCE` 火炬特殊修理（`LatestNpcCmd='@s_repair'`）：修理价 ×3，且**仅允许武器（StdMode 5/6）**，非武器特修按作弊拦截并记 'SRepair Bug Try'（`ObjNpc.pas:2767-2773`）；修理只 `Dura := DuraMax` 补满、不动上限（`:2787-2791`，`:2789-2790` 留有更狠的减上限公式但已注释停用）。GameOfMir 旁支不限定 StdMode，靠脚本能力头 `m_boS_repair` 控制（其 `ObjNpc.pas:2431-2438/:2476-2480`），两者不得混写。
+- `SOURCE` 火炬修理油经 `TCreature.UseScroll` 分派（`ObjBase.pas:3203-3214`）：修复油 Shape 9 → `RepaireWeaponNormaly`（`:3279-3294`）取 `repair = Min(5000, DuraMax-Dura)`，`DuraMax -= repair div 30`、`Dura += repair`——上限照样降、单次最多补 5000；特殊修复油 Shape 10 → `RepaireWeaponPerfect`（`:3296-3305`）`Dura := DuraMax` 上限无损。两者均直修当前佩戴武器、不经 NPC。
+- `SOURCE` 原版恢复/增大 DuraMax 的玩法机制只有两条：武器升级高纯度矿石（见下条）与掉落极品随机升级（4.7，Dura 与 DuraMax 同加）。GM 命令 `ChangeWeaponDura` 直接设 `DuraMax := n*1000` 属工具非玩法（`ObjBase.pas:11631-11638`）；NPC 脚本命令与 AniCount/SpecialPwr 均无修改持久的证据（grep 无 `DuraMax :=` 的脚本分支、无 AniCount/SpecialPwr 与 Dura 的交互）。
+- `SOURCE` 火炬武器升级的**持久分支**：矿石纯度换算 durapoint（取纯度最高的 5 块，`ObjNpc.pas:2230-2237`）经 `PrepareWeaponUpgrade` 记录（`:2295`），取回时按 durapoint 调整上限（`:2341-2363`）：`0..8` → `DuraMax>3000` 减 3000 否则减半（`n := _MAX(3000, DuraMax div 2)` 计算但未使用的死变量）；`9..15` → `Random(durapoint)<6` 时减 1000；16..17 为 case 缺口、上限不变；**`18..255` → `Random(durapoint-18)` 命中 `1..4/+1000`、`5..7/+2000`、`8..255/+4000`——高纯度矿石可增大上限**。该分支独立于升级成败（成败只改 Desc[10] 的 DC/MC/SC，`:2366-2379`）。GameOfMir 对应段未逐行比对。武器升级成败对 DC/MC/SC 的完整掷骰公式仍为 `UNKNOWN`。
 
 ### 4.6 成长机制
 
@@ -169,7 +173,7 @@ else:                              exp - Round((exp/15) * (player_level - (mon_l
 
 - `SOURCE` 原版掉落使用 MonItems 配置；项目当前文件编码、局部倍率与调整历史见 `HANDOFF-PYSERVER.md`，不作为原版概率证据。
 - 黄圈/绿圈精英、周末双倍及两者互斥策略均为**本服定制**，当前数值和实现状态只维护在 `HANDOFF-PYSERVER.md`，本文不跟踪。
-- `SOURCE（GameOfMir 旁支）` 怪物掉落普通极品：每条适用掉落独立 `Random(10)=0` 后进入 `RandomUpgradeItem`（`UsrEngn.pas:1578-1589`）；点数由 `GetRandomRange` 的 n 次 Bernoulli 生成（`ItmUnit.pas:183-369`）。火炬是否存在同一入口尚未复核，不能写成火炬已证实；本服实现见 HANDOFF §239。
+- `SOURCE` 火炬掉落极品入口：生成地面物品时 `if Random(10)=0 then UserEngine.RandomUpgradeItem(pu)`（火炬 `ObjBase.pas:9729-9730`），`TUserEngine.RandomUpgradeItem` 见火炬 `UsrEngn.pas:594`；武器分支（火炬 `ItmUnit.pas:81-85`）`Random(3)<2` 时 `n=(1+up)*2000`，Dura 与 DuraMax **同加**、封顶 65000，衣服/首饰等其余类别有同类公式（火炬 `ItmUnit.pas:122/:156/:189/:222/:247/:280/:313`）。GameOfMir 旁支为「每条适用掉落独立 `Random(10)=0`」（其 `UsrEngn.pas:1578-1589`），点数由 `GetRandomRange` 的 n 次 Bernoulli 生成（其 `ItmUnit.pas:183-369`）；两蓝本触发粒度是否一致未逐行比对。本服实现见 HANDOFF §239。
 - `UNKNOWN` 火炬僵尸系技能书的原始概率尚未与当前 MonItems 逐文件比对。Git 回滚只能证明恢复本服历史数据，不能单独证明“逐字节恢复原版”；调整历史见 HANDOFF。
 - `SOURCE（GameOfMir 旁支）` 商店存在 `List20.Delete(ii)` 扣库存路径；火炬库存/动态价格需结合 `Market_Saved`、`Market_Prices` 另行复核。本服是否扣库存见 HANDOFF 已知缺陷。
 

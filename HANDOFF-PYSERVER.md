@@ -202,3 +202,12 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **追加（同日，用户要求）**：mod 内容包系统也登记进本服差异页（2026-12-01 条目：整体新增系统 + 号段占用，依据 HANDOFF-MODS §2/§3/§4）；重建后页面「2 条登记」，`test_content_filter.py` 复跑 45/0 PASS。
 - **追加二（同日，用户要求）**：新增模组独立页 `wiki/pages/mods.py`（`mods.html`/`mods.md`），列出全部 7 个内容包（启用 mod 按 mods.json 加载顺序在前 + 未启用目录按名排后），列 = mod id / 名称 / 版本 / 状态（「本地」读 mods.json、「线上」读 mods.server.json 部署清单双口径）/ 简介（readme.md「期望」段首段）。同三处注册 + 根 llms.txt；数据直接读 mods/ 清单文件（事实陈列不含公式，不走 pyserver/mods.py 运行期加载）。初版曾带「内容统计」列，用户反馈不必要已删；随后口径改为**只列线上启用的 mod**（读 mods.server.json 部署清单，按部署顺序，删「状态」列，本地未启用的 ddtl-sample/chenchen5/wagon 不上站）。重建后页面 769 个、llms 747 个，`test_content_filter.py` 45/0 PASS。
 - **追加三（同日，用户要求）**：本服差异页去仓库内部引用——wiki 是对外内容，「依据：HANDOFF-MODS §12 / 提交 3924724」等全部从页面移除；追根依据改为 `wiki/data/differences.py` 每条的行内注释（内部可查、不上站），表头「动机与依据」改「动机」，mod 条目顺带去掉 AtlasLib 库名与 raw>0 实现细节。`CLAUDE.md` 第 10 条同步补「该页对外发布，字段不得出现 HANDOFF / 提交 hash」的硬约束。回归 45/0 PASS。
+- **提交与发布（2026-12-08 11:50 用户授权）**：提交 `1490016 [文档] wiki 新增本服差异页与模组页并立登记规则`（8 文件 +180/−3）；`bash scripts/publish_wiki.sh --fast`（跳过重建，压缩现有 data/website 后发布——图片未动只更新 html/md）推送 list2/mir2-wiki 成功，线上检查初始 `differences.html` 404 属 Vercel 构建延迟，约 10 秒后复查 `differences.html` / `mods.html` / `differences.md` / `mods.md` 均 200，线上生效。
+
+## §273 修理持久机制取证：普通修理掉 DuraMax 属原版机制，GAME.md 新增规格（2026-12-08）
+
+- **背景**：用户问「装备修理减最大持久是否原版机制、有无恢复/增大上限的机制」。jootm2-probe 探针对火炬（最高权威）取证、GameOfMir 旁证，关键行号经主会话抽查原文核实。
+- **取证结论**：① 火炬普通修理 `DuraMax -= (DuraMax-Dura) div 30; Dura := DuraMax`（`ObjNpc.pas:2800-2801`）——**掉上限是原版机制**，上限单调下降；修理价 `(price div 3)/DuraMax*(DuraMax-Dura)`，矿石不可修，城主商人 5% 税。② 特殊修理价格 ×3 且火炬仅限武器 StdMode 5/6、只补满不掉上限（`ObjNpc.pas:2767-2791`）；GameOfMir 不限 StdMode 靠能力头。③ 修复油/特殊修复油对应火炬 `RepaireWeaponNormaly/Perfect`（`ObjBase.pas:3279-3305`），与 pyserver 一致。④ 恢复/增大上限的原版玩法机制只有两条：**武器升级高纯度矿石（durapoint 18+ 可 +1000~4000，`ObjNpc.pas:2341-2363`）**与掉落极品随机升级（Dura/DuraMax 同加，火炬 `ObjBase.pas:9729-9730` → `ItmUnit.pas:81-85`）。
+- **pyserver 对照**：`handlers_npc.py:403-433`、`handlers_items.py:333-372` 与火炬一致；唯一口径差是**特殊修理未限定 StdMode 5/6**（`_repair_allowed` 走 GameOfMir 能力头口径，torch 会拦非武器特修），待用户拍板是否收紧。
+- **改动**：GAME.md §4.5 新增 5 条 `SOURCE`（普通修理/特殊修理/修理油/DuraMax 恢复机制总览/武器升级持久分支）；§4.5 原「武器升级 UNKNOWN」条目升级为持久分支 `SOURCE`（成败 DC/MC/SC 公式仍 UNKNOWN）；§4.7 极品掉落条目补火炬入口证据（原标「火炬未复核」）；文档头复核日期更新为 2026-12-08。纯文档改动，无代码变更，无回归可跑。
+- **未提交**（等用户授权）。
