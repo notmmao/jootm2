@@ -236,3 +236,30 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **背景**：用户要求「afk 中如果因为长期没有经验而中断——可能是怪物刷新比较慢，改为离线一段时间后上线，例如 15 分钟」。查证：**休整-复挂机制 §230 轮已存在**（`_tick_progress` 零进展 → 赶路宽限 3 次 → `_begin_rest` 角色退场、会话保持、到时 `_resume_rest` 重登进图——退场期间地图满编清怪后重进即刷新，正是「怪刷得慢」的对症兜底），但默认**休整 10 分钟、单轮上限 3 次**，用尽仍走「长时间没有获得经验，托管已停止」停机。用户拍板后调默认值。
 - **改动（config.py:163-164/:407-408 + afk.py getattr 兜底同步）**：`afk_stall_relogin_minutes` 10→**15**；`afk_stall_relogin_max` 3→**10**（合计最长 150 分钟等刷新才熔断）。保留停机兜底**不是无限休整**：休整期不扣修炼分钟，若某图彻底死掉（如锚点图怪被全清+MonGen 空），无限休整会让会话成僵尸永不结算——历史上「2885 轮空转」老坑（`_supply_check_trigger` 注释）。`config/config.properties` 无覆盖键，改默认即生效；两键仍可按玩家需要经 `afk.stallReloginMinutes`/`afk.stallReloginMax` 覆盖。**在线托管（autopilot）的停机路径未动**（用户点名 afk；在线托管停机会直接可见，不存在"中断了用户不知道"问题）。
 - **验证**：test_afk_stall_recovery **18/18**（用例显式传参不依赖默认值）、test_afk_offline **57/0**、test_pyserver **152/0**。零进展熔断→休整→复挂链路已有专项回归覆盖，未另起实服长时段实测（等刷新周期为分钟级，白天短测无意义），待用户夜间实测观察「下线等待地图刷新 · 15 分钟后继续」状态与日志 `rest_begin/rest_end` 事件。
+
+
+## §277 每日额度/领取换日点改早 8 点（2026-12-09 用户拍板）
+
+- **需求**：玛法领路人领取事件（令牌 + 每日金币补助）与挂机每日额度重置统一到**早上 8 点**（原为午夜 0 点自然日）。凌晨 0–8 点仍算前一天——熬夜挂机不用等零点，也不会 7 点被重置。
+- **改动（afk.py）**：`today()` 由裸 `strftime("%Y-%m-%d")` 改为「localtime 小时 < `DAILY_RESET_HOUR`(=8) 则日期回退一天」。`today()` 是全部记账日期键的唯一入口——`claim_gift`/`claim_gold`（claim_date/gold_claim_date）、`state_info`（usedToday/claimToday/dailyRemaining）、`promote` 结算（used_date）、npc_script `checkafk claim|gold` 五处自动统一生效，无需逐处改。**afk_log 日志文件名仍按自然日**（afk_log.py 独立 strftime），两者语义不同，注释已写明勿混用。时区跟容器走（线上 TZ=Asia/Shanghai 已确认 date 输出 CST）。
+- **文案**：玛法领路人-0/-3.txt 两处「明天再来吧」→「每天早8点刷新后再来吧」（UTF-8 BOM 保持）。
+- **验证**：边界单测模拟 07:30→前一天 / 08:30→当天 / 00:30→前一天 PASS；回归 test_afk_offline **57/0**（跨天模拟用显式写库日期，不依赖 today 实现）、test_afk_supply **101/0**、test_afk_maintain **53/0**、test_npc_mafa_guide **20/0**、test_afk_log **50/0**、test_pyserver **152/0**。**未提交、未部署**（gamedata 改动需镜像重建才上线，等用户指示）。
+
+## §278 掉落分析 Agent + 测试1 虫洞 D601 复盘 + 清包技能书三档方案（2026-12-09）
+
+- **掉落分析 Agent（任务2要求「先整理 Agent」）**：新建项目级 `jootm2-drop-analyst`（`.workbuddy/agents/` 与 `.claude/agents/` 同一硬链接文件），职责=「某图为什么没爆装备」五分类取证（A 表薄 / B 表未加载 / C 拾取缺失 / D 归属过期 / E 死亡掉落误判），固化数据来源（ops-logs/drop JSONL × MonItems × game_rates × StdItems）与「金币条目反推击杀数」方法论；配套可执行工具 **`scripts/drop_analysis.py`**（期望-实测对账表 + MonItems 文件名 stem 加载校验，历史坑 §274 纳入自动警示）。
+- **测试1（id 23，战士 lv28）虫洞=D601 地牢南一层复盘**（线上日志已拉 `data/tmp/ceshi1/`，报告 `docs/AFK-D601-CESH1-REPORT.md`）：①「爆装备」= 12-09 05:52/05:55 **两次死亡掉落**（零 item_broken，duraMax 无归零；凌风死于 DropUseItems 1/30 掷中），非磨损爆掉，掉落物 1h TTL 已消失——现行 handle_death 链路行为正确。②「没掉落」= 虫怪 MonItems 本就 1/7500~1/40000 薄表，窗口 ~250 杀期望 0.3 件、实测 1 件，逐项对上，**非 bug**；69 金币 + 6 药水（×10 变体表）拾取归属全部正常。③**真缺陷（待拍板）**：补给 goto_anchor 阶段 `_supply_tick_frame` 不跑 `_maybe_unbind`，且触发判据把未拆包×6 计入 → 背包 5 包金创药（折 30 瓶）不判缺药，血线 9% 裸奔回城连死两次；建议补给状态机内允许紧急拆包/喝包。④技能书修理噪音 24 条/轮（背包扫描只排 stdMode 0/31）——修复并入三档方案。
+- **清包技能书三档方案（任务1，`docs/BAG-CLEAN-BOOK-PLAN.md`，待拍板未实施）**：一档全清 = 跨职业不可学书（Magic.csv Job 过滤）+ 已学残留重复书（学会即消耗 handlers_items.py:211，残留=纯垃圾），优先卖、无收购商人则丢弃（绕 junk 价格帽）；二档留一 = 陈家铺子货架 7 本基础书未学种（= 现行 may_sell_book，判据仍用货架 goods 不用 _sell_price）；三档全留 = 本职业未学书 + Magic.csv 无对应 6 本（天尊/惊寂系）+ StdMode 41。两条链路（MAINT_CLEAN / 离线 _supply_sell）共用 `book_tier(w,p,t)`，同步把书加进修理扫描排除项 (0,31)→(0,31,4,41)。41 本书全量分职业分档表已核对 StdItems × Magic × 货架 goods 三源。
+
+## §279 清包技能书规则改「按书架分档」（2026-12-09 用户拍板，替换 §278 的三档草案）
+
+- **口径**（与职业无关，判据=两份 NPC 货架 goods 清单）：一档=陈家铺子老板(5Bbo)货架 7 本**全清**（含治愈术）；二档=流浪学者(5Ybo)货架独有 15 本（抗拒火环/地狱火/雷电术/疾光电影/灵魂火符/幽灵盾/神圣战甲术/刺杀剑术/召唤骷髅/隐身术/集体隐身术/诱惑之光/瞬息移动/火墙/爆裂火焰）**背包留一**，且**仓库已有同名书则背包全清**；三档=不在任一货架的 19 本（天尊/惊寂系、命运之书、血剑碎块等）**全留**。
+- 附带项不变：技能书（stdMode 4/41）加入补给修理扫描排除项。
+- `docs/BAG-CLEAN-BOOK-PLAN.md` 已按用户要求重写为简洁版（只留规则+分档结果表，删实现细节/职业矩阵）。41 本分档经 StdItems.csv × 5Bbo/5Ybo goods 实测核对，无货架书缺失于 StdItems。**待实施**。
+
+## §280 补给帧拆包 + home 优先补给城 + 危险喝卷保命（2026-12-09 测试1 死亡链修复，已实施）
+
+- **「为什么没有带回城卷」定案**：不是没带，是**带了却被设计互斥挡住**。测试1 `home_map=3`（盟重），而 `_supply_town_map` 跨图兜底=配置 `afk.supplyTownMap=0`（比奇）；`_supply_try_town_scroll` 有硬校验 **town==home**（回城卷落点=home，town≠home 喝了反而传错城）→ D601 阶段永远拒喝（12-09 日志实证：03:42 起 D601 阶段零 `supply_scroll` 事件，而 12-08 D401 阶段每轮都有；白天 home 从比奇漂到盟重是断点）。05:45 紧急链路 `_find_town_scroll`（不校验 home）喝掉一张传回盟重，第二张随 05:52 死亡掉落离场（ops 日志不含玩家死亡掉落，推断），终局背包卷=0（线上实查）。
+- **三处修复（afk.py OfflinePilot）**：①`_supply_tick_frame` 在 `_survive` 前补跑 `_maybe_unbind`——直接堵死「背包 5 包金创药、散红=0、血线 9% 走门链回锚点连死两次」主死因；②`_supply_town_map` 跨图兜底改「**优先 home_map**（须与当前图有门链可达且不等于当前图），否则回落配置」——home 在哪补给城就在哪，喝卷校验天然成立（盟重实查 3 家卖卷商人+药店老板 goods 齐全，probe 实测）；③`_on_danger_no_potion` 补给途中分支：散药=0 且有真回城卷（shape3）且本轮未用 → **喝卷保命**继续状态机（原来是只刷「血线危险」状态硬扛赶路）；同时非补给分支的紧急用卷补落 `emergency_scroll` 日志（含 item/map/hp/state）——原来这条链路用了也不记，复盘无法区分「有卷没用/用了没记」。
+- **测试**：test_afk_supply 新增 3e（补给帧拆包）、3f（危险喝卷+本轮防连发+home 优先 town 三断言，含 place 到 D601 走真实门链判据），**107 PASS / 0 FAIL**；offline 57、maintain 53、afk_log 50、mafa 20、pyserver 152 全绿。
+- **虫洞掉落修正推荐（任务2-2）**：`docs/WORM-DROP-FIX.md`——四张基础虫怪表（蜈蚣/黑色恶蛆/跳跳蜂/巨型蠕虫）按 176 基线补差（只加不减、剔除 NeedLevel≥30 骷髅档防倒灌），修后 2.5~6.5 装备/百杀 vs 现行 ~0.1；候选整文件已生成 `data/tmp/worm-drop-fix/`（现表原文+追加段），待拍板拷入 gamedata。**未提交、未部署**。
