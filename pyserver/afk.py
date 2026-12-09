@@ -51,8 +51,21 @@ def sample_equip_dura(w, p) -> dict:
     return out
 
 
+# 每日额度/领取的「换日」时刻 = 早上 8 点（用户 2026-12-09：玛法领路人
+# 领取事件与挂机每日额度统一 08:00 重置，不再按午夜 0 点）。凌晨仍算前一天，
+# 熬夜挂机的角色不用等零点、也不会 7 点就被重置。时区跟容器走（线上
+# compose 已设 TZ=Asia/Shanghai，§264；§123 记录过 UTC 误判教训）。
+# 只影响记账日期键（claim_date / used_date / gold_claim_date 与 checkafk
+# 脚本条件）；afk_log 的日志文件名仍按自然日，两者语义不同勿混用。
+DAILY_RESET_HOUR = 8
+
+
 def today() -> str:
-    return time.strftime("%Y-%m-%d")
+    """额度/领取记账用的「业务日」：早 8 点前归前一天。"""
+    ts = time.time()
+    if time.localtime(ts).tm_hour < DAILY_RESET_HOUR:
+        ts -= 86400
+    return time.strftime("%Y-%m-%d", time.localtime(ts))
 
 
 # ---- 补给闭环（docs/OFFLINE-AFK-PLAN.md §3.4 v2）------------------------
@@ -647,12 +660,21 @@ class OfflinePilot(AutoPilot):
         实测占掉挂机 88% 的时间、2 小时只打 55 只怪。只要当前图能「买药 + 卖货」
         就地完成，就没必要折腾回城——这也更贴合托管「少走多看」的期望。
         地图切换/标定由 ``afk.supplyTownMap`` 保留为兜底（本地不满足时生效）。
+
+        2026-12-09 测试1 D601 复盘（§280）：跨图补给优先走 **home_map**——
+        回城卷的落点就是 home（原版语义），只有补给城 == home 时「喝卷回城」
+        才可用（``_supply_try_town_scroll`` 的同名校验）；补给城配成比奇而
+        home 在盟重的号，从 D601 只能沿门链徒步，回锚点路上血线危险连死两次。
+        盟重自带 3 家卖卷商人 + 药店老板（实测 goods 齐全），是更好的默认。
         """
-        fallback = str(getattr(srv.config, "afk_supply_town_map", "0") or "0")
         if w is not None and p is not None and p.map is not None:
             if self._can_supply_locally(srv, w, p):
                 return p.map.name
-        return fallback
+            home = str(getattr(p, "home_map", "") or "")
+            if home and home != "default" and home != p.map.name \
+                    and supply_gate_route(w.gates_by_src, p.map.name, home) is not None:
+                return home
+        return str(getattr(srv.config, "afk_supply_town_map", "0") or "0")
 
     def _town_scroll_items(self, w, p) -> list:
         """背包里的**回城卷**（StdMode 3 / Shape 3）——注意与
@@ -825,7 +847,23 @@ class OfflinePilot(AutoPilot):
 
     def _on_danger_no_potion(self, srv, w, p, now: int) -> None:
         if self.supply_state:
-            # 补给赶路途中血线危险：继续赶路（城里安全区），不停机。
+            # 补给途中血线危险：默认继续赶路（城里安全区）。但走到这一步
+            # 意味着散药=0 且本拍拆包已试（_supply_tick_frame 先跑
+            # _maybe_unbind），再硬扛就是 12-09 测试1 的 14/375 血回锚点
+            # 被追死。有真·回城卷（shape3，落点 home==补给城）时喝卷保命，
+            # 状态机到 home 后照常卖/买/回锚点（§280）。
+            scrolls = self._town_scroll_items(w, p)
+            if scrolls and not self.supply_scroll_used:
+                self.supply_scroll_used = True
+                srv._use_item(p.session, {"type": "useItem",
+                                          "makeIndex": int(scrolls[0].get("makeIndex", 0))})
+                self.manager._log_event(self, p, "emergency_scroll",
+                                        item="回城卷",
+                                        map=p.map.name if p.map else "",
+                                        hp=p.hp, max_hp=p.max_hp,
+                                        state=self.supply_state)
+                self.set_status("补给途中 · 血线危险 · 喝卷保命", now, force=True)
+                return
             self.set_status("补给途中 · 血线危险", now)
             return
         if self._supply_enabled(srv) and p.map is not None:
@@ -834,8 +872,15 @@ class OfflinePilot(AutoPilot):
             scroll = _find_town_scroll(w, p)
             if scroll is not None:
                 self._supply_begin(srv, w, p, now, "血量过低")   # 先记原图锚点
+                t_sc = _template(w, scroll)
                 srv._use_item(p.session, {"type": "useItem",
                                           "makeIndex": int(scroll.get("makeIndex", 0))})
+                # 12-09 测试1 复盘：这条紧急用卷链路原来不落日志，复盘时
+                # 无法区分「有卷没用」与「用了没记」（§280），补一条事件。
+                self.manager._log_event(self, p, "emergency_scroll",
+                                        item=(t_sc.name if t_sc else "?"),
+                                        map=p.map.name if p.map else "",
+                                        hp=p.hp, max_hp=p.max_hp)
                 return
         AutoPilot._on_danger_no_potion(self, srv, w, p, now)
 
@@ -1237,9 +1282,15 @@ class OfflinePilot(AutoPilot):
     # ---- 补给状态机骨架 -------------------------------------------------
 
     def _supply_tick_frame(self, srv, w, p, cfg, now: int) -> None:
-        """补给期间仍做装备维护与生存（喝药/道士治愈），战斗循环由状态机接管。"""
+        """补给期间仍做装备维护与生存（喝药/道士治愈），战斗循环由状态机接管。
+
+        2026-12-09 测试1 D601 复盘（§280）：补给买回来的常是「金创药(大)包」，
+        散药却已喝光——本帧原来不跑 ``_maybe_unbind``，角色就抱着 18 瓶血
+        在回锚点路上血线 9% 裸奔连死两次。缺药时先拆包再判生存。
+        """
         try:
             self._ensure_equipment(srv, w, p, now)
+            self._maybe_unbind(srv, w, p, now)
             self._survive(srv, w, p, cfg, now)
             if self.active:
                 self._supply_tick(srv, w, p, now)

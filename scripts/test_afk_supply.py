@@ -32,6 +32,7 @@ from pyserver.afk import (SUPPLY_BUY, SUPPLY_GOTO_ANCHOR, SUPPLY_GOTO_TOWN,  # n
                           NullSession, PACK_CONTENTS, _pick_potion_grade,
                           amulet_sheets, count_packed_potions, count_potions,
                           potion_keep, potion_pack_target, supply_gate_route)
+from pyserver.autopilot import PRESETS  # noqa: E402
 from pyserver.config import load  # noqa: E402
 from pyserver.db import Database  # noqa: E402
 from pyserver.service import GameService  # noqa: E402
@@ -342,6 +343,72 @@ def main() -> int:
         loose_mp = count_potions(w, pU)[1]
         check("缺散蓝自动拆包 → 散蓝 +6", bool(ok) and loose_mp >= 6,
               f"ok={ok} loose_mp={loose_mp}")
+
+        # ---- 3e. 补给帧内拆包（2026-12-09 测试1 D601 复盘 §280）----
+        # 事故链：买回「金创药(大)包」散药见底 → goto_anchor 血线危险，
+        # 但 _supply_tick_frame 原来不跑 _maybe_unbind → 抱着 6×N 瓶血渴死。
+        # 修复 = 补给帧每拍先拆包再判生存，此用例锁死该行为。
+        print("\n=== 3e. 补给状态帧内自动拆包 ===")
+        sV = FakeSession()
+        pV = login(srv, sV, "PackDie", job=0)
+        pV.level = 22
+        pV.max_hp = 200
+        pV.hp = 30                       # 血线危险区（<retreat_hp）
+        pV.bag.clear()
+        assert w.give_item(pV, "金创药(大)包", 1)   # 只有包，无散红
+        pilotV = make_offline(srv, pV, minutes=60)
+        pilotV.supply_state = SUPPLY_GOTO_ANCHOR
+        pilotV.supply_since = 10**9
+        pilotV.last_unbind_at = 0
+        pilotV._supply_tick_frame(srv, w, pV, pilotV.adjust_cfg(PRESETS["balanced"]),
+                                  10**9 + 5)
+        loose_hp_V = count_potions(w, pV)[0]
+        check("补给帧缺散红 → 本拍自动拆包（散红 +6）", loose_hp_V >= 6,
+              f"loose_hp={loose_hp_V} state={pilotV.supply_state}")
+
+        # ---- 3f. 补给途中血线危险 + 有卷 → 喝卷保命（§280）----
+        # 拆包救不了的场景（无包可拆）原来只刷状态硬扛，测试1 就是这么
+        # 14/375 血回锚点被追死的。断言：用卷 + 落 emergency_scroll 日志。
+        print("\n=== 3f. 补给途中血线危险喝卷保命 ===")
+        sW = FakeSession()
+        pW = login(srv, sW, "ScrollDie", job=0)
+        pW.level = 22
+        pW.max_hp = 200
+        pW.hp = 30
+        pW.bag.clear()
+        assert w.give_item(pW, "回城卷", 1)
+        pilotW = make_offline(srv, pW, minutes=60)
+        pilotW.supply_state = SUPPLY_GOTO_ANCHOR
+        pilotW.supply_since = 10**9
+        pilotW.last_unbind_at = 0
+        evsW = []
+        _orig_W = pilotW.manager._log_event
+        pilotW.manager._log_event = lambda pl, pp, kind, **f: (
+            evsW.append((kind, f)), _orig_W(pl, pp, kind, **f))[1]
+        # 先验 home 优先：把人挪到 D601（无商人图，本地补给不成立），
+        # home=3 且有门链 D601↔3 → town 应为 3（而不是 fallback 比奇 0）
+        pW.home_map = "3"
+        check("挪到 D601", place(srv, pW, 202, 179, "D601"), f"map={pW.map.name}")
+        town_W = pilotW._supply_town_map(srv, w, pW)
+        check("跨图补给优先 home_map（回城卷落点=home，town≠home 卷不可用）",
+              town_W == "3", f"town={town_W}")
+        check("挪回比奇", place(srv, pW, 324, 291, "0"), f"map={pW.map.name}")
+        pW.home_map = "0"      # 还原：本用例走默认比奇（新号 home=0）
+        pilotW._supply_tick_frame(srv, w, pW,
+                                  pilotW.adjust_cfg(PRESETS["balanced"]),
+                                  10**9 + 5)
+        used = any(k == "emergency_scroll" for k, _ in evsW)
+        scrolls_left = pilotW._town_scroll_items(w, pW)
+        check("无药可喝有回城卷 → 喝卷保命并落日志",
+              used and len(scrolls_left) == 0 and pilotW.supply_scroll_used,
+              f"used={used} left={len(scrolls_left)}")
+        pilotW._supply_tick_frame(srv, w, pW,
+                                  pilotW.adjust_cfg(PRESETS["balanced"]),
+                                  10**9 + 15)
+        check("本轮只用一次卷（supply_scroll_used 防连发）",
+              sum(1 for k, _ in evsW if k == "emergency_scroll") == 1,
+              str([k for k, _ in evsW]))
+        pilotW.manager._log_event = _orig_W
 
         print("\n=== 4. 满包触发补给：卖肉到账 → 买药到账 → 回锚点 ===")
         s2 = FakeSession()
