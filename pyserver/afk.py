@@ -1529,8 +1529,17 @@ class OfflinePilot(AutoPilot):
             if now - self.supply_last_act_at < SUPPLY_ACT_MS:
                 return
             self.supply_last_act_at = now
+            gold_before = int(getattr(p, "gold", 0) or 0)
             srv._sell_item(p.session, {"type": "sellItem", "npcId": npc.id,
                                        "makeIndex": int(cand.get("makeIndex", 0))})
+            # 卖货进账必须留痕（用户 2026-12-09：熊二「钱花完了」复盘——
+            # potion_buy 有 cost、卖出却只有事后余额，收支对不上账）。
+            self.manager._log_event(self, p, "item_sell",
+                                    item=getattr(cand_t, "name", "?") if cand_t else "?",
+                                    npc=getattr(npc, "name", ""),
+                                    income=int(getattr(p, "gold", 0) or 0) - gold_before,
+                                    gold=int(getattr(p, "gold", 0) or 0),
+                                    why="wrong_potion")
             return
         cand = cand_t = None
         # 多余回城卷：与错药同优先级先出手，只有 >4 张才列候选。
@@ -1622,8 +1631,14 @@ class OfflinePilot(AutoPilot):
         if now - self.supply_last_act_at < SUPPLY_ACT_MS:
             return
         self.supply_last_act_at = now
+        gold_before = int(getattr(p, "gold", 0) or 0)
         srv._sell_item(p.session, {"type": "sellItem", "npcId": npc.id,
                                    "makeIndex": int(cand.get("makeIndex", 0))})
+        self.manager._log_event(self, p, "item_sell",
+                                item=getattr(cand_t, "name", "?") if cand_t else "?",
+                                npc=getattr(npc, "name", ""),
+                                income=int(getattr(p, "gold", 0) or 0) - gold_before,
+                                gold=int(getattr(p, "gold", 0) or 0))
 
     def _supply_npc_max_dist(self, p) -> int:
         """找商人时的距离预算：挂机图上就近卖（40 格），专程进补给城走全图。
@@ -1718,10 +1733,12 @@ class OfflinePilot(AutoPilot):
 
     def _log_repair(self, srv, w, p, *, where: str, ok: bool, it,
                     npc=None, dura_before: int = 0, dura_after: int = 0,
-                    why: str = "") -> None:
+                    why: str = "", cost: int = 0) -> None:
         """一次修理动作的结果 → 挂机日志（用户 2026-11-30：「自动修理有没有
         生效」必须能从 JSONL 回答——此前修理未生效只 print 到 stdout，容器
         日志滚掉就无据可查）。``where``：equipped=身上件脱下来修 / bag=背包件。
+        ``cost``=本次修理实扣金币（修理前后 gold 差，用户 2026-12-09：熊二
+        「钱花完了」复盘时 repair 事件只有事后余额、对不上支出账）。
         不抛异常：_log_event 自带吞错。"""
         t = (w.item_templates.get(int(it.get("index", 0) or 0))
              if it is not None else None)
@@ -1732,6 +1749,7 @@ class OfflinePilot(AutoPilot):
             mi=int(it.get("makeIndex", 0) or 0) if it is not None else 0,
             npc=getattr(npc, "name", "") if npc is not None else "",
             duraBefore=int(dura_before), duraAfter=int(dura_after),
+            cost=int(cost),
             gold=int(getattr(p, "gold", 0) or 0), why=why)
 
     def _supply_maintain_equipped(self, srv, w, p, now: int) -> bool:
@@ -1899,6 +1917,7 @@ class OfflinePilot(AutoPilot):
             return True
         self.supply_last_act_at = now
         dura_before = int(it.get("durability", 0) or 0)
+        gold_before = int(getattr(p, "gold", 0) or 0)
         srv._repair_item(p.session, {"type": "repairItem", "npcId": npc.id,
                                      "makeIndex": mi, "mode": "repair"})
         # 修理是否真生效：耐久没涨就是失败（价格负数/金币不足/被 handler 拒），
@@ -1910,6 +1929,7 @@ class OfflinePilot(AutoPilot):
             self._log_repair(srv, w, p, where="equipped", ok=False,
                              it=it2 if it2 is not None else it, npc=npc,
                              dura_before=dura_before, dura_after=dura_after,
+                             cost=max(0, gold_before - int(getattr(p, "gold", 0) or 0)),
                              why="耐久未涨(价格/金币/超距)")
             print(f"[afk] 修理未生效 {p.name} {getattr(it2, 'get', lambda k, d=None: d)('index', 0)}"
                   f" mi={mi} dura {dura_before}→{dura_after} "
@@ -1918,7 +1938,8 @@ class OfflinePilot(AutoPilot):
             self.supply_repaired.add(mi)
             self._log_repair(srv, w, p, where="equipped", ok=True,
                              it=it2, npc=npc,
-                             dura_before=dura_before, dura_after=dura_after)
+                             dura_before=dura_before, dura_after=dura_after,
+                             cost=max(0, gold_before - int(getattr(p, "gold", 0) or 0)))
         self.set_status("补给 · 穿回修好的装备", now, force=True)
         # 修完立刻穿回（takeOnItem 会把它从背包挪回槽位）
         if hasattr(p, "bag_item") and p.bag_item(mi) is not None:
@@ -2034,24 +2055,26 @@ class OfflinePilot(AutoPilot):
         self.supply_last_act_at = now
         if mode == "repair":
             dura_before = int(cand.get("durability", 0) or 0)
+            gold_before = int(getattr(p, "gold", 0) or 0)
             srv._repair_item(p.session, {"type": "repairItem", "npcId": npc.id,
                                          "makeIndex": mi, "mode": "repair"})
             # 同样校验生效：耐久没涨说明被拒（价格 -1 / 金币不足 / 临时超距），
             # 别记成「已修」——否则同一件每轮都白试，还把金币账算错。
             after = p.bag_item(mi) if hasattr(p, "bag_item") else None
             dura_after = int(after.get("durability", 0) or 0) if after is not None else 0
+            rep_cost = max(0, gold_before - int(getattr(p, "gold", 0) or 0))
             if after is not None and dura_after > dura_before:
                 self.supply_repaired.add(mi)
                 self._log_repair(srv, w, p, where="bag", ok=True, it=after,
                                  npc=npc, dura_before=dura_before,
-                                 dura_after=dura_after)
+                                 dura_after=dura_after, cost=rep_cost)
                 self.set_status("补给 · 修理装备", now, force=True)
             else:
                 self.supply_repaired.add(mi)   # 本轮不再重试，但日志留痕
                 self._log_repair(srv, w, p, where="bag", ok=False,
                                  it=after if after is not None else cand,
                                  npc=npc, dura_before=dura_before,
-                                 dura_after=dura_after,
+                                 dura_after=dura_after, cost=rep_cost,
                                  why="耐久未涨(价格/金币/超距)")
                 print(f"[afk] 背包修理未生效 {getattr(p, 'name', '?')} mi={mi} "
                       f"dura {dura_before}→{dura_after if after is not None else '丢失'} "

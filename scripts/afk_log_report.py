@@ -93,6 +93,28 @@ def report_session(idx: int, recs: list[dict], timeline: bool) -> None:
         print("  （会话未正常结束：服务端停机 / 进程被杀）")
     print(f"  采样 {len(samples)} 条  死亡 {len(deaths)} 次  "
           f"补给 {len(s_begin)} 轮  异常 {len(errors)} 次")
+    # 收支归因（用户 2026-12-09：熊二「钱花完了」——要能从 JSONL 直接回答
+    # 钱去哪了。potion_buy/scroll_buy 一直有；repair.cost 与 item_sell 是
+    # 本轮新增字段，旧日志缺失时按 0 计并注明）。
+    buys = [r for r in recs if r.get("kind") == "potion_buy"]
+    scrolls = [r for r in recs if r.get("kind") == "scroll_buy"]
+    repairs_ok = [r for r in recs if r.get("kind") == "repair" and r.get("ok")]
+    sells = [r for r in recs if r.get("kind") == "item_sell"]
+    potion_cost = sum(int(r.get("cost") or 0) for r in buys)
+    scroll_cost = sum(int(r.get("price") or 0) * int(r.get("n") or 1) for r in scrolls)
+    repair_cost = sum(int(r.get("cost") or 0) for r in repairs_ok)
+    sell_in = sum(int(r.get("income") or 0) for r in sells)
+    if buys or scrolls or repairs_ok or sells:
+        old_repair = repairs_ok and not all("cost" in r for r in repairs_ok)
+        print(f"  支出 药水 {potion_cost}（{len(buys)} 笔）  回城卷 {scroll_cost}"
+              f"（{len(scrolls)} 笔）  修理 {repair_cost}（{len(repairs_ok)} 笔"
+              + ("，部分旧日志无 cost 字段，偏低）" if old_repair else "）"))
+        print(f"  进账 卖出 {sell_in}（{len(sells)} 笔）")
+        if end:
+            delta = int(end.get("goldDelta") or 0)
+            known = sell_in + potion_cost + scroll_cost + repair_cost
+            print(f"  对账 goldDelta {delta:+d}，可归因净额 {sell_in - potion_cost - scroll_cost - repair_cost:+d}"
+                  + ("（差值=打怪拾取金币/未知）" if abs(delta - (sell_in - potion_cost - scroll_cost - repair_cost)) > 50 else ""))
     if rejects:
         for r in rejects:
             print(f"  ! 拒绝[{r.get('stage')}] {r.get('reason')}")
