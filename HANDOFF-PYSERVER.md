@@ -263,3 +263,11 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **三处修复（afk.py OfflinePilot）**：①`_supply_tick_frame` 在 `_survive` 前补跑 `_maybe_unbind`——直接堵死「背包 5 包金创药、散红=0、血线 9% 走门链回锚点连死两次」主死因；②`_supply_town_map` 跨图兜底改「**优先 home_map**（须与当前图有门链可达且不等于当前图），否则回落配置」——home 在哪补给城就在哪，喝卷校验天然成立（盟重实查 3 家卖卷商人+药店老板 goods 齐全，probe 实测）；③`_on_danger_no_potion` 补给途中分支：散药=0 且有真回城卷（shape3）且本轮未用 → **喝卷保命**继续状态机（原来是只刷「血线危险」状态硬扛赶路）；同时非补给分支的紧急用卷补落 `emergency_scroll` 日志（含 item/map/hp/state）——原来这条链路用了也不记，复盘无法区分「有卷没用/用了没记」。
 - **测试**：test_afk_supply 新增 3e（补给帧拆包）、3f（危险喝卷+本轮防连发+home 优先 town 三断言，含 place 到 D601 走真实门链判据），**107 PASS / 0 FAIL**；offline 57、maintain 53、afk_log 50、mafa 20、pyserver 152 全绿。
 - **虫洞掉落修正推荐（任务2-2）**：`docs/WORM-DROP-FIX.md`——四张基础虫怪表（蜈蚣/黑色恶蛆/跳跳蜂/巨型蠕虫）按 176 基线补差（只加不减、剔除 NeedLevel≥30 骷髅档防倒灌），修后 2.5~6.5 装备/百杀 vs 现行 ~0.1；候选整文件已生成 `data/tmp/worm-drop-fix/`（现表原文+追加段），待拍板拷入 gamedata。**未提交、未部署**。
+
+## §281 虫洞掉落修正写入 woma-shiwang-loot mod（2026-12-09，待评审未提交）
+
+- 用户拍板：`docs/WORM-DROP-FIX.md` 推荐方案（176 基线补差、只加不减、剔 NeedLevel≥30）落进过渡 mod `woma-shiwang-loot`，**不动基表**（候选稿原计划拷 gamedata，改走 mod 层，关闭即还原）。
+- 改动：mod 内新增 4 份整文件覆盖 `gamedata/Mir200/Envir/MonItems/{蜈蚣,黑色恶蛆,跳跳蜂,巨型蠕虫}.txt`（= 基表原文 + 追加段；脚本核对基表全部行保留、UTF-8 无 BOM 与 mod 既有惯例一致）；`mod.json` 0.1.0→0.2.0、description 追加虫洞段、readme 增「追加：虫洞掉落修正」节。
+- 验证：`ModSet.load` 实测四怪命中 woma-shiwang-loot 覆盖文件（解析链 `world_extra.load_mon_items`：本体垫底、mods 层在后优先）；新增物品名对 StdItems.csv 零未知；行数-概率合计 蜈蚣 6.0 / 黑蛆 5.5 / 跳跳蜂 10.6 / 巨型蠕虫 9.0 每百杀（含药水油类，纯装备口径见文档 2.5~6.5）。
+- 该 mod 已在服务器 mods.json enabled 列表内——覆盖文件随下次镜像部署生效（不触碰线上 mods.json 配置，符合 mod 前置规则）。**停在工作区待用户评审，未提交。**
+- 本轮另将「规则类需求先问判据再动笔」「线上取证合并单探针」两条省时纪律写入 `CLAUDE.md` 强制工作规则 4/5（用户 12-09 拍板），随 `\[离线\]`（afk.py+supply 测试+玛法文案）与 `\[文档\]`（三份 docs+drop_analysis+agent+HANDOFF）两提交入库。
