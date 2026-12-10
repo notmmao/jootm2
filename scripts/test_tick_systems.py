@@ -556,6 +556,42 @@ def test_summon(w, p, sess):
         check("召唤物落点在主人身边（正前方被占时兜底）",
               pet.distance_to(p) <= 2, f"pet=({pet.x},{pet.y})")
     p.summon_id = pet.id
+    # 造宝宝瞬间补血（原版 MakeSlave:5994-5996，修复「2 级骷髅 60/120」）：
+    # 链路 = spawn_summon(HP=模板) → _apply_slave_level(抬 MaxHP 不碰 HP)
+    # → fill_slave_spawn_hp 补差值一半。用 race100 模板 hp=60 的白骷髅数值。
+    skel_t = replace(pet.template, name="补血测试骷髅", race=100, hp=60)
+    skel = Monster(id=w.new_id(), name=skel_t.name, x=p.x + 3, y=p.y,
+                   hp=60, max_hp=60, level=7, race=100,
+                   template=skel_t, master_id=p.id,
+                   spawn_x=p.x + 3, spawn_y=p.y)
+    w.add_actor(skel, p.map)
+    skel.slave_make_level = 2
+    skel.slave_exp_level = 2
+    w._apply_slave_level(skel)
+    check("lv2 白骷髅 _apply_slave_level 后 HP 仍停在模板值（未修前的现象）",
+          skel.max_hp == 120 and skel.hp == 60,
+          f"{skel.hp}/{skel.max_hp}")
+    sess.drain()
+    w.fill_slave_spawn_hp(skel)
+    check("召唤瞬间补一半差值 → 90/120（原版口径）",
+          skel.hp == 90 and skel.max_hp == 120, f"{skel.hp}/{skel.max_hp}")
+    fs = [m for m in sess.messages
+          if m.get("type") == "stats" and m.get("id") == skel.id]
+    check("补血后 stats 即时下发 hp/maxHp",
+          bool(fs) and fs[-1].get("hp") == 90 and fs[-1].get("maxHp") == 120,
+          str((fs[-1].get("hp"), fs[-1].get("maxHp")) if fs else None))
+    # 满血怪再补不该动（hp==max 时原版 if 不成立）
+    full = Monster(id=w.new_id(), name="满血测试", x=p.x + 4, y=p.y,
+                   hp=120, max_hp=120, level=7, race=100,
+                   template=pet.template, master_id=p.id,
+                   spawn_x=p.x + 4, spawn_y=p.y)
+    w.add_actor(full, p.map)
+    w.fill_slave_spawn_hp(full)
+    check("已满血不重复补", full.hp == 120)
+    w.actors.pop(skel.id, None)
+    skel.map.remove(skel.id)
+    w.actors.pop(full.id, None)
+    full.map.remove(full.id)
     pet.slave_make_level = 3
     pet.slave_exp = 10000
     pet.slave_exp_level = 0

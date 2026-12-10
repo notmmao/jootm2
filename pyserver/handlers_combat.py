@@ -1743,6 +1743,11 @@ class CombatHandlers:
             # 起手等级发生在属性复算之前：按原版 :5993 RecalcAbilitys 顺序，
             # 初始 HP/DC 已被 ApplySlaveLevelAbilitys 抬高一档。
             w._apply_slave_level(summon)
+            # 原版 MakeSlave 在 RecalcAbilitys 抬高 MaxHP 之后补一半当前血
+            # （ObjBase.pas:5994-5996，见 world.fill_slave_spawn_hp 注释）：
+            # lv2 骷髅 = 60 + (120-60)/2 = 90/120，修复本服曾停在 60/120。
+            # 只此一次；战斗升级（GainSlaveExp→RecalcAbilitys :3686）不补。
+            w.fill_slave_spawn_hp(summon)
             p.summon_id = summon.id
             w.send_system(p, f"召唤了 {summon.name}。")
             return True

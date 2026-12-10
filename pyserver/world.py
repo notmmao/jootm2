@@ -4274,6 +4274,21 @@ class GameWorld(WorldExtra):
                  else NAME_COLOR_DEFAULT)
         self.send_stats(slave, {"nameColor": color})
 
+    def fill_slave_spawn_hp(self, slave: Monster) -> None:
+        """造宝宝瞬间按原版补一半当前血（MakeSlave，ObjBase.pas:5994-5996）。
+
+        召唤流程是 spawn_summon（HP=模板值）→ _apply_slave_level（抬 MaxHP，
+        不碰 HP）→ 本方法。原版在 RecalcAbilitys 之后紧跟：
+            if mon.WAbil.HP < mon.WAbil.MaxHP then
+               mon.WAbil.HP := mon.WAbil.HP + (mon.WAbil.MaxHP - mon.WAbil.HP) div 2
+        故 lv2 白骷髅（模板 60、抬到 120）= 60 + (120-60)/2 = **90/120**，
+        既非满血也非半血。此步只在召唤瞬间一次——战斗中 GainSlaveExp 升级
+        走纯 RecalcAbilitys（:3686）不再补，所以绝不能并进 _apply_slave_level。
+        """
+        if slave.hp < slave.max_hp:
+            slave.hp += (slave.max_hp - slave.hp) // 2
+            self.send_stats(slave)
+
     def _acquire_target(self, m: Monster, now: int) -> Actor | None:
         """目标获取（带全图扫描节流），管理 ``m.target_id`` 并返回当前目标。
 
