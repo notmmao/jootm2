@@ -209,6 +209,15 @@ def main():
         check("定位已切 D401", av3["pos"]["map"] == "D401", str(av3["pos"]))
         evs = [e for e in av3.get("events", []) if e.get("k") == "session_start"]
         check("事件流含 session_start", bool(evs), str(av3.get("events"))[:160])
+        # 8.3b 地图轮廓 API（可通行图层，用户 2026-12-10）
+        shp = get(base, f"/api/dash/adv/mapshape?token={token}&charId={cid}&map=D401")
+        check("mapshape 返回轮廓", shp.get("ok") is True and shp.get("cols")
+              and isinstance(shp.get("cells"), str) and len(shp["cells"]) < 8000,
+              str({k: shp.get(k) for k in ("cols", "rows")}) +
+              f" cells~{len(shp.get('cells', ''))}B")
+        shp_bad = get(base, f"/api/dash/adv/mapshape?token={token}&charId={cid}&map=D999")
+        check("非白名单/非当前图轮廓被拒", shp_bad.get("ok") is False, str(shp_bad)[:120])
+        check("定位带怪物点", "mons" in av3.get("pos", {}), str(av3.get("pos"))[:120])
         rs2 = post(base, "/api/dash/adv/action",
                    {"token": token, "charId": cid, "action": "remoteStart",
                     "mapId": "D001", "minutes": 30})

@@ -59,7 +59,7 @@
     #advPosBox .dot { position:absolute; width:10px; height:10px; border-radius:50%;
                       background:var(--gold); box-shadow:0 0 8px var(--gold);
                       transform:translate(-50%,-50%); }
-    #advPosBox .grid8 { position:absolute; inset:0; opacity:.16;
+    #advPosBox .grid8 { position:absolute; inset:0; opacity:.07;
                         background-image:linear-gradient(#e8c877 1px,transparent 1px),
                                          linear-gradient(90deg,#e8c877 1px,transparent 1px);
                         background-size:12.5% 12.5%; }
@@ -191,8 +191,9 @@
                             </div>
                             <div style="flex:1">
                                 <label>当前位置 · <span id="advPosTitle"></span></label>
-                                <div id="advPosBox"><div class="grid8"></div>
+                                <div id="advPosBox"><canvas id="advPosCanvas" style="position:absolute;inset:0;width:100%;height:100%"></canvas><div class="grid8"></div>
                                     <div class="dot" id="advPosDot" style="display:none"></div></div>
+                                <div class="subnote" id="advPosLegend">● 本角色　<span style="color:#e87070">● 怪物</span>　<span style="color:#5aa0ff">● 在线玩家</span>　<span style="color:#a870e8">● 挂机代理</span>　<span style="color:#5ecb7a">● 假人</span></div>
                                 <div class="subnote" id="advPosText"></div>
                             </div>
                         </div>
@@ -448,7 +449,19 @@ function renderAdv(v) {
         dot.style.display = 'block';
         dot.style.left = (p.x * 100 / p.width).toFixed(2) + '%';
         dot.style.top = (p.y * 100 / p.height).toFixed(2) + '%';
-        $('advPosText').textContent = `${p.map} (${p.x}, ${p.y}) · ${p.width}×${p.height}`;
+        const pals = p.pals || [];
+        const nReal = pals.filter(q => !q[2]).length;
+        const nAfk = pals.filter(q => q[2] === 1).length;
+        const nBot = pals.filter(q => q[2] === 2).length;
+        $('advPosText').textContent = `${p.map} (${p.x}, ${p.y})` +
+            (p.mons && p.mons.length ? ` · 图上怪物 ${p.mons.length}` : '') +
+            (nReal ? ` · 在线玩家 ${nReal}` : '') +
+            (nAfk ? ` · 挂机代理 ${nAfk}` : '') +
+            (nBot ? ` · 假人 ${nBot}` : '');
+        // 可通行轮廓 + 怪物红点 + 同图玩家点（新模块 DashMapShape.mjs，按图缓存）
+        import('./ui/DashMapShape.mjs').then(m =>
+            m.renderPosLayer($('advPosCanvas'), p.map, TOKEN, $('charSel').value,
+                             p.mons || [], pals)).catch(() => {});
     } else {
         dot.style.display = 'none';
         $('advPosText').textContent = p.map ? `${p.map}（坐标未知）` : '位置未知';
@@ -469,6 +482,16 @@ function evRow(e) {
         const it = e.item || '';
         const g = e.gold ? ` +${e.gold}金` : (e.count ? ` ×${e.count}` : '');
         m = `击杀 <b>${esc(it || '物品')}</b>${esc(g)}` + (e.monster ? `（${esc(e.monster)}）` : '');
+    } else if (e.k === 'item_sell') {
+        // 出售明细（用户 2026-12-10）：卖什么、+多少金、在哪个商人
+        m = `出售 <b>${esc(e.item || '物品')}</b>` +
+            (e.income ? ` <b style="color:var(--ok)">+${fmtNum(e.income)}金</b>`
+                      : '（未入账）') +
+            (e.npc ? ` · ${esc(e.npc)}` : '');
+    } else if (e.k === 'junk_drop') {
+        m = `丢弃 <b>${esc(e.name || '杂物')}</b>` + (e.price != null ? `（原价 ${fmtNum(e.price)}）` : '');
+    } else if (e.k === 'item_broken') {
+        m = `损耗 <b>${esc(e.item || '装备')}</b>` + (e.slotName ? `（${esc(e.slotName)}）` : '');
     } else if (e.reason) m += esc('：' + e.reason);
     else if (e.why) m += esc('：' + e.why);
     const loc = e.map ? `<span class="eg">${esc(e.map)}${e.x != null ? `(${e.x},${e.y})` : ''}</span>` : '';

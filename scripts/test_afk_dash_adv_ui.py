@@ -185,6 +185,129 @@ def main():
                   page.evaluate("() => document.querySelector('#advPosDot').style.display === 'block'"))
             rows = page.evaluate("() => Array.from(document.querySelectorAll('#advEvents .ev')).map(e => e.textContent)")
             check("事件流出现开始修炼", any("开始修炼" in r for r in rows), str(rows)[:150])
+
+            print("\n[3.2] 定位轮廓（可通行图层）+ 怪物点 + 出售明细")
+            # 手动注入一条 item_sell 到当日 AFK 日志（文件→shrink→REST→渲染 全链）
+            import datetime as _dt
+            logf = ROOT / "data" / "afk-logs" / f"{_dt.date.today().isoformat()}_{char}.jsonl"
+            logf.parent.mkdir(parents=True, exist_ok=True)
+            with logf.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"t": _dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                                    "kind": "item_sell", "item": "布衣(男)",
+                                    "income": 400, "npc": "屠夫", "gold": 900}) + "\n")
+            page.click("#advEvRefresh")
+            page.wait_for_function(
+                "() => document.querySelector('#advEvents').textContent.includes('出售')",
+                timeout=10000)
+            sell_row = [r for r in page.evaluate(
+                "() => Array.from(document.querySelectorAll('#advEvents .ev')).map(e => e.textContent)")
+                if "出售" in r]
+            check("出售事件显示商品与金额", bool(sell_row)
+                  and "布衣(男)" in sell_row[0] and "400" in sell_row[0],
+                  str(sell_row)[:160])
+            # 轮廓画布：金色可通行像素必须成片（>5%），红（怪物）像素占比必须小
+            # （防「cells 是 Promise→NaN 颜色→整屏刷红」那类回归，2026-12-10 复盘）
+            try:
+                page.wait_for_function("""() => {
+                    const c = document.querySelector('#advPosCanvas');
+                    if (!c || !c.width) return false;
+                    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                    let gold = 0;
+                    for (let i = 0; i < d.length; i += 4)
+                        if (d[i+3] > 100 && d[i] > 150 && d[i+1] > 120 && d[i+2] < 150) gold++;
+                    return gold > d.length / 4 * 0.05;
+                }""", timeout=15000)
+            except Exception:
+                pass
+            px = page.evaluate("""() => {
+                const c = document.querySelector('#advPosCanvas');
+                if (!c || !c.width) return {gold: 0, red: 0, total: 1};
+                const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                let gold = 0, red = 0;
+                for (let i = 0; i < d.length; i += 4) {
+                    if (d[i+3] === 0) continue;
+                    if (d[i] > 200 && d[i+1] > 90 && d[i+1] < 140 && d[i+2] > 90 && d[i+2] < 140) red++;
+                    else if (d[i] > 150 && d[i+1] > 120) gold++;
+                }
+                return {gold, red, total: d.length / 4};
+            }""")
+            check("轮廓金色可通行图层成片",
+                  px["gold"] > px["total"] * 0.05, str(px)[:120])
+            check("红色不是整屏（怪物只应是点）",
+                  px["red"] < px["total"] * 0.05, str(px)[:120])
+            # 红像素 = 怪物标注（#e87070）；准备期人在比奇省怪多，正常必有
+            red = px["red"]
+            check("怪物红点已标注", red > 0, f"redpx={red}")
+            adv_pos_txt = page.inner_text("#advPosText")
+            check("定位文案含图上怪物数", "怪物" in adv_pos_txt or red == 0,
+                  adv_pos_txt)
+            check("点色图例齐全", all(k in page.inner_text("#advPosLegend")
+                  for k in ("本角色", "怪物", "在线玩家", "挂机代理", "假人")),
+                  page.inner_text("#advPosLegend"))
+
+            print("\n[3.3] 同图其他玩家标注（用户 2026-12-10）")
+            # 第二个账号建角色后改库到「主角色当前所在图的同一格」再进图——
+            # 动态取位防止准备期角色换图导致断言飘（mapshape 对当前图放行）
+            st = json.loads(urllib.request.urlopen(
+                base + f"/api/dash/adv/state?token={token}&charId={cid}",
+                timeout=5).read())
+            cur_map, cx0, cy0 = st["pos"]["map"], st["pos"]["x"], st["pos"]["y"]
+            tag2 = str(int(time.time()))[-6:]
+            ws2 = WS("127.0.0.1", port, "/ws", timeout=1.0)
+            ws_list.append(ws2)
+            steps2 = build_steps(tag2)
+            ws2.send(steps2["register"]); ws2.drain(16)
+            ws2.send(steps2["login"]); ws2.drain(16)
+            ws2.send(steps2["createCharacter"]); ws2.drain(16)
+            with db_conn:
+                db_conn.execute(
+                    "UPDATE characters SET map_name=?, x=?, y=? WHERE name = ?",
+                    (cur_map, cx0, cy0, steps2["createCharacter"]["name"]))
+            ws2.send(steps2["enterGame"]); ws2.drain(16)
+            ws2.send(steps2["noticeOk"]); ws2.drain(24)
+            # 等 9s 轮询把 pals 带下来 → 蓝点（真人）出现在轮廓上
+            page.wait_for_function(
+                "() => document.querySelector('#advPosText').textContent.includes('在线玩家')",
+                timeout=25000)
+            pal_txt = page.inner_text("#advPosText")
+            check("定位文案含在线玩家数", "在线玩家 1" in pal_txt, pal_txt)
+            page.wait_for_timeout(300)   # 等本轮 renderPosLayer 画完
+            px2 = page.evaluate("""() => {
+                const c = document.querySelector('#advPosCanvas');
+                const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                let blue = 0, purple = 0;
+                for (let i = 0; i < d.length; i += 4) {
+                    if (d[i+3] === 0) continue;
+                    if (d[i] < 120 && d[i+1] > 120 && d[i+2] > 200) blue++;
+                    if (d[i] > 120 && d[i] < 200 && d[i+1] < 130 && d[i+2] > 200) purple++;
+                }
+                return {blue, purple};
+            }""")
+            check("同图真人玩家蓝点已标注", px2["blue"] > 8, str(px2))
+            check("暂无挂机代理（紫点应为 0）", px2["purple"] == 0, str(px2))
+            if "假人" in pal_txt:  # bots 在图上才断言绿点（会游走，防抖动）
+                green = page.evaluate("""() => {
+                    const c = document.querySelector('#advPosCanvas');
+                    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                    let n = 0;
+                    for (let i = 0; i < d.length; i += 4)
+                        if (d[i+3] > 0 && d[i] < 140 && d[i+1] > 160 && d[i+2] < 150) n++;
+                    return n;
+                }""")
+                check("AI 假人绿点已标注", green > 20, f"greenpx={green}")
+            shot(page, "player_markers")
+            # 真人退场 → 轮询后蓝点消失
+            ws2.close()
+            time.sleep(0.6)
+            page.click("#advEvRefresh")
+            page.wait_for_function(
+                "() => !document.querySelector('#advPosText').textContent.includes('在线玩家')",
+                timeout=25000)
+            check("玩家离场后在线标注消失",
+                  "在线玩家" not in page.inner_text("#advPosText"))
+
+            shot(page, "pos_outline")
+
             shot(page, "running_d401")
 
             print("\n[3.5] 手机竖屏适配（390×844）")

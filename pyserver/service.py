@@ -1569,6 +1569,32 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                 cid = 0
             ev = query.get("events", "1") != "0"
             return encode(self.afk_dash.state(account, cid, with_events=ev))
+        if path == "/api/dash/adv/mapshape":
+            # 地图可通行轮廓（降采样+压缩，前端按图缓存，切换地图才请求一次）
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            try:
+                cid = int(query.get("charId", 0))
+            except (TypeError, ValueError):
+                cid = 0
+            rec = next((c for c in self.db.list_characters(account.id)
+                        if c["id"] == cid), None)
+            if rec is None:
+                return encode({"ok": False, "error": "角色不存在或不属于该账号。"})
+            ok, why = self.afk_dash.gate(account, rec)
+            if not ok:
+                return encode({"ok": False, "error": why})
+            # 只允许白名单图或角色当前所在图的轮廓（准备期人会回补给城，
+            # 定位面板要画补给城轮廓；图号由服务端状态给出，无枚举风险）
+            mid = str(query.get("map", "")).strip().upper()
+            valid = {m["id"].upper() for m in self.afk_dash.whitelist()}
+            cur = self.world.player(rec["name"])
+            cur_map = (cur.map.name.upper() if cur is not None and cur.map
+                       else str(rec.get("map_name", "")).upper())
+            if mid not in valid and mid != cur_map:
+                return encode({"ok": False, "error": "仅白名单地图或角色当前图支持轮廓查看。"})
+            return encode(self.afk_dash.map_shape(mid))
         if path == "/api/dash/adv/action" and method.upper() == "POST":
             account, err = self._dash_account(query, body)
             if account is None:

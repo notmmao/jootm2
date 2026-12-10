@@ -40,6 +40,8 @@ class AfkDash:
 
     def __init__(self, service: Any):
         self.service = service
+        # 轮廓降采样结果按图缓存（flags 静态、算一次终身有效，省 CPU）
+        self._shape_cache: dict[str, tuple] = {}
 
     # ---- 门禁 -----------------------------------------------------------
 
@@ -147,16 +149,119 @@ class AfkDash:
                 "online": False, "afkActive": False}
 
     def _position(self, rec: dict, p) -> dict:
-        """大地图定位：图号 + 标题 + 坐标；图已加载时附尺寸（前端画点位比例）。"""
+        """大地图定位：图号 + 标题 + 坐标；图已加载时附尺寸（前端画点位比例）。
+
+        附带**图上活动怪物**（归一化百分比坐标，最多 80 只）供定位面板叠点——
+        用户 2026-12-10「能标注怪物更好」。只随 state 轮询回最小字段，窄带宽。
+        """
         world = self.service.world
         name = p.map.name if (p is not None and p.map is not None) else rec["map_name"]
         x = p.x if p is not None else rec["x"]
         y = p.y if p is not None else rec["y"]
         gm = world.maps.get(name)
-        return {"map": name, "title": world.map_titles.get(name, name),
-                "x": x, "y": y,
-                "width": gm.width if gm else None,
-                "height": gm.height if gm else None}
+        out = {"map": name, "title": world.map_titles.get(name, name),
+               "x": x, "y": y,
+               "width": gm.width if gm else None,
+               "height": gm.height if gm else None}
+        mons = self._monsters(gm)
+        if mons:
+            out["mons"] = mons
+        pals = self._players(gm, rec["name"])
+        if pals:
+            out["pals"] = pals
+        return out
+
+    @staticmethod
+    def _players(gm, self_name: str, cap: int = 40) -> list[list[int]]:
+        """同图其他玩家 → [[x*1000//W, y*1000//H, flag], ...]（千分比）。
+
+        用户 2026-12-10「本地图其他玩家也要能标注」。排除本角色自身；
+        ``flag`` 分色位：0=在线真人、1=离线挂机代理、2=AI 假人（is_bot），
+        前端据此分色。上限 40 控带宽（同图人一般个位数）。
+        """
+        if gm is None:
+            return []
+        from .world import Player
+        W, H = gm.width, gm.height
+        if W <= 0 or H <= 0:
+            return []
+        out: list[list[int]] = []
+        for a in gm.actors.values():
+            if not isinstance(a, Player) or a.name == self_name:
+                continue
+            flag = (2 if getattr(a, "is_bot", False)
+                    else 1 if getattr(a, "afk_offline", False) else 0)
+            out.append([a.x * 1000 // W, a.y * 1000 // H, flag])
+            if len(out) >= cap:
+                break
+        return out
+
+    @staticmethod
+    def _monsters(gm, cap: int = 80) -> list[list[int]]:
+        """当前图活动怪物 → [[x*1000//W, y*1000//H], ...]（千分比，省字节）。
+
+        只标有威胁的野怪（``master_id < 0`` 排除玩家召唤物），NPC 不在
+        ``Monster`` 类型里天然排除。上限 ``cap`` 控带宽，超出丢弃。
+        """
+        if gm is None:
+            return []
+        from .world import Monster
+        W, H = gm.width, gm.height
+        if W <= 0 or H <= 0:
+            return []
+        out: list[list[int]] = []
+        for a in gm.actors.values():
+            if not isinstance(a, Monster) or not a.alive or a.master_id >= 0:
+                continue
+            out.append([a.x * 1000 // W, a.y * 1000 // H])
+            if len(out) >= cap:
+                break
+        return out
+
+    def map_shape(self, name: str) -> dict:
+        """地图**可通行轮廓**（无材质）：降采样成粗网格，前端 canvas 画灰度。
+
+        用户 2026-12-10：定位只显示坐标太抽象，要体现可通行/不可通行图层。
+        设计：
+        * 原图可达 1000×800（80 万格），逐格传太大 → 降采样到最长边 ≤110 的
+          粗网格，每格值 = 该块内可走比例（0~100）；
+        * ``walk_bits_map``（1=可走）按列切片用 C 层 ``sum`` 分块，避免 Python
+          逐格循环；
+        * cells 用 zlib+base64 压缩（大片同值，压缩率高，实测约 1~3KB）；
+        * 只在「切换地图」时请求一次并前端缓存，不进 9s 轮询。
+        """
+        import base64
+        import math
+        import zlib
+        world = self.service.world
+        gm = world.maps.get(name) or world.get_or_load_map(name)
+        if gm is None:
+            return {"ok": False, "error": f"地图 {name} 无法加载。"}
+        W, H = gm.width, gm.height
+        cached = self._shape_cache.get(gm.name)
+        if cached is not None and cached[0] == (W, H):
+            return dict(cached[1])
+        MAXC = 110
+        step = max(1, math.ceil(max(W, H) / MAXC))
+        cols, rows = math.ceil(W / step), math.ceil(H / step)
+        bits = gm.walk_bits_map()           # bytearray，索引 x*H + y
+        # 每格累加该 step×step 块内可走格数，最后 /块面积*100 得比例
+        acc = [0] * (cols * rows)
+        area = step * step
+        for x in range(W):
+            col_slice = bits[x * H:(x + 1) * H]
+            cc = x // step
+            row_base = cc * rows
+            for by in range(rows):
+                s = by * step
+                e = min(s + step, H)
+                acc[row_base + by] += sum(col_slice[s:e])
+        cells = bytearray(int(v * 100 / area) for v in acc)
+        blob = base64.b64encode(zlib.compress(bytes(cells), 6)).decode("ascii")
+        result = {"ok": True, "map": gm.name, "width": W, "height": H,
+                  "cols": cols, "rows": rows, "cells": blob}
+        self._shape_cache[gm.name] = ((W, H), dict(result))
+        return result
 
     def _quota(self, cid: int) -> dict:
         cfg = self.service.config
@@ -212,7 +317,9 @@ class AfkDash:
         keep = ("t", "reason", "why", "map", "x", "y", "level", "hp", "maxHp",
                 "deaths", "limit", "kills", "goldDelta", "expGained", "plan",
                 "remaining", "name", "n", "gold", "cost", "stage", "bonus",
-                "count", "consumed", "supplies", "errors", "preset")
+                "count", "consumed", "supplies", "errors", "preset",
+                # 出售/丢弃/损耗明细（用户 2026-12-10：日志「出售物品」太空）
+                "item", "income", "npc", "price", "slotName")
         out = {"t": rec.get("t", ""), "k": rec.get("kind", "")}
         for key in keep:
             if key in rec:

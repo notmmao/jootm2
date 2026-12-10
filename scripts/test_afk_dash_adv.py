@@ -139,6 +139,31 @@ def main() -> int:
     check("定位切到 D401 且带图尺寸", v["pos"]["map"] == "D401"
           and v["pos"]["width"] and v["pos"]["x"] < v["pos"]["width"],
           str(v["pos"])[:160])
+    # 轮廓 + 怪物标注（用户 2026-12-10）
+    check("定位带图上怪物点", "mons" in v["pos"]
+          and all(len(m) == 2 and 0 <= m[0] <= 1000 and 0 <= m[1] <= 1000
+                  for m in v["pos"]["mons"]), str(v["pos"].get("mons"))[:120])
+    # 同图其他玩家标注（用户 2026-12-10「本地图其他玩家也要能标注」）：
+    # 本角色是场上唯一玩家 → state 里 pals 应缺席（空不回传，省带宽）
+    check("state 排除本角色（无其他玩家则不带 pals）",
+          "pals" not in v["pos"], str(v["pos"])[:120])
+    # 直接采集（换个 self_name）→ 应看到本角色代理且 afk 位=1
+    gm401 = srv.world.maps.get("D401")
+    pals = type(dash)._players(gm401, "别人")
+    check("同图玩家可采集且带挂机代理位", len(pals) == 1 and pals[0][2] == 1
+          and 0 <= pals[0][0] <= 1000 and 0 <= pals[0][1] <= 1000, str(pals))
+    shp = dash.map_shape("D401")
+    check("mapshape 结构完整", shp.get("ok") and shp["cols"] and shp["rows"]
+          and shp["width"] == 200 and shp["height"] == 200, str({k: shp[k] for k in
+          ("cols", "rows", "width", "height") if k in shp}))
+    import base64 as _b64, zlib as _zl
+    raw = _zl.decompress(_b64.b64decode(shp["cells"]))
+    check("cells 解压后 = cols*rows 且值域 0~100",
+          len(raw) == shp["cols"] * shp["rows"] and max(raw) <= 100 and min(raw) >= 0,
+          f"len={len(raw)} max={max(raw)}")
+    check("轮廓有可走区域（矿区不该全墙）", sum(1 for b in raw if b > 0) > len(raw) * 0.2,
+          f"{sum(1 for b in raw if b > 0)}/{len(raw)}")
+    check("shape 二次调用命中缓存", dash.map_shape("D401")["cells"] == shp["cells"])
 
     print("\n[4] 网页签到（与游戏内同池同规则）")
     from pyserver.afk import claim_gift
@@ -179,6 +204,13 @@ def main() -> int:
           all(set(e.keys()) <= {"t", "k", "map", "monster", "item", "gold",
                                 "count", "elite"}
               for e in ev if e["k"] == "drop"))
+    # 出售明细透传（用户 2026-12-10：「出售物品」要显示卖什么+多少钱）
+    sell = type(dash)._shrink_afk({"kind": "item_sell", "t": "x", "item": "布衣(男)",
+                                "income": 400, "npc": "屠夫", "gold": 900,
+                                "chance": "noise"})
+    check("item_sell 保留 item/income/npc",
+          sell.get("item") == "布衣(男)" and sell.get("income") == 400
+          and sell.get("npc") == "屠夫", str(sell))
 
     print("\n[6] 后台中止 → 结算退回余额")
     okv, why = srv.afk.dash_stop(srv.world.player(name), cid)
