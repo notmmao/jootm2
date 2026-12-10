@@ -9,21 +9,21 @@
 const _cache = new Map();          // mapId -> shape（切图才请求，省带宽）
 const _pending = new Map();        // mapId -> Promise（并发去重）
 
+// 老手机内核（iOS<16.4 Safari、旧 Android WebView/微信内置）没有
+// DecompressionStream，轮廓会静默退化成纯点（2026-12-10 用户线上反馈：
+// PC 有轮廓、手机只有红点）。探测能力：有则走 zlib（~5KB），无则带
+// raw=1 走不压缩 base64（~16KB，切图才请求一次，窄带宽可接受）。
+const CAN_DEFLATE = typeof DecompressionStream !== 'undefined';
+
 /** 取某张图的轮廓（内存缓存）。失败返回 null（定位面板退化为纯坐标点）。 */
 export async function ensureShape(mapId, token, cid) {
     const hit = _cache.get(mapId);
     if (hit) return hit;
     let p = _pending.get(mapId);
     if (!p) {
-        p = fetch(`/api/dash/adv/mapshape?token=${encodeURIComponent(token)}` +
-                  `&charId=${encodeURIComponent(cid)}&map=${encodeURIComponent(mapId)}`)
-            .then(r => r.json())
-            .then(async d => {
-                if (!d || !d.ok) return null;
-                const cells = await _unzip(d.cells);
-                if (!cells) return null;          // 解包失败：定位退化为纯坐标点
-                const shape = { ...d, cells };
-                _cache.set(mapId, shape);
+        p = _fetchShape(mapId, token, cid, !CAN_DEFLATE)
+            .then(shape => {
+                if (shape) _cache.set(mapId, shape);
                 return shape;
             })
             .catch(() => null)
@@ -31,6 +31,24 @@ export async function ensureShape(mapId, token, cid) {
         _pending.set(mapId, p);
     }
     return p;
+}
+
+async function _fetchShape(mapId, token, cid, useRaw) {
+    const q = `token=${encodeURIComponent(token)}` +
+        `&charId=${encodeURIComponent(cid)}&map=${encodeURIComponent(mapId)}` +
+        (useRaw ? '&raw=1' : '');
+    const d = await fetch(`/api/dash/adv/mapshape?${q}`).then(r => r.json());
+    if (!d || !d.ok) return null;
+    let cells = null;
+    if (d.enc === 'raw') {
+        cells = Uint8Array.from(atob(d.cells), c => c.charCodeAt(0));
+    } else {
+        cells = await _unzip(d.cells);
+        if (!cells && !useRaw)                    // 解包失败兜底：换不压缩通道重试
+            return _fetchShape(mapId, token, cid, true);
+    }
+    if (!cells) return null;          // 定位退化为纯坐标点
+    return { ...d, cells, enc: undefined };
 }
 
 // 浏览器原生解 zlib：DecompressionStream('deflate')（Chrome 103+/Safari 16.4+）。

@@ -218,7 +218,7 @@ class AfkDash:
                 break
         return out
 
-    def map_shape(self, name: str) -> dict:
+    def map_shape(self, name: str, raw: bool = False) -> dict:
         """地图**可通行轮廓**（无材质）：降采样成粗网格，前端 canvas 画灰度。
 
         用户 2026-12-10：定位只显示坐标太抽象，要体现可通行/不可通行图层。
@@ -227,7 +227,10 @@ class AfkDash:
           粗网格，每格值 = 该块内可走比例（0~100）；
         * ``walk_bits_map``（1=可走）按列切片用 C 层 ``sum`` 分块，避免 Python
           逐格循环；
-        * cells 用 zlib+base64 压缩（大片同值，压缩率高，实测约 1~3KB）；
+        * cells 默认 zlib+base64 压缩（大片同值，压缩率高，实测约 1~3KB）；
+          老手机内核没有 DecompressionStream（iOS<16.4/旧 WebView），传
+          ``raw=1`` 走不压缩 base64（≤12.1KB→~16KB，切图才请求一次可接受），
+          由 ``enc`` 字段自描述，前端按能力选路（2026-12-10 用户线上反馈）；
         * 只在「切换地图」时请求一次并前端缓存，不进 9s 轮询。
         """
         import base64
@@ -238,30 +241,35 @@ class AfkDash:
         if gm is None:
             return {"ok": False, "error": f"地图 {name} 无法加载。"}
         W, H = gm.width, gm.height
-        cached = self._shape_cache.get(gm.name)
-        if cached is not None and cached[0] == (W, H):
-            return dict(cached[1])
-        MAXC = 110
-        step = max(1, math.ceil(max(W, H) / MAXC))
-        cols, rows = math.ceil(W / step), math.ceil(H / step)
-        bits = gm.walk_bits_map()           # bytearray，索引 x*H + y
-        # 每格累加该 step×step 块内可走格数，最后 /块面积*100 得比例
-        acc = [0] * (cols * rows)
-        area = step * step
-        for x in range(W):
-            col_slice = bits[x * H:(x + 1) * H]
-            cc = x // step
-            row_base = cc * rows
-            for by in range(rows):
-                s = by * step
-                e = min(s + step, H)
-                acc[row_base + by] += sum(col_slice[s:e])
-        cells = bytearray(int(v * 100 / area) for v in acc)
-        blob = base64.b64encode(zlib.compress(bytes(cells), 6)).decode("ascii")
-        result = {"ok": True, "map": gm.name, "width": W, "height": H,
-                  "cols": cols, "rows": rows, "cells": blob}
-        self._shape_cache[gm.name] = ((W, H), dict(result))
-        return result
+        entry = self._shape_cache.get(gm.name)
+        if entry is None or entry[0] != (W, H):
+            MAXC = 110
+            step = max(1, math.ceil(max(W, H) / MAXC))
+            cols, rows = math.ceil(W / step), math.ceil(H / step)
+            bits = gm.walk_bits_map()       # bytearray，索引 x*H + y
+            # 每格累加该 step×step 块内可走格数，最后 /块面积*100 得比例
+            acc = [0] * (cols * rows)
+            area = step * step
+            for x in range(W):
+                col_slice = bits[x * H:(x + 1) * H]
+                cc = x // step
+                row_base = cc * rows
+                for by in range(rows):
+                    s = by * step
+                    e = min(s + step, H)
+                    acc[row_base + by] += sum(col_slice[s:e])
+            cells = bytearray(int(v * 100 / area) for v in acc)
+            entry = (W, H, cols, rows, cells)
+            self._shape_cache[gm.name] = entry
+        _, _, cols, rows, cells = entry
+        if raw:
+            blob = base64.b64encode(bytes(cells)).decode("ascii")
+            enc = "raw"
+        else:
+            blob = base64.b64encode(zlib.compress(bytes(cells), 6)).decode("ascii")
+            enc = "zlib"
+        return {"ok": True, "map": gm.name, "width": W, "height": H,
+                "cols": cols, "rows": rows, "enc": enc, "cells": blob}
 
     def _quota(self, cid: int) -> dict:
         cfg = self.service.config

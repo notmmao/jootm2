@@ -1594,7 +1594,8 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                        else str(rec.get("map_name", "")).upper())
             if mid not in valid and mid != cur_map:
                 return encode({"ok": False, "error": "仅白名单地图或角色当前图支持轮廓查看。"})
-            return encode(self.afk_dash.map_shape(mid))
+            # raw=1：老手机内核无 DecompressionStream，走不压缩 base64
+            return encode(self.afk_dash.map_shape(mid, raw=query.get("raw") == "1"))
         if path == "/api/dash/adv/action" and method.upper() == "POST":
             account, err = self._dash_account(query, body)
             if account is None:

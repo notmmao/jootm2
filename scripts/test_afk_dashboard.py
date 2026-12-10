@@ -212,9 +212,15 @@ def main():
         # 8.3b 地图轮廓 API（可通行图层，用户 2026-12-10）
         shp = get(base, f"/api/dash/adv/mapshape?token={token}&charId={cid}&map=D401")
         check("mapshape 返回轮廓", shp.get("ok") is True and shp.get("cols")
-              and isinstance(shp.get("cells"), str) and len(shp["cells"]) < 8000,
-              str({k: shp.get(k) for k in ("cols", "rows")}) +
+              and isinstance(shp.get("cells"), str) and len(shp["cells"]) < 8000
+              and shp.get("enc") == "zlib",
+              str({k: shp.get(k) for k in ("cols", "rows", "enc")}) +
               f" cells~{len(shp.get('cells', ''))}B")
+        # 老手机内核无 DecompressionStream → raw=1 不压缩通道（2026-12-10 线上反馈）
+        shp_r = get(base, f"/api/dash/adv/mapshape?token={token}&charId={cid}&map=D401&raw=1")
+        check("raw 通道可用且同网格", shp_r.get("ok") is True and shp_r.get("enc") == "raw"
+              and shp_r.get("cols") == shp.get("cols") and shp_r.get("rows") == shp.get("rows")
+              and len(shp_r["cells"]) < 30000, f"cells~{len(shp_r.get('cells', ''))}B")
         shp_bad = get(base, f"/api/dash/adv/mapshape?token={token}&charId={cid}&map=D999")
         check("非白名单/非当前图轮廓被拒", shp_bad.get("ok") is False, str(shp_bad)[:120])
         check("定位带怪物点", "mons" in av3.get("pos", {}), str(av3.get("pos"))[:120])

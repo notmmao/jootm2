@@ -306,6 +306,44 @@ def main():
             check("玩家离场后在线标注消失",
                   "在线玩家" not in page.inner_text("#advPosText"))
 
+            print("\n[3.4] 老内核回退：无 DecompressionStream → raw 通道")
+            # 精确复现用户线上问题（2026-12-10 手机只见红点不见轮廓）：
+            # 新页面注入删除该 API，走不压缩 base64 通道，轮廓必须照常画出
+            page2 = browser.new_page(viewport={"width": 390, "height": 844})
+            errs2: list[str] = []
+            page2.on("pageerror", lambda e: errs2.append(str(e)))
+            page2.add_init_script("try { delete window.DecompressionStream } catch (e) {}")
+            page2.goto(base + "/afk.html", wait_until="domcontentloaded")
+            page2.fill("#token", token)
+            page2.click("#authBtn")
+            page2.wait_for_selector("#advBody:not(.hidden)", timeout=15000)
+            try:
+                page2.wait_for_function("""() => {
+                    const c = document.querySelector('#advPosCanvas');
+                    if (!c || !c.width) return false;
+                    const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                    let gold = 0;
+                    for (let i = 0; i < d.length; i += 4)
+                        if (d[i+3] > 100 && d[i] > 150 && d[i+1] > 120 && d[i+2] < 150) gold++;
+                    return gold > d.length / 4 * 0.05;
+                }""", timeout=15000)
+            except Exception:
+                pass
+            gold2 = page2.evaluate("""() => {
+                const c = document.querySelector('#advPosCanvas');
+                if (!c || !c.width) return 0;
+                const d = c.getContext('2d').getImageData(0, 0, c.width, c.height).data;
+                let gold = 0;
+                for (let i = 0; i < d.length; i += 4)
+                    if (d[i+3] > 100 && d[i] > 150 && d[i+1] > 120 && d[i+2] < 150) gold++;
+                return gold / (d.length / 4);
+            }""")
+            check("无 DecompressionStream 时轮廓仍成片（raw 回退）",
+                  gold2 > 0.05, f"gold={gold2:.3f}")
+            check("回退页无 JS 异常", not errs2, "; ".join(errs2)[:150])
+            shot(page2, "mobile_raw_fallback")
+            page2.close()
+
             shot(page, "pos_outline")
 
             shot(page, "running_d401")

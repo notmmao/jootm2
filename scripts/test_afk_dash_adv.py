@@ -153,9 +153,18 @@ def main() -> int:
     check("同图玩家可采集且带挂机代理位", len(pals) == 1 and pals[0][2] == 1
           and 0 <= pals[0][0] <= 1000 and 0 <= pals[0][1] <= 1000, str(pals))
     shp = dash.map_shape("D401")
+    import base64 as _b64, zlib as _zl
     check("mapshape 结构完整", shp.get("ok") and shp["cols"] and shp["rows"]
-          and shp["width"] == 200 and shp["height"] == 200, str({k: shp[k] for k in
-          ("cols", "rows", "width", "height") if k in shp}))
+          and shp["width"] == 200 and shp["height"] == 200
+          and shp.get("enc") == "zlib", str({k: shp[k] for k in
+          ("cols", "rows", "width", "height", "enc") if k in shp}))
+    # 老手机内核无 DecompressionStream → raw 通道（2026-12-10 线上反馈）
+    shp_raw = dash.map_shape("D401", raw=True)
+    check("raw 通道结构一致且值域正确", shp_raw["ok"] and shp_raw["enc"] == "raw"
+          and shp_raw["cols"] == shp["cols"] and shp_raw["rows"] == shp["rows"]
+          and max(_b64.b64decode(shp_raw["cells"])) <= 100
+          and len(_b64.b64decode(shp_raw["cells"])) == shp["cols"] * shp["rows"],
+          str({k: shp_raw[k] for k in ("enc", "cols", "rows")}))
     import base64 as _b64, zlib as _zl
     raw = _zl.decompress(_b64.b64decode(shp["cells"]))
     check("cells 解压后 = cols*rows 且值域 0~100",
