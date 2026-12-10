@@ -347,3 +347,18 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **前端运行行**：`renderAdv` 的 advRunning 追加 `(run.supplyState ? ' · ⚙ '+run.status : '')`，准备阶段可见「回城准备中」。
 - **验证**：`test_afk_dash_adv.py` 扩到 **36/36**（新增「不在目标图启动→进入准备态」「准备态锚点记目标图」两断言）；`test_afk_dashboard.py` **41/41**（真实服务端 remaining 放宽 28~30 吸收准备期 tick 扣时、新增 supplyState 非空断言、门槛断言 30→24）；浏览器级 `test_afk_dash_adv_ui.py` **16/16**（新增 [3.5] 手机竖屏 390×844：面板可见 + `scrollWidth-clientWidth<=2` 无横向溢出 + 截图；门槛文案断言 30→24；shot() 改模块级计数器修序号 bug，每次运行先清旧图）。afk_offline 57 / supply 107 / maintain 53 / afk_log 50 / pyserver 152 全绿；tick_systems 200/1（唯一 FAIL 为既有洞蛆1 尾随空格用例，与本轮无关）。截图 6 张落 `data/shots/afk-dash-adv-ui/`（含 04_mobile_portrait.png）。**停在工作区未提交**。
 - **坑**：①真实服务端启动进准备态后 tick 计时会扣 1 分钟，remaining 断言不能写死 ==30；②沙箱禁 `rm -rf` 整目录（genie-trash fail-closed），清旧截图改在 shot() 内 unlink；③截图序号不能用「删完再 glob 计数」（永远得 1），用模块级 `_SHOT_N`。
+
+## §291 挂机后台日志明细 + 地图轮廓定位（2026-12-10 用户优化点）
+
+- **需求**：①事件流「出售物品」太空，要显示卖什么、+多少金；②定位只显示坐标太抽象，画当前地图轮廓（可通行/不可通行图层，无材质），最好标注怪物；要求不动既有 mjs、新增简易模块。
+- **日志明细**：内核 `item_sell` 本就记了 item/income/npc/gold（§282 熊二复盘），是 `afk_dash._shrink_afk` keep 白名单没放出来 + 前端 evRow 没渲染。keep 增 `item/income/npc/price/slotName`；evRow 增 item_sell（出售 **布衣(男)** +400金 · 屠夫）、junk_drop（丢弃 +原价）、item_broken（损耗 +槽位）三个分支。
+- **地图轮廓**：新接口 `GET /api/dash/adv/mapshape?map=图号`（门禁同 adv/state；只放白名单图**或角色当前所在图**——准备期人会回补给城，画补给城轮廓才有意义）。`AfkDash.map_shape`：`walk_bits_map()` 按列切片 C 层 sum 分块降采样（最长边≤110 粗网格，每格=可走比例 0~100），zlib+base64（实测 ~5KB），按图号进程内缓存（flags 静态终身有效）。`_position` 附 `mons`：图上活动野怪（master_id<0 排除召唤物）千分比坐标，cap 80 只。
+- **前端**：新文件 `frontend/ui/DashMapShape.mjs`（独立简易模块，afk.html 动态 import，零触碰游戏客户端 mjs）：`ensureShape` 按图内存缓存+并发去重，浏览器原生 `DecompressionStream('deflate')` 解包；`drawPos` 连续映射金色剪影（墙近黑/通道按可走比例 0.22~0.82 alpha），红点画怪、金点仍是原 DOM #advPosDot（既有断言不破）。grid8 参考线 16%→7% 防干扰剪影。
+- **坑（本轮实录）**：`_unzip` 是 async，`cells: _unzip(d.cells)` 没 await → 缓存里存了 Promise → `shape.cells[idx]` 恒 undefined → `rgba(...,NaN)` 非法颜色被浏览器忽略、fillStyle 保留上一轮怪物红 → **整屏刷红**。受控实验（假轮廓/单红点/空）定位根因。教训：canvas 断言不能只数「非透明像素」，要按颜色直方图断言「金色成片 + 红色占比小」双判据。
+- **验证**：dash_adv 42/42（shape 结构/解压值域/可走占比/缓存命中/mons 值域/item_sell 透传）；dashboard 44/44（REST mapshape <8KB、非白名单非当前图被拒）；浏览器 ui 21/21（像素直方图断言 + 出售明细行 + 轮廓截图 03_pos_outline.png）；afk_offline 57、pyserver 152 全绿。**停在工作区未提交**。
+
+## §292 定位面板标注同图其他玩家（2026-12-10 用户「本地图其他玩家也要能标注」）
+
+- **后端**：`AfkDash._players(gm, self_name, cap=40)` 采同图 `Player`（排除本角色），千分比坐标 + **flag 分色位**：0=在线真人 / 1=离线挂机代理(`afk_offline`) / 2=AI 假人(`is_bot`)。假人是实测发现的——首版只分两类，E2E 断言「其他玩家」数出 3（1 真人 + 2 bots），bots.json 假人也是 Player 实例，正好该分开标。空则不回传 `pals` 字段（省带宽，随 9s 轮询）。
+- **前端**：`DashMapShape.drawPos` 增 pals 参数——玩家点半径 3（比怪点 2.2 大）+ 白描边；蓝 `#5aa0ff`=真人、紫 `#a870e8`=挂机代理、绿 `#5ecb7a`=假人。定位文案按类计数（在线玩家 n / 挂机代理 n / 假人 n）；面板加固定图例行 `#advPosLegend` 列五种点色。
+- **验证**：dash_adv 44/44（pals 排除自身/flag 位/值域）；dashboard 44/44；浏览器 ui 26/26——新段 [3.3] 用第二账号 WS 进图（动态读主角色当前图坐标改库，防准备期换图飘断言），像素直方图断言蓝点>8px（半径3减描边实测约16px，20 会飘）、紫点=0、假人在图才断言绿点；真人退场后标注消失。截图 `03_player_markers.png`。**停在工作区未提交**。
