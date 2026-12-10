@@ -180,6 +180,17 @@ class ServerConfig:
     afk_log_enabled: int = 1           # 总开关（0=完全不写日志）
     afk_log_dir: Path = PROJECT_ROOT / "data" / "afk-logs"
     afk_log_sample_minutes: int = 1    # 运行采样间隔（分钟），0=只记关键事件
+    # ---- 挂机后台高级功能（docs/AFK-ADVANCED-PLAN.md，2026-12-10 拍板）----
+    afk_dash_enabled: int = 1          # 高级功能区总开关（0=后台只留基础视图）
+    afk_dash_vip_enabled: int = 0      # VIP 门禁（服务器暂无付费/VIP 体系，默认放开）
+    afk_dash_min_level: int = 24       # 高级功能角色等级门槛（测试期 30→24，用户 2026-12-10）
+    # 免登录启动白名单（一层位置，用户拍板七图；格式=地图号:显示名）
+    afk_dash_maps: tuple[str, ...] = (
+        "D401:比奇矿区", "D001:半兽古墓一层", "D011:天然洞穴一层",
+        "D711:石墓一层", "D022:沃玛寺庙一层", "D501:祖玛寺庙一层",
+        "D601:虫洞一层",
+    )
+    afk_dash_events_limit: int = 80    # 信息流单次最多返回条数（窄带宽约束）
     # ---- 服务器运维日志（GM 操作 / 怪物掉落，分开存）----
     ops_log_enabled: int = 1
     ops_log_dir: Path = PROJECT_ROOT / "data" / "ops-logs"
@@ -423,6 +434,14 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         afk_log_enabled=max(0, as_int("afk.logEnabled", None, None, 1)),
         afk_log_dir=_resolve(root, val("afk.logDir", None, None, "data/afk-logs")),
         afk_log_sample_minutes=max(0, as_int("afk.logSampleMinutes", None, None, 1)),
+        afk_dash_enabled=max(0, as_int("afk.dashEnabled", None, None, 1)),
+        afk_dash_vip_enabled=max(0, as_int("afk.dashVipEnabled", None, None, 0)),
+        afk_dash_min_level=max(1, as_int("afk.dashMinLevel", None, None, 30)),
+        afk_dash_maps=_maps("afk.dashMaps",
+                            "D401:比奇矿区,D001:半兽古墓一层,D011:天然洞穴一层,"
+                            "D711:石墓一层,D022:沃玛寺庙一层,D501:祖玛寺庙一层,"
+                            "D601:虫洞一层"),
+        afk_dash_events_limit=max(10, as_int("afk.dashEventsLimit", None, None, 80)),
         ops_log_enabled=max(0, as_int("ops.logEnabled", None, None, 1)),
         ops_log_dir=_resolve(root, val("ops.logDir", None, None, "data/ops-logs")),
         ops_gm_log_enabled=max(0, as_int("ops.gmLogEnabled", None, None, 1)),

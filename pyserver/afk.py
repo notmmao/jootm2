@@ -2741,6 +2741,85 @@ class OfflineAgentManager:
         p.afk_plan = None
         return True, "已取消离线修炼计划。", self.state_info(p)
 
+    def remote_start(self, rec: dict, map_id: str, minutes: int) -> tuple[bool, str]:
+        """挂机后台免登录启动（docs/AFK-ADVANCED-PLAN.md §功能1，2026-12-10）。
+
+        复用 ``resume_from_db`` 验证过的代理进世界路径：
+        ``_do_enter(NullSession)`` → ``change_map`` 到白名单图随机可走点 →
+        设定 ``afk_plan`` → ``promote()``。门禁/预扣/会话/日志全部汇到
+        promote，与游戏内「下线自动开始」语义完全一致——只是触发方从
+        「断线瞬间」换成「网页点击」。调用方（afk_dash）已做归属、
+        白名单、VIP/等级校验；这里复检 promote 的硬条件（等级/名额/余额），
+        拒绝原因即时返回，失败则把角色放回原存档位再退场，零副作用。
+        """
+        world, db, cfg = self.service.world, self.service.db, self.service.config
+        name = rec["name"]
+        if world.player(name) is not None:
+            return False, "角色当前在线或已在修炼中，请先在游戏内处理。"
+        if int(rec["level"]) < cfg.afk_min_level:
+            return False, (f"等级不足：当前 {rec['level']} 级，离线修炼需要 "
+                           f"{cfg.afk_min_level} 级以上。")
+        if len(self._pilots) >= cfg.afk_max_agents:
+            return False, (f"全服离线修炼名额已满：{len(self._pilots)}/"
+                           f"{cfg.afk_max_agents}，稍后再试")
+        if sum(1 for q in self._pilots.values()
+               if q and self._pilot_map(q) == map_id) >= cfg.afk_per_map_limit:
+            return False, (f"该地图名额已满（{cfg.afk_per_map_limit} 个上限），"
+                           f"换张地图或稍后再试")
+        afk = db.get_afk(int(rec["id"]))
+        used_today = afk["used_minutes"] if afk["used_date"] == today() else 0
+        daily_left = max(0, cfg.afk_daily_minutes - used_today)
+        clipped = min(int(minutes), afk["balance"], daily_left)
+        if clipped < 10:
+            return False, (f"可用时长不足 10 分钟：余额 {afk['balance']}、"
+                           f"今日剩 {daily_left}、请求 {int(minutes)}。"
+                           f"可先在下方签到领取时长。")
+        gm = world.get_or_load_map(map_id)
+        if gm is None:
+            return False, f"地图 {map_id} 不存在或无法加载。"
+        ns = NullSession(rec["account_id"], "")
+        try:
+            # deliver_afk_reports=False：后台只是把角色「搬」进世界，不是登录，
+            # 不能顺手把待读报告标记已投递（玩家下次真登录还要在游戏里看到）。
+            self.service._do_enter(ns, name, deliver_afk_reports=False)
+        except Exception as e:
+            return False, f"载入角色失败：{type(e).__name__}: {e}"
+        p = world.player(name)
+        if p is None:
+            return False, "载入角色失败（世界中找不到该角色）。"
+        orig = (p.map.name if p.map else "", p.x, p.y)
+        # 存档位不在目标图 → 先搬过去；已在目标图 → 保留存档位原地开挂。
+        need_prep = orig[0] != gm.name
+        if need_prep:
+            x, y = world.random_walk_pos(gm)
+            world.change_map(p, gm.name, x, y)
+        p.afk_plan = {"minutes": clipped, "preset": DEFAULT_PRESET,
+                      "ignoreDc": False, "remote": True}
+        if self.promote(p):
+            title = world.map_titles.get(gm.name, gm.name)
+            note = ""
+            # 「启动准备」（用户 2026-12-10）：角色原本不在目标区域时，先按
+            # 正常挂机补给闭环回补给城清理背包/修装备/买补给，再走回猎场锚点
+            # 开打——与挂中途的补给完全同一条状态机，只是触发方是网页点击。
+            # 准备耗时计入修炼分钟（回城本来就是挂机成本的一部分）。
+            pilot = self._pilots.get(p.id)
+            if pilot is not None and need_prep and pilot._supply_enabled(self.service):
+                try:
+                    pilot._supply_begin(self.service, world, p, now_ms(),
+                                        "远程启动准备")
+                    note = "角色不在目标区域，先回城准备（清包/修装备/买补给）再开挂。"
+                except Exception as e:
+                    print(f"[afk] {name} 启动准备触发失败: {type(e).__name__}: {e}")
+            return True, f"已在「{title}」启动离线修炼 {clipped} 分钟。{note}"
+        # promote 复检拒绝（加载瞬间的竞态）：回原位、落库、退场。
+        p.afk_plan = None
+        back = world.get_or_load_map(orig[0]) if orig[0] else None
+        if back is not None:
+            world.change_map(p, back.name, orig[1], orig[2])
+        self.service.persist(p)
+        world.remove_player(p)
+        return False, "启动被最终校验拒绝（原因已写入修炼报告，下次登录可见）。"
+
     def state_info(self, p) -> dict:
         cfg = self.service.config
         db = self.service.db

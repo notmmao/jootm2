@@ -17,7 +17,18 @@ from typing import Any, Callable
 
 from .config import GM_ACCOUNTS, PROJECT_ROOT, ServerConfig
 from .db import Database
-from .afk import OfflineAgentManager
+from .afk import OfflineAgentManager, claim_gift
+from .afk_dash import AfkDash
+
+
+class _DashClaimProxy:
+    """网页签到用的轻量角色替身：claim_gift 只读 character_id（账本在库），
+    不碰会话/位置——角色不必在线也能完成与游戏内完全同池的领取。"""
+    __slots__ = ("character_id", "name")
+
+    def __init__(self, character_id: int, name: str):
+        self.character_id = int(character_id)
+        self.name = name
 from .bots import BotManager
 from .ops_log import OpsLog
 from .upgrade_log import UpgradeLog
@@ -123,6 +134,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         # 离线修炼代理（docs/OFFLINE-AFK-PLAN.md）：下线接管、登录交还、
         # 重启续挂都由它管理；余额/会话/报告落库走 db 的 afk 三表。
         self.afk = OfflineAgentManager(self)
+        # 挂机后台高级功能（docs/AFK-ADVANCED-PLAN.md，2026-12-10）：
+        # 纯视图层（门禁/聚合/事件流），对内核只调 remote_start 一个原语。
+        self.afk_dash = AfkDash(self)
         # AI Bot 玩家（活跃气氛的假人，§4）：gamedata/bots.json 配置，不落库。
         # 生成时机在 __main__.py（world/notice 等就绪后调 bots.rebuild()）。
         self.bots = BotManager(self, PROJECT_ROOT / "gamedata" / "bots.json")
@@ -462,7 +476,8 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             return
         self._do_enter(session, name)
 
-    def _do_enter(self, session: Any, name: str) -> None:
+    def _do_enter(self, session: Any, name: str,
+                  deliver_afk_reports: bool = True) -> None:
         world = self.world
         rec = self.db.find_character(name)
         if rec is None:
@@ -573,7 +588,10 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                 p, f"你离开了{nr_relocated_from}，出现在"
                    f"{world.map_titles.get(target_map.name, target_map.name)}。")
         # 登录时下发离线修炼的待读报告/通知（重启续挂、结算摘要等）。
-        self.afk.on_login(p)
+        # deliver_afk_reports=False：后台 remote_start 的「搬人进世界」不算
+        # 登录，不能把待读报告标记已投递（NullSession 会把报告吞进黑洞）。
+        if deliver_afk_reports:
+            self.afk.on_login(p)
         # 活动进行中登录/重连：补发活动状态快照（BGM 恢复 + 指示器，§10.7）。
         world.push_event_status(p)
         # 活动状态提示（周末双倍 / 法定节假日双倍经验，各一行，不打扰战斗）。
@@ -1484,6 +1502,8 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             return encode({
                 "ok": True, "username": account.username,
                 "isGm": account.username in GM_ACCOUNTS,
+                "adv": {"enabled": bool(self.config.afk_dash_enabled),
+                        "minLevel": self.config.afk_dash_min_level},
                 "characters": [{"id": c["id"], "name": c["name"],
                                 "level": c["level"], "job": c["job"],
                                 "online": c["id"] in online_ids,
@@ -1536,6 +1556,73 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                            "afkActive": bool(p is not None
                                              and getattr(p, "afk_offline", False)),
                            **self.afk.dash_view(cid, p)})
+        # ---- 挂机后台·高级功能（docs/AFK-ADVANCED-PLAN.md，2026-12-10）----
+        if path == "/api/dash/adv/state":
+            # 聚合视图：状态(HP/MP/EXP/金币) + 定位 + 余额 + 白名单 + 事件流。
+            # 前端高级面板 8~10s 轮询这一个接口即可（窄带宽：一次拉全）。
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            try:
+                cid = int(query.get("charId", 0))
+            except (TypeError, ValueError):
+                cid = 0
+            ev = query.get("events", "1") != "0"
+            return encode(self.afk_dash.state(account, cid, with_events=ev))
+        if path == "/api/dash/adv/action" and method.upper() == "POST":
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return encode({"ok": False, "error": "请求格式错误。"})
+            try:
+                cid = int(data.get("charId", 0))
+            except (TypeError, ValueError):
+                cid = 0
+            rec = next((c for c in self.db.list_characters(account.id)
+                        if c["id"] == cid), None)
+            if rec is None:
+                return encode({"ok": False, "error": "角色不存在或不属于该账号。"})
+            ok, why = self.afk_dash.gate(account, rec)
+            if not ok:
+                return encode({"ok": False, "error": why})
+            action = str(data.get("action") or "")
+            if action == "remoteStart":
+                map_id = str(data.get("mapId") or "").strip().upper()
+                valid = {m["id"].upper() for m in self.afk_dash.whitelist()}
+                if map_id not in valid:
+                    return encode({"ok": False, "error": "地图不在挂机地点白名单内。"})
+                try:
+                    minutes = int(data.get("minutes", 60))
+                except (TypeError, ValueError):
+                    minutes = 60
+                minutes = max(10, min(720, minutes))
+                ok2, why2 = self.afk.remote_start(rec, map_id, minutes)
+                self.gm_log.event("afk_remote_start", account=account.username,
+                                  char=rec["name"], map=map_id,
+                                  minutes=minutes, ok=ok2, reason=why2)
+                return encode({"ok": ok2, "reason": why2})
+            if action == "stop":
+                p = next((q for q in self.world.players()
+                          if q.character_id == cid), None)
+                ok2, why2 = self.afk.dash_stop(p, cid)
+                return encode({"ok": ok2, "reason": why2})
+            if action == "claim":
+                # 网页签到 = 玛法领路人令牌领取（同一 character_afk 账本、
+                # 同一换日口径）。角色不需要在线——claim_gift 只需要
+                # character_id 与 world 的配置/db 句柄，构造轻量代理对象。
+                p = next((q for q in self.world.players()
+                          if q.character_id == cid), None)
+                if p is None:
+                    p = _DashClaimProxy(cid, rec["name"])
+                ok2, why2 = claim_gift(self.world, p)
+                self.gm_log.event("afk_dash_claim", account=account.username,
+                                  char=rec["name"], ok=ok2, reason=why2)
+                return encode({"ok": ok2, "reason": why2,
+                               "quota": self.afk_dash._quota(cid)})
+            return encode({"ok": False, "error": f"未知操作：{action}"})
         if path == "/api/dash/action" and method.upper() == "POST":
             account, err = self._dash_account(query, body)
             if account is None:

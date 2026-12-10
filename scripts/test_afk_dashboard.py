@@ -167,6 +167,67 @@ def main():
                       {"token": token, "charId": cid, "scope": "afk", "action": "start"})
         check("后台 afk start 已下线", badact.get("ok") is False, str(badact))
 
+        print("\n[8] 高级功能（docs/AFK-ADVANCED-PLAN.md，2026-12-10）")
+        # 8.1 未达等级门槛：adv 视图收口，只回基础信息
+        av1 = get(base, f"/api/dash/adv/state?token={token}&charId={cid}")
+        check("1 级角色 adv 被等级门槛拒", av1.get("ok") is True
+              and av1.get("advOk") is False and "pos" not in av1, str(av1)[:180])
+        auth0 = post(base, "/api/dash/auth", {"token": token})
+        check("auth 返回高级功能配置", isinstance(auth0.get("adv"), dict)
+              and auth0["adv"].get("minLevel") == 24, str(auth0.get("adv")))
+        # 8.2 角色下线后拉等级 → 高级视图全量
+        ws.close()
+        time.sleep(0.3)
+        with db.conn:
+            db.conn.execute("UPDATE characters SET level = 32 WHERE id = ?", (cid,))
+        av2 = get(base, f"/api/dash/adv/state?token={token}&charId={cid}")
+        check("32 级角色 advOk=True", av2.get("advOk") is True, str(av2)[:160])
+        check("白名单 7 图", len(av2.get("maps", [])) == 7)
+        check("定位/状态/余额齐全",
+              "pos" in av2 and "char" in av2 and "quota" in av2
+              and av2["char"]["level"] == 32 and "events" in av2)
+        cross3 = get(base, f"/api/dash/adv/state?token={token}&charId=999999")
+        check("adv 越权被拒", cross3.get("ok") is False, str(cross3))
+        # 8.3 免登录启动：白名单校验 + 启动 + 状态 + 中止
+        bad_map = post(base, "/api/dash/adv/action",
+                       {"token": token, "charId": cid, "action": "remoteStart",
+                        "mapId": "0", "minutes": 30})
+        check("白名单外地图被拒", bad_map.get("ok") is False
+              and "白名单" in bad_map.get("error", ""), str(bad_map))
+        rs = post(base, "/api/dash/adv/action",
+                  {"token": token, "charId": cid, "action": "remoteStart",
+                   "mapId": "D401", "minutes": 30})
+        check("免登录启动成功", rs.get("ok") is True, str(rs))
+        av3 = get(base, f"/api/dash/adv/state?token={token}&charId={cid}")
+        # 真实服务端启动后进入「回城准备」（存档位在比奇省≠D401），tick 计时会
+        # 扣 1 分钟，remaining 允许 28~30；准备态 supplyState 非空。
+        check("视图显示运行中", av3.get("running") is not None
+              and 28 <= av3["running"].get("remaining", 0) <= 30,
+              str(av3.get("running"))[:160])
+        check("不在目标图启动→进入回城准备态",
+              bool(av3["running"].get("supplyState")), str(av3["running"])[:160])
+        check("定位已切 D401", av3["pos"]["map"] == "D401", str(av3["pos"]))
+        evs = [e for e in av3.get("events", []) if e.get("k") == "session_start"]
+        check("事件流含 session_start", bool(evs), str(av3.get("events"))[:160])
+        rs2 = post(base, "/api/dash/adv/action",
+                   {"token": token, "charId": cid, "action": "remoteStart",
+                    "mapId": "D001", "minutes": 30})
+        check("重复启动被拒", rs2.get("ok") is False, str(rs2))
+        # 8.4 网页签到（同池）：新号赠 240，预扣 30 后 210，签到 +240 → 450
+        cl = post(base, "/api/dash/adv/action",
+                  {"token": token, "charId": cid, "action": "claim"})
+        check("签到成功入余额", cl.get("ok") is True
+              and cl.get("quota", {}).get("balance") == 450, str(cl)[:200])
+        cl2 = post(base, "/api/dash/adv/action",
+                   {"token": token, "charId": cid, "action": "claim"})
+        check("重复签到被拒", cl2.get("ok") is False, str(cl2))
+        # 8.5 高级路由中止 → 结算退余额
+        stp = post(base, "/api/dash/adv/action",
+                   {"token": token, "charId": cid, "action": "stop"})
+        check("高级路由可中止", stp.get("ok") is True, str(stp))
+        av4 = get(base, f"/api/dash/adv/state?token={token}&charId={cid}")
+        check("中止后 running 清空", av4.get("running") is None)
+
     finally:
         try:
             if "db" in locals(): db.conn.close()
