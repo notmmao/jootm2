@@ -89,6 +89,12 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
    事实列全（背包、配置键、home、事件流对比、货架 goods……），写成一个 Python
    探针一次跑完全部输出，再回本地分析；不要逐条试错产生多次线上往返。探针放
    `data/tmp/`，用完删除，不入库。
+6. **涉及 UI 变更的 E2E 测试必须留截图**（用户约定 2026-12-10）。凡是页面有可见
+   变更（新界面、布局、交互态）并做了浏览器级 E2E（Playwright 等），测试脚本要
+   支持在每个关键阶段 `page.screenshot(full_page=True)` 存档整页截图，供用户手动
+   核对视觉效果；截图统一放 `data/shots/<用例名>/`（gitignored），命名带序号+阶段
+   标签。汇报里给出截图目录路径。判定类 E2E（纯接口/无 UI 变更）可不留。
+   参考实现：`scripts/test_afk_dash_adv_ui.py --shots`。
 
 ## Git 提交规范：分类标签（用户约定 2026-11-15）
 

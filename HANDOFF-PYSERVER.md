@@ -328,3 +328,22 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **状态栏**：服务端 `world._collect_buffs(p, now)`（send_stats 玩家侧附带 `buffs:[{k,remain}]`，只带键与剩余毫秒省带宽——文案表观全在前端 StatusBars.mjs BUFF_DEFS；非空才发、清空补发一次 []，Player 加 `buffs_sent` 字段防 slots 动态属性炸）。覆盖：红毒（剩余跳×2.5s）/绿毒/麻痹/魔法盾/隐身/神圣战甲/幽灵盾/状态药水6槽。新文件 `frontend/ui/StatusBars.mjs`：血球上方 chip 列表、1s 心跳倒计时（mm:ss）、增益青金/减益紫红，localStorage `jootm2.statusBars` 默认开。
 - **验证**：test_tick_systems +5 断言（红毒折算/四态收集/stats 附带/清栏一次/空态不重发）200 PASS（既有洞蛆1 FAIL 不变）；新回归 `scripts/test_statusbars_ui.py` 14/14（chip 渲染、心跳、到期移除、双开关、localStorage、反复开关无 JS 异常）；test_pyserver 152、afk_offline 57、trade_party 62、touch_controls 38、touch_rails 49、hud_prefs 11 全绿；multiplayer_ui 20/22 两项 FAIL 为改动前既有（git stash 验证）。
 - **同轮 §287 断线保队**：Party 加 names/last_seen 稳定键、on_disconnect 不再退队、_do_enter rebind、快照 [离线] 占位；wiki 差异行已登记（断线保队=机制偏离原版 Finalize 退队，须公开登记）。
+
+## §289 挂机后台高级功能（afk.html，2026-12-10 用户拍板 plan 后实施）
+
+- **需求（docs/AFK-ADVANCED-PLAN.md 拍板版）**：①VIP/等级门槛（30 级可配，VIP 体系未上线暂全员放开）；②免登录启停挂机（白名单七张一层图，用户拍板不设建议等级段）；③大地图定位（图级+点位）；④动态信息流 = AFK 日志 + 掉落合并；⑤角色状态 HP/MP/EXP/金币；⑥网页签到（与游戏内玛法领路人同池同规则）。用户同轮指示「必要时对 afk.py 拆解/重构」。
+- **架构拆解**：afk.py（3.4k 行内核）只加一个原语 `OfflineAgentManager.remote_start(rec, map_id, minutes)`——复用 resume_from_db 验证过的路径：`_do_enter(NullSession, deliver_afk_reports=False)` → `change_map` 白名单图随机可走点 → 设 `afk_plan` → `promote()`（门禁/预扣/会话/日志零分叉，失败回原位退场零副作用）。新增 `pyserver/afk_dash.py`（纯视图层，无状态无后台线程）：门禁 `gate()`、聚合 `state()`（一次接口回全量，前端 9s 轮询）、`events()`（afk-logs JSONL × ops-logs drop 按 owner 合并，过滤 sample/watch 噪声，只留最小字段——窄带宽约束）。`service._do_enter` 加 `deliver_afk_reports=True` 参数防 remote_start 误吞待读报告。
+- **路由**：`/api/dash/adv/state`（GET，聚合）+ `/api/dash/adv/action`（POST，remoteStart/stop/claim，白名单与门禁在路由层校验，GM 操作记 gm_log）；`/api/dash/auth` 附 `adv:{enabled,minLevel}`。签到复用 `claim_gift(world, _DashClaimProxy(cid,name))`——账本在库不依赖角色在场，游戏内/网页天然同池同日限。
+- **配置**（server.properties 新增 afk.dash* 五项）：dashEnabled=1 / dashVipEnabled=0 / dashMinLevel=30 / dashMaps=七图白名单（D401,D001,D011,D711,D022,D501,D601，格式 图号:显示名）/ dashEventsLimit=80。
+- **前端**：afk.html 高级区——门槛未达显示提示且数据面收口（后端 advOk=False 时不回 pos/maps/events）；白名单下拉+时长档位、启动/中止按钮、签到卡；状态条 HP/MP/EXP（source=db 标「存档快照」）；定位=比例网格+金点；事件流按 kind 着色（drop 绿/异常橙/结束红），运行中 9s 自动轮询。既有断言不破：页面仍无「在线托管」/afkStart/afkMinutes。
+- **验证**：新离线回归 `scripts/test_afk_dash_adv.py` 34/34（门禁/聚合视图/remote_start 全链/重复启动拒绝/签到同池/事件流合并过滤/中止退款/白名单）；`test_afk_dashboard.py` 扩到 40/40（新增 [8] 高级功能真实服务端段）；浏览器级 `scripts/test_afk_dash_adv_ui.py`（Playwright 3.9）13/13（含真实按钮点选、D401 落点金点、全程无 JS 异常）；afk_offline 57、afk_supply 107、afk_maintain 53、afk_log 50、test_pyserver 152 全绿。**停在工作区未提交**。
+
+## §290 挂机后台三项增强：竖屏适配 / 启动准备 / 门槛降 24（afk.html，2026-12-10 用户拍板）
+
+- **需求（用户三条）**：①afk.html 适配手机竖屏（不适配则补上）；②免登录启动时若角色不在目标区域，先按正常挂机回城做一次「准备」（清背包/修装备/买补给）再开挂；③测试阶段高级功能门槛从 30 降到 24。
+- **竖屏适配**：afk.html `<style>` 末尾加 `@media (max-width:520px)` 规则块——body padding 收窄、input/select 字号 16px（防 iOS 聚焦自动放大）、按钮触控尺寸、顶层 `.row` 纵向堆叠、控件行（`.row .row`/`.ctrlrow`）保持横向换行、`.grid` 两列、GM 宽表 `overflow-x:auto` 横滚。启动控件行加 `ctrlrow` 类。viewport meta 已存在无需加。
+- **启动准备（内核 remote_start）**：`afk.py::remote_start` 改为——先判 `need_prep = 存档图 != 目标图`；不在目标图才 `change_map` 搬过去，已在目标图则保留存档位原地开挂。promote 成功后，若 `need_prep` 且补给开启，直接调 `pilot._supply_begin(srv, world, p, now_ms(), "远程启动准备")` 进入既有补给状态机（GOTO_TOWN→SELL→BUY→GOTO_ANCHOR 完整链，与挂中途补给同一条，锚点记目标猎场图），返回文案追加「先回城准备」提示。准备耗时计入修炼分钟（回城本就是挂机成本）。**这是 afk.py 本轮唯一改动**，视图层 afk_dash 只在 running 里透传 `supplyState`（=pilot.supply_state）与 status 供前端显示「⚙ 补给开始·远程启动准备」。
+- **门槛 30→24**：`config.py` dataclass `afk_dash_min_level` 默认、`server.properties` 显式 `afk.dashMinLevel`、注释三处同步（properties 显式值优先，改它才生效）。
+- **前端运行行**：`renderAdv` 的 advRunning 追加 `(run.supplyState ? ' · ⚙ '+run.status : '')`，准备阶段可见「回城准备中」。
+- **验证**：`test_afk_dash_adv.py` 扩到 **36/36**（新增「不在目标图启动→进入准备态」「准备态锚点记目标图」两断言）；`test_afk_dashboard.py` **41/41**（真实服务端 remaining 放宽 28~30 吸收准备期 tick 扣时、新增 supplyState 非空断言、门槛断言 30→24）；浏览器级 `test_afk_dash_adv_ui.py` **16/16**（新增 [3.5] 手机竖屏 390×844：面板可见 + `scrollWidth-clientWidth<=2` 无横向溢出 + 截图；门槛文案断言 30→24；shot() 改模块级计数器修序号 bug，每次运行先清旧图）。afk_offline 57 / supply 107 / maintain 53 / afk_log 50 / pyserver 152 全绿；tick_systems 200/1（唯一 FAIL 为既有洞蛆1 尾随空格用例，与本轮无关）。截图 6 张落 `data/shots/afk-dash-adv-ui/`（含 04_mobile_portrait.png）。**停在工作区未提交**。
+- **坑**：①真实服务端启动进准备态后 tick 计时会扣 1 分钟，remaining 断言不能写死 ==30；②沙箱禁 `rm -rf` 整目录（genie-trash fail-closed），清旧截图改在 shot() 内 unlink；③截图序号不能用「删完再 glob 计数」（永远得 1），用模块级 `_SHOT_N`。
