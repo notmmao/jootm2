@@ -12,7 +12,7 @@ import { perf } from '../core/perf.mjs';
 import { cancelWarm, sceneGate } from '../core/boot.mjs';
 import { cancelPreload, HUD_FRAMES } from '../core/mapPreload.mjs';
 import { scheduler } from '../gfx/scheduler.mjs';
-import { toLocal, fitCanvasToDevice } from '../core/viewport.mjs';
+import { toLocal, fitCanvasToDevice, fitStage } from '../core/viewport.mjs';
 
 // 大地图画布逻辑尺寸（位图按物理像素分辨率设置，见 fitCanvasToDevice）
 const BIGMAP_W = 580;
@@ -21,7 +21,8 @@ import { sound, itemClickSound, itemUseSound, SFX } from '../audio/SoundManager.
 import { toggleFogTunePanel } from '../ui/FogTunePanel.mjs';
 import { TradePartyUI } from '../ui/TradePartyUI.mjs';
 import { findPath } from '../map/pathfind.mjs';
-import { TouchControls, isTouchDevice } from '../input/TouchControls.mjs';
+import { TouchControls, isTouchDevice, touchHudPref } from '../input/TouchControls.mjs';
+import { StatusBars } from '../ui/StatusBars.mjs';
 import { EdgeGesture } from '../input/EdgeGesture.mjs';
 
 // 8 方向映射（与服务器 Direction 一致）
@@ -416,28 +417,9 @@ export class PlayScene extends Scene {
         document.addEventListener('mouseup', this._muHandler);   // 全局松开（防止移出 canvas 后仍按住）
         document.addEventListener('mousemove', this._mmHandler);
 
-        // 移动端触屏控制：只有移动触屏设备才创建虚拟 UI，桌面端完全不介入。
-        this.touch = new TouchControls(document.getElementById('stage'), {
-            onAttack: () => this._touchAttack(),
-            onPick: () => this._touchPick(),
-            // 快捷栏 1-6（触屏左栏/顶栏）：分别使用对应数字键快捷栏物品。
-            onQuickSlot: (slot) => { this._takeOverAuto(); this._useQuickSlot(slot); },
-            onSkill: (n) => { this._takeOverAuto(); this._castFromSlot(n, true); },
-            // 触屏技能键文字：按 self.skills 的 key 找绑定技能（F1-F6）。
-            skillAt: (n) => {
-                const skills = (this.self && this.self.skills) ? this.self.skills : {};
-                for (const [id, sk] of Object.entries(skills)) {
-                    if (sk && sk.key === n) return { magicId: Number(id), name: sk.name || '' };
-                }
-                return null;
-            },
-            onBag: () => this._toggleBag(),
-            onMap: () => this._cycleMapView(),
-            onMenu: () => { if (!this._closeTopWindow()) this._toggleSystemMenu(); },
-            onChat: () => this._openChatInput(),
-            onLongPress: (p) => this._onLongPress(p),
-        });
-        window.__touchControls = this.touch;   // 回归/调试：enabled + 控件状态
+        // 移动端触屏控制 / 状态栏：构造与销毁收敛到 _buildTouchControls /
+        // _destroyTouchControls，系统菜单「触屏控制」开关可运行时重建。
+        this._buildTouchControls();
 
         // 黑边手势（移动端横屏）：左右黑带上下滑调光照/音量，只在黑带内接管触摸
         this.edgeGesture = new EdgeGesture();
@@ -541,6 +523,14 @@ export class PlayScene extends Scene {
         root.style.cssText = 'position:absolute;left:0;top:0;width:800px;height:600px;pointer-events:none;'
             + 'font-family:SimSun,serif;color:#fff;';
         this.hudEl = root;
+        // 状态栏（中毒/幽灵盾等 + 倒计时，本服功能 2026-12-10）：默认开，
+        // 系统菜单可关（localStorage jootm2.statusBars）。血球上方空白区，
+        // 避开聊天窗与触屏左栏。
+        let sbOn = true;
+        try { sbOn = localStorage.getItem('jootm2.statusBars') !== '0'; } catch { /* 隐私模式 */ }
+        this.statusBars = new StatusBars(root);
+        this.statusBars.setVisible(sbOn);
+        this._statusBarsOn = sbOn;
         gui.appendChild(root);
 
         // 面对面交易 / 组队 UI（独立模块，窗口挂在同一个 GUI 容器里随 stage 缩放）
@@ -2022,6 +2012,59 @@ export class PlayScene extends Scene {
 
     // ---- 移动端触屏输入 ----
     /** 摇杆驱动：与鼠标按住/自动导航共用 _lastMoveAt 节流，手动方向优先。 */
+    /** 触屏控制 HUD 构建（本服功能 2026-12-10：PC 也能从系统菜单开启）。
+     *  是否创建由 isTouchDevice() 决定（URL ?touch > 用户偏好 jootm2.touchHud >
+     *  硬件探测）；菜单开关改偏好后 _rebuildTouchControls 运行时重建。 */
+    _buildTouchControls() {
+        this.touch = new TouchControls(document.getElementById('stage'), {
+            onAttack: () => this._touchAttack(),
+            onPick: () => this._touchPick(),
+            // 快捷栏 1-6（触屏左栏/顶栏）：分别使用对应数字键快捷栏物品。
+            onQuickSlot: (slot) => { this._takeOverAuto(); this._useQuickSlot(slot); },
+            onSkill: (n) => { this._takeOverAuto(); this._castFromSlot(n, true); },
+            // 触屏技能键文字：按 self.skills 的 key 找绑定技能（F1-F6）。
+            skillAt: (n) => {
+                const skills = (this.self && this.self.skills) ? this.self.skills : {};
+                for (const [id, sk] of Object.entries(skills)) {
+                    if (sk && sk.key === n) return { magicId: Number(id), name: sk.name || '' };
+                }
+                return null;
+            },
+            onBag: () => this._toggleBag(),
+            onMap: () => this._cycleMapView(),
+            onMenu: () => { if (!this._closeTopWindow()) this._toggleSystemMenu(); },
+            onChat: () => this._openChatInput(),
+            onLongPress: (p) => this._onLongPress(p),
+        });
+        window.__touchControls = this.touch;   // 回归/调试：enabled + 控件状态
+    }
+
+    _destroyTouchControls() {
+        if (this.touch) { this.touch.destroy(); this.touch = null; }
+        window.__touchControls = null;
+    }
+
+    /** 系统菜单切换触屏 HUD：改偏好 → 重建控件 → 舞台重新留白/缩放。 */
+    _toggleTouchHud() {
+        const next = !(this.touch && this.touch.enabled);
+        try { localStorage.setItem('jootm2.touchHud', next ? '1' : '0'); } catch { /* 隐私模式 */ }
+        this._destroyTouchControls();
+        this._buildTouchControls();
+        fitStage();        // insets 变了：舞台重新计算预留区与缩放
+        this._syncTouchBtn && this._syncTouchBtn();
+        this._log(next ? '触屏控制：开（摇杆/技能栏，含鼠标可用）'
+                       : '触屏控制：关', '#e8d9b0');
+    }
+
+    /** 状态栏（buffs 倒计时）开关：只显隐，数据仍在 stats 里，不重新拉取。 */
+    _toggleStatusBars() {
+        const next = !this._statusBarsOn;
+        this._statusBarsOn = next;
+        try { localStorage.setItem('jootm2.statusBars', next ? '1' : '0'); } catch { /* 隐私模式 */ }
+        if (this.statusBars) this.statusBars.setVisible(next);
+        this._syncStatusBtn && this._syncStatusBtn();
+    }
+
     _tickTouchMove(now) {
         const t = this.touch;
         if (!t || !t.enabled || !this.self || this._selfDead) return;
@@ -2686,6 +2729,10 @@ export class PlayScene extends Scene {
             case 'stats': {
                 const e = this.entities.get(msg.id);
                 if (e) {
+                    // 状态栏数据（本服功能）：服务端只给本人 stats 附带 buffs
+                    if (msg.buffs !== undefined && e === this.self && this.statusBars) {
+                        this.statusBars.update(msg.buffs);
+                    }
                     if (msg.hp !== undefined) e.hp = msg.hp;
                     if (msg.maxHp !== undefined) e.maxHp = msg.maxHp;
                     if (msg.mp !== undefined) e.mp = msg.mp;
@@ -4454,6 +4501,21 @@ export class PlayScene extends Scene {
         this._syncHpBtn();
         this._syncNameBtn();
         this._syncVitalBtn();
+        // 触屏控制 HUD（本服功能 2026-12-10）：PC 也能开，默认跟随设备探测。
+        const touchBtn = mk('', () => this._toggleTouchHud());
+        this._syncTouchBtn = () => {
+            const on = !!(this.touch && this.touch.enabled);
+            touchBtn.textContent = `触屏控制：${on ? '开' : '关'}`;
+            touchBtn.style.color = on ? '#9fe08a' : '#ffe9a8';
+        };
+        this._syncTouchBtn();
+        // 状态栏（buff/debuff 倒计时，中毒/幽灵盾等）
+        const statusBtn = mk('', () => this._toggleStatusBars());
+        this._syncStatusBtn = () => {
+            statusBtn.textContent = `状态栏：${this._statusBarsOn ? '开' : '关'}`;
+            statusBtn.style.color = this._statusBarsOn ? '#9fe08a' : '#ffe9a8';
+        };
+        this._syncStatusBtn();
         mk('背包 (F9)', () => { this._closeSystemMenu(); this._toggleBag(); });
         mk('状态 (F10)', () => { this._closeSystemMenu(); this.statePage = 0; this._toggleStateWin(); });
         mk('技能 (F11)', () => { this._closeSystemMenu(); this._openSkillSetup(); });
@@ -7538,7 +7600,8 @@ export class PlayScene extends Scene {
         clearTimeout(this._eventBannerTimer);
         clearInterval(this._eventCountdownTimer);
         clearInterval(this._eventStatusTimer);
-        if (this.touch) { this.touch.destroy(); this.touch = null; window.__touchControls = null; }
+        if (this.touch) { this._destroyTouchControls(); }
+        if (this.statusBars) { this.statusBars.destroy(); this.statusBars = null; }
         if (this.edgeGesture) { this.edgeGesture.destroy(); this.edgeGesture = null; }
         if (this.tradePartyUI) { this.tradePartyUI.destroy(); this.tradePartyUI = null; }
         if (sound.terrainAt) sound.terrainAt = null;   // 场景切走：别让音效模块继续读这张地图

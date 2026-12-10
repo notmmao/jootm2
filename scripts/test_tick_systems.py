@@ -298,6 +298,40 @@ def test_poison(w, p, sess):
     p.hp = p.max_hp
     p.revival_ring = False
 
+    # --- 状态栏 buffs 字段（本服功能 2026-12-10，send_stats 附带） ---
+    from pyserver.world import _collect_buffs
+    now = now_ms()
+    p.poison_ticks, p.poison_damage = 4, 1
+    p.last_poison_at = now
+    p.poison_armor_until = now + 20_000
+    p.shield_until = now + 30_000
+    p.mac_buff_until = now + 40_000
+    p.mac_buff_bonus = 3
+    ks = {b["k"]: b["remain"] for b in _collect_buffs(p, now)}
+    check("状态栏收集：红毒按跳数折算剩余", ks.get("poison") == 4 * 2500, str(ks))
+    check("状态栏收集：绿毒/魔法盾/幽灵盾在列",
+          ks.get("poisonArmor") == 20_000 and ks.get("shield") == 30_000
+          and ks.get("macBuff") == 40_000)
+    sess.drain()
+    w.send_stats(p)
+    st = [m for m in sess.messages if m.get("type") == "stats"]
+    check("send_stats 附带 buffs 数组",
+          st and isinstance(st[-1].get("buffs"), list)
+          and any(b["k"] == "poison" for b in st[-1]["buffs"]),
+          str(st[-1].get("buffs")) if st else "无stats")
+    p.poison_ticks = p.poison_armor_until = p.shield_until = p.mac_buff_until = 0
+    p.mac_buff_bonus = 0
+    sess.drain()
+    w.send_stats(p)
+    st = [m for m in sess.messages if m.get("type") == "stats"]
+    check("全部到期后下发一次空数组清栏",
+          st and st[-1].get("buffs") == [], str(st[-1].get("buffs")) if st else "无stats")
+    sess.drain()
+    w.send_stats(p)
+    st = [m for m in sess.messages if m.get("type") == "stats"]
+    check("空态不重复下发 buffs（省带宽）",
+          st and "buffs" not in st[-1], str(st[-1].get("buffs", "<缺>")))
+
 
 def test_fire_wall(w, p, sess):
     print("\n[4] 火墙每 3 秒伤害 / 过期 / 击杀")

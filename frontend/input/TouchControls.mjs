@@ -37,10 +37,25 @@ export function shortSkillName(magicId, fullName) {
 }
 
 /**
- * 是否移动触屏设备。
- * - URL `?touch=1` / `?touch=0` 可强制覆盖（触屏笔记本手动开、自动化回归用）；
- * - 主判据：`pointer:coarse` + `maxTouchPoints>0`，避免带触摸屏的桌面误触发；
- * - 兜底：移动端 UA + 触点/ontouchstart（覆盖少数不报 pointer:coarse 的浏览器）。
+ * 触屏 HUD 用户偏好（本服功能 2026-12-10，用户拍板「PC 端也能开，默认不开」）。
+ * - true：强制开（PC 也能看到摇杆/技能栏）；false：强制关；null：跟随硬件探测。
+ * 存 localStorage['jootm2.touchHud']，系统菜单里可开关，即时生效不用重登。
+ */
+export function touchHudPref() {
+    try {
+        const v = localStorage.getItem('jootm2.touchHud');
+        if (v === '1') return true;
+        if (v === '0') return false;
+    } catch (_) { /* 隐私模式 */ }
+    return null;
+}
+
+/**
+ * 是否移动触屏设备（等价「触屏 HUD 该不该开」）。
+ * - URL `?touch=1` / `?touch=0` 最高优先（触屏笔记本手动开、自动化回归用）；
+ * - 其次用户偏好 `jootm2.touchHud`（PC 强制开/触屏强制关都走这条）；
+ * - 兜底硬件探测：`pointer:coarse` + `maxTouchPoints>0`，避免带触摸屏的桌面误触发；
+ *   移动端 UA + 触点/ontouchstart 覆盖少数不报 pointer:coarse 的浏览器。
  */
 export function isTouchDevice() {
     try {
@@ -48,6 +63,8 @@ export function isTouchDevice() {
         if (q === '1') return true;
         if (q === '0') return false;
     } catch (_) { /* ignore */ }
+    const pref = touchHudPref();
+    if (pref !== null) return pref;
     try {
         const coarse = !!(window.matchMedia && window.matchMedia('(pointer: coarse)').matches);
         const points = navigator.maxTouchPoints || 0;
@@ -477,14 +494,19 @@ export class TouchControls {
     }
 
     _bindLongPress(stage) {
-        // 长按游戏画面 → onLongPress({x, y})（800×600 逻辑坐标）。
         // 只监听 canvas 本体：控制栏在舞台外，天然不会漏进来。
         const canvas = document.getElementById('screen') || stage.querySelector('canvas');
         if (!canvas) return;
+        this._lpCanvas = canvas;
         const cancel = () => {
             if (this._lp) { clearTimeout(this._lp.timer); this._lp = null; }
         };
-        canvas.addEventListener('pointerdown', (e) => {
+        this._lpOff = [];
+        const on = (ev, fn) => {
+            canvas.addEventListener(ev, fn);
+            this._lpOff.push([ev, fn]);
+        };
+        on('pointerdown', (e) => {
             if (!this.handlers.onLongPress) return;
             // 只认手指/触控笔：?touch=1 调试或触屏笔记本上，鼠标按住不动不算长按
             if (e.pointerType === 'mouse') return;
@@ -503,15 +525,16 @@ export class TouchControls {
                 }, LONGPRESS_MS),
             };
         });
-        canvas.addEventListener('pointermove', (e) => {
+        on('pointermove', (e) => {
             if (!this._lp || e.pointerId !== this._lp.pointerId) return;
             const p = toLocal(e.clientX, e.clientY, canvas);
             if (Math.hypot(p.x - this._lp.x, p.y - this._lp.y) > LONGPRESS_SLOP) cancel();
         });
-        canvas.addEventListener('pointerup', cancel);
-        canvas.addEventListener('pointercancel', cancel);
-        // 安卓长按默认会呼出系统选择/复制浮层，掐掉
-        canvas.addEventListener('contextmenu', (e) => e.preventDefault());
+        on('pointerup', cancel);
+        on('pointercancel', cancel);
+        // 安卓长按默认会呼出系统选择/复制浮层，掐掉。监听全部记入 _lpOff，
+        // destroy() 时摘除（系统菜单「触屏控制」开关会反复重建）。
+        on('contextmenu', (e) => e.preventDefault());
     }
 
     /** 长按刚成立时吞掉一次浏览器合成的 mousedown（PlayScene 查询）。 */
@@ -555,6 +578,11 @@ export class TouchControls {
     destroy() {
         if (this._lp) { clearTimeout(this._lp.timer); this._lp = null; }
         this.reset();
+        if (this._lpOff && this._lpCanvas) {
+            for (const [ev, fn] of this._lpOff) this._lpCanvas.removeEventListener(ev, fn);
+        }
+        this._lpOff = [];
+        this._lpCanvas = null;
         if (this.root) this.root.remove();
         this.root = null;
         document.body.classList.remove('touch');

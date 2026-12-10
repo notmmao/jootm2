@@ -621,6 +621,8 @@ class Player(Actor):
     # Run :4194-4201 到点清零）。6 槽：DC/MC/SC/攻速/MaxHP/MaxMP。
     status_arr: list = field(default_factory=lambda: [0] * 6)
     status_until: list = field(default_factory=lambda: [0] * 6)
+    # 状态栏 buffs 字段是否刚下发过非空值（send_stats 用它决定「清空一次」）
+    buffs_sent: bool = False
     last_fire_hit_at: int = 0
     last_rush_rush_at: int = 0
     power_hit_count: int = 0
@@ -1464,6 +1466,42 @@ def positive_hit(attacker, target) -> bool:
 
 # ---------------------------------------------------------------- 世界
 
+
+def _collect_buffs(p, now: int) -> list[dict]:
+    """收集玩家当前生效的增益/减益，供 HUD 状态栏倒计时渲染（本服功能）。
+
+    每项 = {"k": 稳定键, "remain": 剩余毫秒}。显示名/配色由前端表观
+    （StatusBars.mjs BUFF_DEFS）——服务器带宽窄（2026-11-29 约束），消息
+    只带键与数值，不重复传中文文案。字段语义与服务端判定同源：
+    - poison 红毒（掉血，剩余 = 剩余跳数 × POISON_INTERVAL_MS）
+    - poisonArmor 绿毒（+受伤 20%）/ stone 麻痹（禁施法）
+    - shield 魔法盾 / hidden 隐身 / acBuff 神圣战甲 / macBuff 幽灵盾
+    - status1..6 状态药水（原版 6 槽：DC/MC/SC/攻速/MaxHP/MaxMP）
+    """
+    out: list[dict] = []
+
+    def add(key: str, until: int) -> None:
+        remain = int(until) - now
+        if remain > 0:
+            out.append({"k": key, "remain": remain})
+
+    ticks = getattr(p, "poison_ticks", 0)
+    if ticks > 0:
+        # 红毒倒计时：剩余跳数 × 2.5s（_apply_poison 每跳递减 ticks）。
+        add("poison", getattr(p, "last_poison_at", now) + ticks * POISON_INTERVAL_MS)
+    add("poisonArmor", getattr(p, "poison_armor_until", 0))
+    add("stone", getattr(p, "stone_until", 0))
+    add("shield", getattr(p, "shield_until", 0))
+    add("hidden", getattr(p, "hide_until", 0))
+    add("acBuff", getattr(p, "ac_buff_until", 0))
+    add("macBuff", getattr(p, "mac_buff_until", 0))
+    sa, su = getattr(p, "status_arr", []), getattr(p, "status_until", [])
+    for i in range(min(6, len(sa), len(su))):
+        if sa[i] > 0:
+            add(f"status{i + 1}", su[i])
+    return out
+
+
 class GameWorld(WorldExtra):
     def __init__(self, config: ServerConfig, db: Database):
         self.config = config
@@ -2235,6 +2273,16 @@ class GameWorld(WorldExtra):
         o["poisonArmor"] = getattr(a, "poison_armor_until", 0) > now
         if isinstance(a, Monster):
             o["paralyzed"] = a.paralyzed_until > now
+        # 状态栏（本服功能 2026-12-10）：玩家侧附带全部增益/减益剩余毫秒，
+        # 前端 HUD 状态栏渲染倒计时。只在**非空**时附带（省带宽——窄带服务器
+        # 是最高约束），空了发一次 [] 让前端清栏；怪物广播不带（字段本就缺）。
+        # remain 是服务器视角的剩余时长，前端按收到的本地时刻起倒数，下一次
+        # stats（掉血/回血等本就频繁）自然校准，误差可接受。
+        if isinstance(a, Player) and a.session is not None:
+            buffs = _collect_buffs(a, now)
+            if buffs or a.buffs_sent:
+                o["buffs"] = buffs
+                a.buffs_sent = bool(buffs)
         if extras:
             o.update(extras)
         if isinstance(a, Player) and a.session is not None:
