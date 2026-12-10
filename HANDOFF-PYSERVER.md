@@ -362,3 +362,9 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **后端**：`AfkDash._players(gm, self_name, cap=40)` 采同图 `Player`（排除本角色），千分比坐标 + **flag 分色位**：0=在线真人 / 1=离线挂机代理(`afk_offline`) / 2=AI 假人(`is_bot`)。假人是实测发现的——首版只分两类，E2E 断言「其他玩家」数出 3（1 真人 + 2 bots），bots.json 假人也是 Player 实例，正好该分开标。空则不回传 `pals` 字段（省带宽，随 9s 轮询）。
 - **前端**：`DashMapShape.drawPos` 增 pals 参数——玩家点半径 3（比怪点 2.2 大）+ 白描边；蓝 `#5aa0ff`=真人、紫 `#a870e8`=挂机代理、绿 `#5ecb7a`=假人。定位文案按类计数（在线玩家 n / 挂机代理 n / 假人 n）；面板加固定图例行 `#advPosLegend` 列五种点色。
 - **验证**：dash_adv 44/44（pals 排除自身/flag 位/值域）；dashboard 44/44；浏览器 ui 26/26——新段 [3.3] 用第二账号 WS 进图（动态读主角色当前图坐标改库，防准备期换图飘断言），像素直方图断言蓝点>8px（半径3减描边实测约16px，20 会飘）、紫点=0、假人在图才断言绿点；真人退场后标注消失。截图 `03_player_markers.png`。**停在工作区未提交**。
+
+## §293 手机老内核轮廓回退（2026-12-10 用户线上反馈「PC 有轮廓、手机只有红点」）
+
+- **根因**：红点来自 state 轮询直接绘制，轮廓要走 mapshape + `DecompressionStream('deflate')` 解 zlib——老手机内核（iOS<16.4 Safari、微信内置浏览器、旧 Android WebView）没有该 API，`_unzip` 返回 null，轮廓**静默退化**成纯点。症状组合（有怪点无轮廓）即精确指向解包环节。
+- **修复（能力协商，非硬 polyfill）**：后端 `map_shape(name, raw=False)` 加 `raw` 通道——不压缩 base64（cells ≤110×110=12.1KB→~16KB，切图才请求一次，窄带宽可接受），响应带 `enc: "zlib"|"raw"` 自描述；`_shape_cache` 改缓存**降采样后的原始 cells**（两种编码共享计算，只换打包）。路由透传 `&raw=1`。前端 `DashMapShape.mjs` 启动探测 `typeof DecompressionStream`：有→zlib（默认，省带宽）；无→raw；zlib 解包失败再兜底重拉 raw 一次。
+- **验证**：dash_adv 45/45（raw 通道结构/同网格/值域）；dashboard 45/45（REST raw=1 可用、<30KB）；浏览器 ui 28/28——新段 [3.4] 用 `add_init_script` 删除 `window.DecompressionStream` 精确复现老内核，390×844 竖屏下轮廓金色成片 20.8%、无 JS 异常，截图 `04_mobile_raw_fallback.png`。**停在工作区未提交**。
