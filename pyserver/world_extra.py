@@ -202,9 +202,20 @@ class Guild:
 @dataclass(slots=True)
 class Party:
     member_ids: list[int] = field(default_factory=list)
+    # 与 member_ids 一一对应的角色名。断线保留队伍关系（本服定制，2026-12-10）
+    # 后角色重登会换运行时 id（_do_enter 用 world.new_id()），靠名字把
+    # member_ids 里的旧 id 换回来；成员不在 actors 里时还要靠它回放
+    # last_seen 占位，队伍面板才能显示「某某 [离线]」而不是凭空消失。
+    names: list[str] = field(default_factory=list)
+    # name → 最后一次在场时的 partyInfo 成员快照（online 字段会被回放时改写）
+    last_seen: dict = field(default_factory=dict)
 
     def leader_id(self) -> int:
         return self.member_ids[0] if self.member_ids else -1
+
+    def name_of(self, player_id: int) -> str:
+        i = self.member_ids.index(player_id) if player_id in self.member_ids else -1
+        return self.names[i] if 0 <= i < len(self.names) else ""
 
 
 @dataclass(slots=True)
@@ -1545,17 +1556,56 @@ class WorldExtra:
         # 「旧队 member_ids 还挂着人、但 parties 已指向新队」的幽灵队员。
         if a_id in self.parties or b_id in self.parties:
             return None
-        party = Party([a_id, b_id])
+        a, b = self.actor(a_id), self.actor(b_id)
+        party = Party([a_id, b_id],
+                      names=[getattr(a, "name", ""), getattr(b, "name", "")])
         self.parties[a_id] = self.parties[b_id] = party
         return party
 
     def join_party(self, player_id: int, leader_id: int) -> bool:
         party = self.parties.get(leader_id)
-        if party is None or player_id in self.parties or player_id in party.member_ids:
+        p = self.actor(player_id)
+        if party is None or p is None:
             return False
+        if player_id in self.parties or player_id in party.member_ids:
+            return False
+        # AFK 离线角色的旧 id 可能还挂在队里（promote 不改 id，但 _settle
+        # 结算/休整退场后再上线会换运行时 id）。同名的旧 id 先摘掉再入列，
+        # 避免一人双 id 占两个队员位。
+        name = getattr(p, "name", "")
+        if name and name in party.names:
+            i = party.names.index(name)
+            old = party.member_ids.pop(i)
+            party.names.pop(i)
+            self.parties.pop(old, None)
+            party.member_ids.append(player_id)
+            party.names.append(name)
+            self.parties[player_id] = party
+            return True
         party.member_ids.append(player_id)
+        party.names.append(name)
         self.parties[player_id] = party
         return True
+
+    def rebind_party_on_login(self, p) -> Party | None:
+        """断线保队（本服定制 2026-12-10）：角色上线时按名字找回断线前
+        保留的队伍，把 member_ids 里的旧运行时 id 换成新 id。
+
+        原版行为是下线即 DelGroupMember（ObjBase.pas:8836-8840 Finalize），
+        本服按用户要求保留关系：on_disconnect 不再退队，Party 以「名字」为
+        跨会话的稳定键；玩家显式 partyLeave 仍是真退队。返回找回的队伍
+        （未命中返回 None），调用方负责广播刷新面板。
+        """
+        for party in {id(pt): pt for pt in self.parties.values()}.values():
+            if p.name in party.names and p.id not in party.member_ids:
+                i = party.names.index(p.name)
+                old = party.member_ids[i]
+                if old in self.parties and self.parties[old] is party:
+                    self.parties.pop(old, None)
+                party.member_ids[i] = p.id
+                self.parties[p.id] = party
+                return party
+        return None
 
     def leave_party(self, player_id: int) -> bool:
         """离队：仅队长离队或队伍不足 2 人时解散（原版 DelGroupMember，
@@ -1567,11 +1617,18 @@ class WorldExtra:
             return False
         leader_before = party.leader_id()   # member_ids[0]，删人前记录
         if player_id in party.member_ids:
-            party.member_ids.remove(player_id)
+            i = party.member_ids.index(player_id)
+            party.member_ids.pop(i)
+            if i < len(party.names):
+                party.names.pop(i)
         if player_id == leader_before or len(party.member_ids) < 2:
-            for pid in party.member_ids:
+            for pid in list(party.member_ids):
                 self.parties.pop(pid, None)
+            # 解散必须连名字一起清空：断线未重绑的成员只挂名字，若不清
+            # 下次上线 rebind 会找回一支实际已解散的幽灵队。
             party.member_ids.clear()
+            party.names.clear()
+            party.last_seen.clear()
         return True
 
     def broadcast_party_leave(self, party, former_ids, leaver_name: str) -> None:
@@ -1598,21 +1655,45 @@ class WorldExtra:
     # ---- tick -----------------------------------------------------------
 
     def party_snapshot_msg(self, party: "Party") -> dict:
-        """队员状态快照（血量/等级/地图），供前端队伍面板与血条。"""
+        """队员状态快照（血量/等级/地图），供前端队伍面板与血条。
+
+        断线保队（本服定制 2026-12-10）后成员可能不在 actors 里：按名字
+        回放最后一次在场快照并强制 online=False，面板显示「某某 [离线]」。
+        离线修炼（NullSession/afk_offline）角色虽留在世界，但真人不在场，
+        同样按离线展示。
+        """
         from .world import Player   # 延迟导入，避免 world ↔ world_extra 循环
         members = []
-        for pid in party.member_ids:
+        for idx, pid in enumerate(party.member_ids):
+            name = party.names[idx] if idx < len(party.names) else ""
             a = self.actor(pid)
-            if not isinstance(a, Player):
+            if isinstance(a, Player):
+                m = {
+                    "id": a.id, "name": a.name, "level": a.level, "job": a.job,
+                    "hp": a.hp, "maxHp": a.max_hp,
+                    "online": (a.session is not None
+                               and not getattr(a, "afk_offline", False)),
+                    "map": a.map.name if a.map else "",
+                    # 大地图队友定位（用户 2026-11-28 item 10）：同图画标记、
+                    # 异图显示方位指引。500ms 一推（tick_extra 节流），够用。
+                    "x": a.x, "y": a.y,
+                }
+                if a.name:
+                    party.last_seen[a.name] = m
+                members.append(m)
                 continue
-            members.append({
-                "id": a.id, "name": a.name, "level": a.level, "job": a.job,
-                "hp": a.hp, "maxHp": a.max_hp, "online": a.session is not None,
-                "map": a.map.name if a.map else "",
-                # 大地图队友定位（用户 2026-11-28 item 10）：同图画标记、
-                # 异图显示方位指引。500ms 一推（tick_extra 节流），够用。
-                "x": a.x, "y": a.y,
-            })
+            seen = party.last_seen.get(name) if name else None
+            if seen is None:
+                # 建队后从未广播过就断线的极端窗口：给最小占位，
+                # 名字必须出现（否则该队友在面板上凭空消失）。
+                if not name:
+                    continue
+                seen = {"id": pid, "name": name, "level": 0, "job": 0,
+                        "hp": 0, "maxHp": 0, "online": False,
+                        "map": "", "x": 0, "y": 0}
+            else:
+                seen = {**seen, "id": pid, "online": False}
+            members.append(seen)
         return {"type": "partyInfo", "leaderId": party.leader_id(),
                 "members": members}
 

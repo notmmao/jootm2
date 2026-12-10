@@ -148,6 +148,71 @@ def main() -> None:
     check("邀请人收到拒绝提示",
           any("拒绝" in m.get("text", "") for m in s1.messages))
 
+    print("\n[4b] 断线保队（本服定制 2026-12-10，替代原版 Finalize 退队）")
+    # 用一次性角色对，别动 p/q——后续交易用例还依赖它们的会话在场。
+    a1, sa1 = make_player(service, "e")
+    b1, sb1 = make_player(service, "f")
+    nearby(a1, b1)
+    h["partyInvite"](sa1, {"type": "partyInvite", "name": b1.name})
+    h["partyAccept"](sb1, {"type": "partyAccept"})
+    party = w.party_of(a1.id)
+    check("结队", party is not None and w.party_of(b1.id) is party)
+    sa1.drain(); sb1.drain()
+    b_id_old = b1.id
+    service.on_disconnect(sb1)          # B 断线（不走 AFK 接管：无计划）
+    check("断线后队伍保留（不再自动退队）", w.party_of(a1.id) is party)
+    check("断线者旧 id 仍在 member_ids（以名字为稳定键）",
+          b_id_old in party.member_ids and b1.name in party.names)
+    w.broadcast_party_info(party)       # tick_extra 等价刷新
+    info = sa1.of("partyInfo")
+    mb = next((m for m in info["members"] if m["name"] == b1.name), None)
+    check("队友面板显示 [离线] 占位（online=False）",
+          mb is not None and mb["online"] is False)
+    sa1.drain()
+    sb2 = Session()                     # B 重连 → 新 session、新运行时 id
+    for msg in ({"type": "login", "username": b1.name, "password": "test12345"},
+                {"type": "enterGame", "name": b1.name},
+                {"type": "noticeOk", "name": b1.name}):
+        service.on_message(sb2, json.dumps(msg, ensure_ascii=False))
+    b2 = service.find_by_session(sb2)
+    check("重连成功且 id 更换", b2 is not None and b2.id != b_id_old)
+    check("按名字重绑归队（同队对象）", w.party_of(b2.id) is party)
+    check("旧 id 已从索引与 member_ids 摘除",
+          b_id_old not in party.member_ids and b_id_old not in w.parties
+          and party.member_ids.count(b2.id) == 1)
+    w.broadcast_party_info(party)
+    info = sa1.of("partyInfo")
+    mb = next((m for m in info["members"] if m["name"] == b1.name), None)
+    check("队友面板恢复在线血条", mb is not None and mb["online"] is True
+          and mb["id"] == b2.id)
+    check("自己拿到 partyInfo", sb2.has("partyInfo"))
+    check("重绑有系统提示",
+          any("重新加入" in m.get("text", "") for m in sb2.messages))
+    # 显式退队仍是真退队
+    h["partyLeave"](sb2, {"type": "partyLeave"})
+    check("显式退队照常解散", w.party_of(a1.id) is None
+          and party.member_ids == [] and party.names == [])
+
+    print("\n[4c] 队长断线不解散，重新上线仍为队长")
+    h["partyInvite"](sa1, {"type": "partyInvite", "name": b2.name})
+    h["partyAccept"](sb2, {"type": "partyAccept"})
+    party2 = w.party_of(a1.id)
+    check("结队（a1 为队长）", party2 is not None
+          and party2.leader_id() == a1.id)
+    a_id_old = a1.id
+    service.on_disconnect(sa1)
+    check("队长断线队伍保留", w.party_of(b2.id) is party2
+          and len(party2.member_ids) == 2)
+    sa2 = Session()
+    for msg in ({"type": "login", "username": a1.name, "password": "test12345"},
+                {"type": "enterGame", "name": a1.name},
+                {"type": "noticeOk", "name": a1.name}):
+        service.on_message(sa2, json.dumps(msg, ensure_ascii=False))
+    a2 = service.find_by_session(sa2)
+    check("队长重连归队且保住队长位", w.party_of(a2.id) is party2
+          and party2.leader_id() == a2.id and a_id_old not in party2.member_ids)
+    h["partyLeave"](sa2, {"type": "partyLeave"})
+
     print("\n[5] 交易请求 → 接受 → 双方开窗（tradeStart + tradeState）")
     s1.drain(); s2.drain()
     h["tradeRequest"](s1, {"type": "tradeRequest", "name": q.name})

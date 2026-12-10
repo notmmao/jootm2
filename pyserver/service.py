@@ -270,12 +270,13 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         # 托管生命周期的唯一清理点：登出 / 退回选角 / 断线全部汇合于此。
         # 只清内存实例，不写任何状态到库，重登必须玩家显式再开一次。
         self.autopilot.on_disconnect(p)
-        # 社交会话清理：退队并通知队友、取消交易并退还双方物品/金币，
+        # 社交会话清理：取消交易并退还双方物品/金币，
         # 否则对方窗口卡死、交易栏物品随断线凭空消失。
-        party = self.world.party_of(p.id)
-        former = list(party.member_ids) if party is not None else []
-        if self.world.leave_party(p.id) and party is not None:
-            self.world.broadcast_party_leave(party, former, p.name)
+        # 断线**不再退队**（本服定制 2026-12-10，用户拍板「离线保持组队关系」）：
+        # 原版 Finalize 会 DelGroupMember（ObjBase.pas:8836-8840），这里保留
+        # Party（以名字为跨会话稳定键），重登在 _do_enter 重绑归队；队友面板
+        # 由 tick_extra 的 500ms 快照自动把 TA 变成「某某 [离线]」。
+        # 玩家显式 partyLeave 仍是真退队，队长退队照常解散。
         self.world.party_invites.pop(p.id, None)
         # 清掉本人发出但对方还没接受的邀请，避免对方稍后点接受时
         # 又把已掉线的自己拉进新队。
@@ -554,6 +555,13 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         session.player_name = p.name
         world.add_player(p)
         world.player_entered(p)   # 登录进图：休眠过的图重新刷怪
+        # 断线保队（定制 2026-12-10）：按名字找回断线前的队伍，把 member_ids
+        # 里的旧运行时 id 换成本次登录的新 id，并刷新全队快照——队友面板上
+        # 的「某某 [离线]」立刻变回在线血条，自己也重新拿到 partyInfo。
+        rparty = world.rebind_party_on_login(p)
+        if rparty is not None:
+            world.send_system(p, f"你重新加入了队伍（{len(rparty.member_ids)} 人）。")
+            world.broadcast_party_info(rparty)
 
         session.send_json({"type": "enterGameResult", "ok": True})
         session.send_json(world.map_snapshot(p, "enterGame"))
