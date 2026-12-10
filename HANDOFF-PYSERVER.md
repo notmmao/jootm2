@@ -368,3 +368,10 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **根因**：红点来自 state 轮询直接绘制，轮廓要走 mapshape + `DecompressionStream('deflate')` 解 zlib——老手机内核（iOS<16.4 Safari、微信内置浏览器、旧 Android WebView）没有该 API，`_unzip` 返回 null，轮廓**静默退化**成纯点。症状组合（有怪点无轮廓）即精确指向解包环节。
 - **修复（能力协商，非硬 polyfill）**：后端 `map_shape(name, raw=False)` 加 `raw` 通道——不压缩 base64（cells ≤110×110=12.1KB→~16KB，切图才请求一次，窄带宽可接受），响应带 `enc: "zlib"|"raw"` 自描述；`_shape_cache` 改缓存**降采样后的原始 cells**（两种编码共享计算，只换打包）。路由透传 `&raw=1`。前端 `DashMapShape.mjs` 启动探测 `typeof DecompressionStream`：有→zlib（默认，省带宽）；无→raw；zlib 解包失败再兜底重拉 raw 一次。
 - **验证**：dash_adv 45/45（raw 通道结构/同网格/值域）；dashboard 45/45（REST raw=1 可用、<30KB）；浏览器 ui 28/28——新段 [3.4] 用 `add_init_script` 删除 `window.DecompressionStream` 精确复现老内核，390×844 竖屏下轮廓金色成片 20.8%、无 JS 异常，截图 `04_mobile_raw_fallback.png`。**停在工作区未提交**。
+
+## §294 本角色定位点改冷色（2026-12-10 用户「自己金黄色和背景容易混在一起」）
+
+- **根因**：定位面板底图（可通行图层）用金色 `rgba(232,200,119,α)` 画剪影，本角色点 `#advPosDot` 也是 `var(--gold)`——同色系叠在一起，在通畅区（α 0.62~0.82）几乎看不见自己在哪。怪物红点、玩家蓝/紫/绿点都是冷色或高饱和色，唯独「最该看见的自己」撞了背景。
+- **改法**：本角色点换成**白芯 + 深色描边 + 青色光晕**（`background:#fff`、`border:2px solid #10141a`、`box-shadow` 白 6px + 青 `rgba(96,208,255,.85)` 14px），尺寸 10→12px；再加 `::after` 青色脉冲环（`advPing` 1.6s scale .55→1.6 淡出）做动态吸引视线。`prefers-reduced-motion:reduce` 下关掉动画只留静态白点。图例行「本角色」同步改成白色带青色 text-shadow，保证图例与画布观感一致。
+- **为什么选冷色而不是加深金色或换红**：金色系再怎么调亮度都与底图同色相，对比只靠明度差，手机小屏易糊；红色已被怪物占用，蓝/紫/绿已被玩家三类占用；白+青是面板里唯一未用的色位，且在暖金底图上色相对立最强。DOM 点仍用 `#advPosDot` + 百分比定位，坐标换算逻辑与既有断言（`style.display === 'block'`）零改动。
+- **验证**：浏览器 ui **29/29**（新断言 [3.2]「本角色点非金色」——`getComputedStyle().backgroundColor === 'rgb(255, 255, 255)'`；轮廓金色成片、红点占比小、蓝点标注等原断言全不受影响）。截图 `data/shots/afk-dash-adv-ui/05_pos_outline.png`、`06_running_d401.png` 可核对白点青环效果。**停在工作区未提交**。
