@@ -244,6 +244,11 @@ def main():
             check("点色图例齐全", all(k in page.inner_text("#advPosLegend")
                   for k in ("本角色", "怪物", "在线玩家", "挂机代理", "假人")),
                   page.inner_text("#advPosLegend"))
+            # 本角色点不得与金色轮廓同色系（用户 2026-12-10「金黄和背景容易混」）
+            dot_bg = page.evaluate(
+                "() => getComputedStyle(document.querySelector('#advPosDot')).backgroundColor")
+            check("本角色点非金色（与轮廓可分辨）", dot_bg == "rgb(255, 255, 255)",
+                  dot_bg)
 
             print("\n[3.3] 同图其他玩家标注（用户 2026-12-10）")
             # 第二个账号建角色后改库到「主角色当前所在图的同一格」再进图——
