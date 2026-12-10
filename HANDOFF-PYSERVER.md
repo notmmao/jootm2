@@ -285,3 +285,46 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **改动**：mod 内 ①沃玛战士/勇士/火焰沃玛三张既有覆盖表追加金币段；②**新增沃玛战将/暗黑战士两份整文件覆盖**（= 基线全文 + 金币段 + 与其余沃玛系同档的 25-30 过渡装备段，用户默认②的一致性补齐）。`mod.json` 0.2.0→0.3.0、readme 增「沃玛经济补差」节、wiki differences 登记（编号§283行）。
 - **验证**：走服务端真实链路 `load_drop_tables(Envir, ModSet(woma-shiwang-loot))` 核算金/杀 → 战士150.1/勇士155/战将155/火焰102.5/暗黑147.5；尸王2500、虫洞四怪不变；基线条目全保留（只加不减）。回归 supply 107/afk_log 50 全绿。
 - **同轮提交**：§282 熊二日志补强（afk.py repair.cost/item_sell、afk_log_report 收支段）随 [离线] 提交一并入库；本 mod 数据改动需线上部署（scp mods/ + 重启）才生效。
+
+## §284 召唤骷髅 60/120 修复：还原 MakeSlave 造宝宝补半血（2026-12-09 用户报告）
+
+- **现象**：道士召唤骷髅 2 级，召出 60/120（血条半截）。
+- **取证（火炬 ObjBase.pas 逐行）**：召唤链 = AddCreatureSysop（HP=模板 60）→ SlaveExpLevel:=slevel → RecalcAbilitys（ApplySlaveLevelAbilitys :3693 **只抬 WAbil.MaxHP 不碰 HP**，race100 分支 chp=Round(MaxHP*(0.3+lv*0.1))*lv → lv2 = 60+30*2=120）→ **:5994-5996 `if HP<MaxHP then HP := HP + (MaxHP-HP) div 2`** → 原版口径 = **90/120**。战斗中 GainSlaveExp 升级（:3686）只 RecalcAbilitys **不再补**——补血是召唤瞬间一次性动作。RecalcAbilitys 内的 HP 钳制（:4880）只针对 RC_USERHUMAN，宝宝不受影响。
+- **根因**：本服 handlers_combat magic_id==17 分支在 `w._apply_slave_level(summon)` 后直接收尾，漏了 :5994-5996 那段 → HP 永停模板值（60/120 而非 90/120）。
+- **修法**：world.py 新增 `fill_slave_spawn_hp()`（含原版行号注释），handlers_combat 召唤分支 `_apply_slave_level` 后调用；**不能并进 _apply_slave_level**（否则战斗升级也回血，违背原版）。
+- **验证**：test_tick_systems 新增 4 断言（60/120 现象复现 → 补至 90/120 → stats 即时下发 hp/maxHp → 满血不重复补），**195 PASS / 1 FAIL**（唯一 FAIL 为「洞蛆1 .txt 尾随空格」用例，git stash 验证改动前即挂，与本轮无关）；test_pyserver 152、slave_protection 27 全绿。**停在工作区未提交**。
+
+## §285 woma-shiwang-loot v0.4.0：毒药粉铺货盟重/比奇（2026-12-09 用户拍板）
+
+- **缘起**：用户问「道士药粉如何获得、盟重比奇有没有卖」。查证：药粉只能直购（0153 毒药老板/0119 药房小老板/1006/ b343），脚本 `[@makedrug]` 制作对话是残留（pyserver 无 makedrug 执行分支，原料怪掉落在但合不上成）；盟重(3) `4Mdu-药店老板`、比奇(0) `4Bdu-夏家店老板` 货架均无药粉。
+- **改动**：mod 新增 `Market_Def/4Mdu-药店老板-3.txt`、`Market_Def/4Bdu-夏家店老板-0.txt` 两份整文件覆盖 = 基线原文 + 追加六档药粉（灰/黄 × 小/中/大量，库存10 刷新10）。价格走 `%100`+StdItems Price×1.1（1100/2200/3300），与 0153 同价无套利；超级药粉不铺。`mod.json` 0.3.0→0.4.0、description 追加④、readme 增节。
+- **验证**：`load_script(..., ModSet)` 服务端真实链实测 13→19 行、6 档齐全，基线对照 0 行；`goods_rows` 过滤 `;` 批注行确认安全。
+- **同轮另一取证（未改码）**：召唤落点=主人面朝方向正前格（原版 Magic.pas:916→ObjBase.pas:5986 GetFrontPosition，M2Share.pas:412 八方向相邻格；本服 world_extra.py:1306 `_front_near` 已对齐，非鼠标位置、非随机圈）。
+- **状态**：停在工作区未提交；§284 召唤补半血修复同样待评审。
+
+## §286 虫系精英变体衣服降档 v0.5.0（2026-12-10 用户拍板）
+
+- **现象**：用户打虫洞一会出 3 件重盔。线上 drop 日志取证：21:00-23:50 共 5 件，4 件 chance=1/50、全出自跳跳蜂0/蜈蚣0（D601/E604/E605），1 件蜈蚣 1/5000 正常。金币行 1/1×300 反推杀数：蜈蚣0 28杀、跳跳蜂0 ≥27杀——不是运气，是表数据。
+- **根因**：0 变体表（小号精英）基线自带 重盔/魔法长袍/灵魂战衣 ×男女 六行 `1/50`（每杀衣服期望 ~12%），本服与 176 逐字相同；GeeM2（火炬配套服务端）为 `1/400`。176 属第三方改版，1/50 判为异常值。与本 mod 无关（v0.2.0 给普通四虫追加的是 1/1200，量级正常）。
+- **改动（用户圈定范围）**：mod 新增五张 MonItems 整文件覆盖 跳跳蜂0/蜈蚣0/黑色恶蛆0/巨型蠕虫0/钳虫0 = 基线原文仅六行 1/50→1/400；暗黑战士0/白野猪0 不动。`mod.json` 0.4.0→0.5.0（description ⑤，说明这是「只加不减」唯一例外=数值纠错）；readme 增节。
+- **验证**：load_drop_tables+ModSet 五表衣服全 (1,400)、非衣服条目一致；对照表不受影响。停在工作区未提交（§284/§285 同批）。
+
+## §287 断线保队（离线保持组队关系，2026-12-10 用户拍板定制）
+
+- **需求**：「离线仍然保持组队关系」。原版是下线即退队（Finalize → GroupOwner.DelGroupMember，ObjBase.pas:8836-8840），本服按用户要求偏离，属有意定制（wiki 差异待用户点头后登记；本轮未动 wiki）。
+- **实现（名字为稳定键）**：
+  - `Party` 增加 `names`（与 member_ids 一一对应）与 `last_seen`（name→最后在场快照）。
+  - `service.on_disconnect` 删除 leave_party 调用（保留取消交易/清邀请）；`_do_enter` 进图后 `rebind_party_on_login(p)` 按名字把 member_ids 中旧运行时 id 原位换成新 id（队长位不丢），全队广播。
+  - `party_snapshot_msg`：成员不在 actors → 回放 last_seen 强制 online=False（面板 `[离线]`，前端 TradePartyUI.mjs:542 本就会渲染）；AFK 接管角色（NullSession+afk_offline）同样按离线显示；最小占位防凭空消失。
+  - `leave_party` 解散时 names/last_seen 一并清空（防幽灵队 rebind）；`join_party` 处理同名旧 id 摘除；经验分摊/归属判定自然跳过不在场成员（离线不吃经验、不占归属）。
+- **语义边界**：显式 partyLeave 仍真退队（队长退队照常解散）；断线期间队友可被队长再邀请新人？——不会，断线者仍占 member_ids 名额（保持关系即保持编制）。服务器重启队伍清空（内存态，与原版一致）。
+- **验证**：test_trade_party 新增 4b/4c 两段 15 断言（断线保留、[离线] 占位、重连重绑、队长位保持、显式退队照常解散），62/62 绿；test_pyserver 152、test_afk_offline 57、test_trade_party_ui(3.9) 24 全绿。停在工作区未提交。
+- **同轮**：CLAUDE.md 规则10 改为「差异登记后不自动重建 wiki，提示用户按需生成」；MapInfo E601~E605 更名「连接通道A~E」（避开 E401~E404 既有的一~四）。
+
+## §288 PC 可开触屏 HUD + 状态栏倒计时（2026-12-10 用户拍板，同轮 §287）
+
+- **需求**：①触屏设计的 HUD 允许 PC 端开启（默认不开，选项开关）；②新增状态栏显示中毒/幽灵盾等 buff/debuff，带剩余时长倒计时，同样可开关。
+- **触屏开关**：`isTouchDevice()` 判定链扩展为 URL `?touch` > localStorage `jootm2.touchHud`（新导出 `touchHudPref`）> 硬件探测——偏好介入后 main.mjs body.touch、viewport insets、菜单 TP 版式整条链一致生效。PlayScene 把 TouchControls 构造提为 `_buildTouchControls/_destroyTouchControls`，菜单按钮「触屏控制：开/关」即时重建 + `fitStage()` 重留白；TouchControls.destroy 补摘 canvas 长按/contextmenu 监听（`_lpOff` 登记表，防反复开关叠加）。
+- **状态栏**：服务端 `world._collect_buffs(p, now)`（send_stats 玩家侧附带 `buffs:[{k,remain}]`，只带键与剩余毫秒省带宽——文案表观全在前端 StatusBars.mjs BUFF_DEFS；非空才发、清空补发一次 []，Player 加 `buffs_sent` 字段防 slots 动态属性炸）。覆盖：红毒（剩余跳×2.5s）/绿毒/麻痹/魔法盾/隐身/神圣战甲/幽灵盾/状态药水6槽。新文件 `frontend/ui/StatusBars.mjs`：血球上方 chip 列表、1s 心跳倒计时（mm:ss）、增益青金/减益紫红，localStorage `jootm2.statusBars` 默认开。
+- **验证**：test_tick_systems +5 断言（红毒折算/四态收集/stats 附带/清栏一次/空态不重发）200 PASS（既有洞蛆1 FAIL 不变）；新回归 `scripts/test_statusbars_ui.py` 14/14（chip 渲染、心跳、到期移除、双开关、localStorage、反复开关无 JS 异常）；test_pyserver 152、afk_offline 57、trade_party 62、touch_controls 38、touch_rails 49、hud_prefs 11 全绿；multiplayer_ui 20/22 两项 FAIL 为改动前既有（git stash 验证）。
+- **同轮 §287 断线保队**：Party 加 names/last_seen 稳定键、on_disconnect 不再退队、_do_enter rebind、快照 [离线] 占位；wiki 差异行已登记（断线保队=机制偏离原版 Finalize 退队，须公开登记）。
