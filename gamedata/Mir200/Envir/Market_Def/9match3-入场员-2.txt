@@ -27,7 +27,7 @@ checkhum F003 120
 <离 开/@exit>
 #elseact
 take 金币 1000
-map F003
+; §不可达剔除（全 Envir），原文备份见 EnvirExcluded/ map F003
 [@rule]
 本次活动目的只是提供给大家一个互相切磋的机会，胜负无关紧要。\
 任何错误使用卷轴或其它行为导致脱离赛场的行为，\

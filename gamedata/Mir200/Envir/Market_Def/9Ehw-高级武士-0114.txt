@@ -222,7 +222,7 @@ param1 01141
 param2 10 
 param3 10
 mongen 火焰沃玛2 30 10
-map 01141
+; §不可达剔除（全 Envir），原文备份见 EnvirExcluded/ map 01141
 break
 [@criticize]
 #IF

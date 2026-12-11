@@ -38,16 +38,16 @@ break
 [@fzmove]
 #IF
 #ACT
-map b345
+map B345
 [@wqmove]
 #IF
 #ACT
-map b342
+map B342
 [@ssmove]
 #IF
 #ACT
-map b344
+map B344
 [@ysmove]
 #IF
 #ACT
-map b343
+map B343
