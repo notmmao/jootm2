@@ -281,6 +281,10 @@ SUPPLY_MAX_ROUTE_LEGS = 6
 # 目标在骷髅/蝙蝠/蝎子间来回切换，距离 37~46 永远缩不到视野内——旧实现
 # 每拍都取「最近远怪」，怪一晃动就换人拔河，永远走不到。
 CHASE_STALL_MS = 120_000        # 粘追目标 2 分钟没实质逼近 → 判无望
+# §298 P1：6~8 分钟 ZenTime 的怪死后不再重生，空图里几十~上百格外的「最近
+# 怪」根本追不到（chase_ban dist=151 实测）。超过这个格距直接换区，别在
+# 门口到荒区的长路上把整个修炼窗口耗光。
+CHASE_MAX_CELLS = 30            # 远追上界（切比雪夫格距），超了就换区
 CHASE_PROGRESS_CELLS = 10       # 「实质逼近」线：2 分钟至少要拉近 10 格
 CHASE_BAN_MS = 10 * 60_000      # 无望目标拉黑时长（比寻路失败拉黑狠）
 CHASE_FAIL_ROAM = 3             # 连续 3 次无望 → 换区漫游（别留在原地拔河）
@@ -347,6 +351,13 @@ SUPPLY_JUNK_MAX_PRICE = 100
 # 三职业续航同档（2026-12-11 用户拍板「战士道士也要提高续航」）：
 # 买药一律优先药包（1 格=6 瓶），36 瓶=6 格，背包 46 格预算充足。
 POTION_KEEP = {0: (36, 12), 1: (6, 36), 2: (12, 36)}   # job → (红, 蓝)
+# §298 P3 药费止血（线上对账：药费 421~561/分 vs 拾取+卖货 162~252/分）：
+# 单次采购预算 ≤ 持有金币 30%，且买后至少留 GOLD_FLOOR；金币低于补给线
+# 时不再买强效/药包（降一档、包价买不起就回退散药），避免「买不起→回城
+# →再触发」把金币继续往负数推。
+GOLD_FLOOR = 5_000
+LOW_GOLD_LINE = 8_000
+POTION_GOLD_FRACTION = 0.30
 # 战士会半月(25)/烈火(26) 后挥刀/蓄力耗蓝（每刀 3 蓝 = Magic.csv defSpell=3，
 # 客户端预检 MP≥3 与之一致），蓝药不再全清、保留 6 瓶（用户 2026-12-08）。
 WARRIOR_MP_SKILL_KEEP = 6
@@ -1369,12 +1380,26 @@ class OfflinePilot(AutoPilot):
         if far is None:
             self.chase_target_id = 0
             return None
+        d = p.distance_to(far)
+        if d > CHASE_MAX_CELLS:
+            # §298 P1（线上 chase_ban dist=151）：P0 重生 bug 修好后 6~8 分钟
+            # 才会补刷，空窗期「最近怪」可能在半张图外。远追这种目标等于用
+            # 整个修炼窗口赶路，且到点前又会被别的怪勾走 → 直接换区，离
+            # 这片空圈近一点，等刷怪点自己补怪。换区失败也只本拍不追，
+            # 下一拍由零进展链路兜底。
+            self.chase_target_id = 0
+            self.manager._log_event(
+                self, p, "chase_too_far", monster=far.name, mid=far.id,
+                dist=d, limit=CHASE_MAX_CELLS,
+                map=p.map.name if p.map else "", remaining=self.remaining)
+            if self._begin_roam(w, p, now):
+                self.chase_fails = 0
+            return None
         if far.id != self.chase_target_id:
             self.chase_target_id = far.id
             self.chase_since = now
-            self.chase_start_dist = p.distance_to(far)
+            self.chase_start_dist = d
             return far
-        d = p.distance_to(far)
         if now - self.chase_since < CHASE_STALL_MS:
             return far
         if d <= self.chase_start_dist - CHASE_PROGRESS_CELLS:
@@ -1766,6 +1791,7 @@ class OfflinePilot(AutoPilot):
             # 从落点就近寻怪，边走边打；万一贴门被 A* 弹回上一张图，
             # _relocate_off_hunting_ground 会把人送回猎场怪堆兜底。
             if self._supply_cross_map(srv, w, p, now, self.anchor_map):
+                self._supply_land_in_hunting_ground(w, p, now)
                 self._supply_finish(srv, w, p, now)
         elif self.supply_state == SUPPLY_MAINT_TRAVEL:
             # §296 P2-7：去子图修这件。走不通不判整轮失败（soft），直接放弃
@@ -1889,6 +1915,40 @@ class OfflinePilot(AutoPilot):
             self.set_status(f"补给 · 清理挡路 {blocker.name}", now)
             return True
         return False
+
+    def _supply_land_in_hunting_ground(self, w, p, now: int) -> None:
+        """§298 P2：补给回程进图后，别在门点空旷处开局。
+
+        门链落点是 MapInfo 的门位（D601 (207,236)），实测 2/5 次 rest 与
+        「进门后原地无怪」重合。若落点距最近活怪 >25 格（切比雪夫），
+        就地换到怪堆中心——复用 remote_start 的 hunting_landing（已避开
+        门格邻域），不跨图、不重置该图的 mon_spawned，不会整图重刷。
+        """
+        gm = w.get_or_load_map(self.anchor_map)
+        if gm is None or p.map is None or p.map.name != gm.name:
+            return
+        mons = [a for a in gm.actors.values()
+                if isinstance(a, Monster) and a.alive and a.master_id < 0]
+        nearest = min((max(abs(a.x - p.x), abs(a.y - p.y)) for a in mons),
+                      default=10 ** 6)
+        if nearest <= 25:
+            return                    # 门点附近就有怪：不折腾，直接开打
+        x, y = hunting_landing(w, gm)
+        if (x, y) == (p.x, p.y):
+            return
+        old = (p.x, p.y)
+        w.change_map(p, gm.name, x, y)
+        self.path.clear()
+        self.path_key = ()
+        self.plan = None
+        self.target_id = self.loot_id = 0
+        self.unreachable.clear()
+        self.chase_target_id = self.chase_since = self.chase_start_dist = 0
+        self.last_progress_at = now   # 传送本身算进展，防立刻被熔断
+        self.anchor_x, self.anchor_y = x, y
+        self.manager._log_event(self, p, "supply_landing", to=gm.name,
+                                at=[x, y], fromAt=list(old), nearest=nearest,
+                                reason="落点离刷怪点超过25格")
 
     # ---- 跨图导航 -------------------------------------------------------
     def _supply_cross_map(self, srv, w, p, now: int, dest_map: str,
@@ -3011,12 +3071,32 @@ class OfflinePilot(AutoPilot):
           1 格换 6 瓶，续航优先于零头省钱；旧口径「缺口 <6 瓶就买散药」
           导致燕赤霞补给只带 5 瓶散蓝、2~3 分钟又回城）；
         * 负重放不下药包则回退同档散药；目标档都放不下时退到「放得下的
-          最强散药」，仍放不下才报负重失败。
+          最强散药」，仍放不下才报失败；
+        * §298 P3 预算：单次预算 min(金币×30%, 金币−5000)，金币低于
+          LOW_GOLD_LINE 时先降一档（强效→中量），预算不够一包就回退散药。
         """
+        gold = int(getattr(p, "gold", 10 ** 9))
+        budget = max(0, min(int(gold * POTION_GOLD_FRACTION),
+                            gold - GOLD_FLOOR))
+        affordable = lambda o: int(o[1]["price"]) <= budget
         graded = list(loose) + [(n, g, u) for (n, g, t, u) in packs]
         idx = _pick_potion_grade(graded, max_stat)
         if idx is None:
             return None, 0, ""
+        if gold < LOW_GOLD_LINE:
+            # 低金币降档：在可用档里挑「比原档低的最高档」，宁可多喝几瓶
+            # 中药，也别把仅剩的金币一次性砸在强效/药包上。
+            grades = {}
+            for o in loose:
+                if not is_dual_potion(o[2]):
+                    grades[int(o[1]["index"])] = max(o[2].acMin, o[2].macMin)
+            for (n, g, t, u) in packs:
+                if not is_dual_potion(u):
+                    grades[int(g["index"])] = max(u.acMin, u.macMin)
+            cur = grades.get(idx)
+            lower = [r for i, r in grades.items() if cur is not None and r < cur]
+            if lower:
+                idx = next(i for i, r in grades.items() if r == max(lower))
         unit = next((t for (n, g, t) in loose if int(g["index"]) == idx), None)
         if unit is None:
             unit = next((u for (n, g, t, u) in packs if int(g["index"]) == idx), None)
@@ -3025,20 +3105,29 @@ class OfflinePilot(AutoPilot):
         room = p.max_weight - p.bag_weight(w)
         fit = lambda t: t.weight <= 0 or t.weight <= room
         same_pack = [(n, g, t, u) for (n, g, t, u) in packs
-                     if u.index == unit.index and fit(t)]
+                     if u.index == unit.index and fit(t) and affordable((n, g))]
         same_loose = [o for o in loose
-                      if o[2].index == unit.index and fit(o[2])]
+                      if o[2].index == unit.index and fit(o[2]) and affordable(o)]
         if same_pack:
-            return self._supply_pick_offer(w, p, same_pack)[:3], \
-                max(1, (short + PACK_CONTENTS - 1) // PACK_CONTENTS), ""
+            offer = self._supply_pick_offer(w, p, same_pack)
+            units = (short + PACK_CONTENTS - 1) // PACK_CONTENTS
+            units = min(units, max(1, budget // int(offer[1]["price"])))
+            return offer[:3], units, ""
         if same_loose:
-            return self._supply_pick_offer(w, p, same_loose), short, ""
-        # 目标档（含药包）都放不下：退到放得下的最强**单回**散药
+            offer = self._supply_pick_offer(w, p, same_loose)
+            units = min(short, max(1, budget // int(offer[1]["price"])))
+            return offer, units, ""
+        # 目标档（含药包）都放不下/买不起：退到放得下的最强**单回**散药
         # （双回药是应急物资，不参与常规补给，与 _pick_potion_grade 同口径）
-        fit_loose = [o for o in loose if fit(o[2]) and not is_dual_potion(o[2])]
+        fit_loose = [o for o in loose if fit(o[2]) and affordable(o)
+                     and not is_dual_potion(o[2])]
         if fit_loose:
             best = max(fit_loose, key=lambda o: max(o[2].acMin, o[2].macMin))
-            return self._supply_pick_offer(w, p, [best]), short, ""
+            units = min(short, max(1, budget // int(best[1]["price"])))
+            return self._supply_pick_offer(w, p, [best]), units, ""
+        if budget <= 0:
+            return None, 0, (f"金币不足无法补给（持有 {gold}，"
+                             f"单次预算上限 {budget}）")
         return None, 0, "负重已满，无法购买药水"
 
     def _supply_pick_offer(self, w, p, offers):
@@ -3071,7 +3160,11 @@ class OfflinePilot(AutoPilot):
             return True
         self.supply_last_act_at = now
         space = BAG_SIZE - len(p.bag)
-        affordable = p.gold // max(1, int(g["price"]))
+        # §298 P3：单次药费 ≤ 金币 30%，且买后留 GOLD_FLOOR——线上对账
+        # 药费是净流出的 93~99%，不设上界就会「买不起→回城→再买」。
+        budget = max(0, min(int(p.gold * POTION_GOLD_FRACTION),
+                            p.gold - GOLD_FLOOR))
+        affordable = min(p.gold, budget) // max(1, int(g["price"]))
         n = max(0, min(need, space, affordable))
         # 负重预算（原版 IsAddWeightAvailable：背包重量 + 新增 <= MaxWeight）。
         # 药包比散药重（大包 20 / 6 瓶强效共 18），必须按**包的重量**限购。
@@ -3085,9 +3178,11 @@ class OfflinePilot(AutoPilot):
             elif space <= 0:
                 self._supply_fail(srv, w, p, now, "背包已满，无法购买药水")
             else:
+                # §298 P3：药包按「包」报价，别再写成 /瓶误导经济对账。
+                unit_label = "包" if t.stdMode == PACK_STD_MODE else "瓶"
                 self._supply_fail(srv, w, p, now,
-                                  f"金币不足无法补给（需 {g['price']} 金币/瓶，"
-                                  f"持有 {p.gold}）")
+                                  f"金币不足无法补给（需 {g['price']} 金币/"
+                                  f"{unit_label}，持有 {p.gold}，可动用 {budget}）")
             return True
         gold_before = p.gold
         srv._buy_item(p.session, {"type": "buyItem", "npcId": npc.id,

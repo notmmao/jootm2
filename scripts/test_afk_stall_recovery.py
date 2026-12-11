@@ -83,7 +83,10 @@ def stall(pilot, now, status="附近没有可打的怪 · 等待刷新"):
     """构造一次零进展 tick（经验/背包/金币都不变）。"""
     p = pilot.manager.service.world.actor(pilot.player_id)
     pilot.last_exp, pilot.last_bag, pilot.last_gold = p.exp, len(p.bag), p.gold
-    pilot.last_progress_at = now - STUCK_MS - 1000
+    # §298 P1：离线熔断已与在线 STUCK_MS 脱钩（420s 覆盖 6min ZenTime），
+    # 测试必须按当前配置算零进展时长，不能写死 180s。
+    stall_ms = int(getattr(pilot.manager.service.config, "afk_stall_ms", STUCK_MS))
+    pilot.last_progress_at = now - stall_ms - 1000
     pilot.supply_retry_until = now + 10 ** 9
     pilot.last_supply_check_at = now
     pilot.status = status
@@ -114,6 +117,8 @@ def main() -> int:
     print("\n=== 1. 零进展下线休整 ===")
     cfg, db, srv = make_service(afk_stall_relogin_minutes=2,
                                                 afk_stall_travel_grace=0)
+    check("§298 P1 默认熔断 420s（覆盖 D601 6min ZenTime）",
+          cfg.afk_stall_ms == 420_000, str(cfg.afk_stall_ms))
     sess = FakeSession()
     p = login(srv, sess, "RestTester")
     w = srv.world
@@ -198,7 +203,7 @@ def main() -> int:
           pilot4.rest_until == 0 and pilot4.travel_grace == 1 and pilot4.active)
     # 两次宽限用尽后进入休整；休整回来再停滞应直接熔断
     for k in (2, 3):
-        t = now4 + k * (STUCK_MS + 2000)
+        t = now4 + k * (int(cfg4.afk_stall_ms) + 2000)
         stall(pilot4, t, "前往 骷髅 · 300格 · 跑")
         pilot4.tick(t)
     check("宽限用尽后休整", pilot4.rest_until > 0,
@@ -206,10 +211,10 @@ def main() -> int:
     srv4.afk._last_charge_at = pilot4.rest_until
     srv4.afk.tick(pilot4.rest_until)
     check("重登成功", pilot4.active and pilot4.rest_until == 0)
-    now5 = pilot4.last_progress_at + STUCK_MS + 2000
+    now5 = pilot4.last_progress_at + int(cfg4.afk_stall_ms) + 2000
     p4b = srv4.world.player("GraceTester")
     pilot4.last_exp, pilot4.last_bag, pilot4.last_gold = p4b.exp, len(p4b.bag), p4b.gold
-    pilot4.last_progress_at = now5 - STUCK_MS - 2000
+    pilot4.last_progress_at = now5 - int(cfg4.afk_stall_ms) - 2000
     pilot4.status = "附近没有可打的怪 · 等待刷新"
     pilot4.supply_retry_until = now5 + 10 ** 9
     pilot4.tick(now5)

@@ -1512,6 +1512,10 @@ class GameWorld(WorldExtra):
 
         self.maps: dict[str, GameMap] = {}
         self.actors: dict[int, Actor] = {}
+        # §298 P0：尸体 3 分钟 MakeGhost 后，MonGen 补刷（D601 6min / D001
+        # 8min）还没到点的怪暂存在这里，保留 pending_respawn / respawn_at，
+        # 由 _respawn_dead 到点兑现。不在 actors 里 → 不参与 AI/视野/复活僵尸。
+        self._ghost_respawns: dict[int, Monster] = {}
         self.players_by_name: dict[str, Player] = {}
         # 旁观者血条同步：玩家 hp 变化时向周围广播（见 _sync_player_hp）
         self._hp_sync_cache: dict[int, tuple[int, int]] = {}
@@ -1975,6 +1979,12 @@ class GameWorld(WorldExtra):
             self.broadcast_around(gm, {"type": "entityRemove", "id": a.id},
                                   a.x, a.y, SIGHT_RANGE)
             removed += 1
+        # §298 P0：尸体已 MakeGhost 的待补刷怪不在 gm.actors 里，清图时同步
+        # 丢弃，否则 respawn_at 到点会往已清空的图凭空补怪（双刷 / 容器泄漏）。
+        for gid, ghost in list(self._ghost_respawns.items()):
+            home = ghost.spawn_map or self.default_map
+            if home is gm or (home is not None and home.name == map_id):
+                self._ghost_respawns.pop(gid, None)
         return removed
 
     # ---- 地图 -----------------------------------------------------------
@@ -2680,6 +2690,12 @@ class GameWorld(WorldExtra):
                 self.actors.pop(a.id, None)
                 removed += 1
             gm.mon_spawned = False
+            # §298 P0：待重生容器里的怪不在 gm.actors，整图休眠时同步丢弃，
+            # 否则休眠图到点会凭空冒怪，且容器条目永不回收。
+            for gid, ghost in list(self._ghost_respawns.items()):
+                home = ghost.spawn_map or self.default_map
+                if home is gm or (home is not None and home.name == gm.name):
+                    self._ghost_respawns.pop(gid, None)
             print(f"[world] map={gm.name} idle >{MON_DESPAWN_MS // 1000}s, "
                   f"despawned monsters={removed}")
 
@@ -3068,6 +3084,12 @@ class GameWorld(WorldExtra):
 
         以前非动物怪出生即从视野剔除却**不发移除消息**，客户端会一直挂着那具
         「不动、血条为空」的尸体，直到玩家走动重新拉视野才消失。
+
+        §298 P0：尸体视觉/碰撞到期（3 分钟）与 MonGen 补刷（6~8 分钟）是两条
+        独立时间线。旧实现在这里顺手清 ``pending_respawn/respawn_at``，导致
+        补刷时刻永远等不到 → 怪死后永不再生。现在只做 MakeGhost（移出地图/
+        actors/客户端视野），把仍有补刷任务的怪转入 ``_ghost_respawns``，
+        保留 ``respawn_at`` 由 ``_respawn_dead`` 到点兑现。
         """
         for a in list(self.actors.values()):
             if not isinstance(a, Monster) or a.alive:
@@ -3075,59 +3097,74 @@ class GameWorld(WorldExtra):
             if a.corpse_until <= 0 or now < a.corpse_until:
                 continue
             a.corpse_until = 0
-            a.pending_respawn = False
-            a.respawn_at = 0
             if a.map is not None:
                 a.map.remove(a.id)
             self.actors.pop(a.id, None)
             if a.map is not None:
                 self.broadcast_around(a.map, {"type": "entityRemove", "id": a.id},
                                       a.x, a.y, SIGHT_RANGE)
+            # 只留「还欠一次 MonGen 补刷」的野怪。召唤物/.no_respawn 怪的
+            # pending_respawn 本就是 False，随尸体一起消失，不进容器。
+            if a.pending_respawn and a.master_id < 0:
+                self._ghost_respawns[a.id] = a
 
     def _respawn_dead(self, now: int) -> None:
         """重生 = 新建一个 actor（原版每次重生都是新对象、新 id）。
 
         旧尸体保持在 ``actors`` 里直到 ``_expire_corpses`` 收走，这样「尸体留
         3 分钟」和「15 秒重生」可以同时成立，不会互相顶掉。
+
+        §298 P0：补刷时刻晚于 3 分钟尸体的怪（D601/D001）已被 ``_expire_corpses``
+        转入 ``_ghost_respawns``，这里一并扫描，兑现后清空容器条目。
         """
+        # 尸体仍在 actors 里的短重生怪（respawn_at < corpse_until）：原路径。
         for a in list(self.actors.values()):
-            if not isinstance(a, Monster) or not a.pending_respawn \
-                    or a.master_id >= 0 or now < a.respawn_at:
-                # 兜底：任何带主人的怪都不许被野怪化重生（原版 SlaveList
-                # 死亡出池，MakeGhost；重生体 master_id=-1 是本服曾有的 bug）。
-                continue
-            a.pending_respawn = False
-            a.respawn_at = 0
-            t = a.template
-            if t is None:
-                continue
-            home = a.spawn_map or self.default_map
-            # 原版 RegenMonsters 每次补怪在记录 Area 内重新散布，不原地复活
-            # （UsrEngn.pas:34055-34110 两分支落点）。spawn_area>0 时在出生点
-            # ±Area 内随机找可走空格；找不到或 Area=0 才原地重生。
-            rx, ry = a.spawn_x, a.spawn_y
-            if a.spawn_area > 0 and home is not None:
-                area = a.spawn_area
-                for _ in range(12):
-                    x = a.spawn_x - area + random.randint(0, area * 2)
-                    y = a.spawn_y - area + random.randint(0, area * 2)
-                    if home.inside(x, y) and home.can_walk(x, y) \
-                            and not home.occupied(x, y):
-                        rx, ry = x, y
-                        break
-            m = Monster(id=self.new_id(), name=t.name,
-                        x=rx, y=ry, dir=4,
-                        hp=t.hp, max_hp=t.hp, mp=t.mp, max_mp=t.mp,
-                        level=t.level, race=t.race, race_img=t.raceImg, appr=t.appr,
-                        template=t, spawn_x=rx, spawn_y=ry,
-                        spawn_map=home,
-                        respawn_interval_ms=a.respawn_interval_ms,
-                        spawn_area=a.spawn_area)
-            m.exp = t.exp
-            init_meat_quality(m)
-            self._init_race_traits(m, t)
-            self.add_actor(m, home)
-            self.broadcast_entity_add(m)
+            self._respawn_one(a, now)
+        # 尸体已 MakeGhost、补刷时刻才到的怪（respawn_at > corpse_until）。
+        for a in list(self._ghost_respawns.values()):
+            self._respawn_one(a, now)
+
+    def _respawn_one(self, a, now: int) -> None:
+        """兑现单个待补刷怪：到点新建同类活怪（原版 MonGen RegenMonsters）。"""
+        if not isinstance(a, Monster) or not a.pending_respawn \
+                or a.master_id >= 0 or now < a.respawn_at:
+            # 兜底：任何带主人的怪都不许被野怪化重生（原版 SlaveList
+            # 死亡出池，MakeGhost；重生体 master_id=-1 是本服曾有的 bug）。
+            return
+        a.pending_respawn = False
+        a.respawn_at = 0
+        # 兑现后从待重生容器清掉（仍在 actors 里的短重生怪本就不在容器内）。
+        self._ghost_respawns.pop(a.id, None)
+        t = a.template
+        if t is None:
+            return
+        home = a.spawn_map or self.default_map
+        # 原版 RegenMonsters 每次补怪在记录 Area 内重新散布，不原地复活
+        # （UsrEngn.pas:34055-34110 两分支落点）。spawn_area>0 时在出生点
+        # ±Area 内随机找可走空格；找不到或 Area=0 才原地重生。
+        rx, ry = a.spawn_x, a.spawn_y
+        if a.spawn_area > 0 and home is not None:
+            area = a.spawn_area
+            for _ in range(12):
+                x = a.spawn_x - area + random.randint(0, area * 2)
+                y = a.spawn_y - area + random.randint(0, area * 2)
+                if home.inside(x, y) and home.can_walk(x, y) \
+                        and not home.occupied(x, y):
+                    rx, ry = x, y
+                    break
+        m = Monster(id=self.new_id(), name=t.name,
+                    x=rx, y=ry, dir=4,
+                    hp=t.hp, max_hp=t.hp, mp=t.mp, max_mp=t.mp,
+                    level=t.level, race=t.race, race_img=t.raceImg, appr=t.appr,
+                    template=t, spawn_x=rx, spawn_y=ry,
+                    spawn_map=home,
+                    respawn_interval_ms=a.respawn_interval_ms,
+                    spawn_area=a.spawn_area)
+        m.exp = t.exp
+        init_meat_quality(m)
+        self._init_race_traits(m, t)
+        self.add_actor(m, home)
+        self.broadcast_entity_add(m)
 
     # -- 怪物 / 宠物 AI ----------------------------------------------------
 

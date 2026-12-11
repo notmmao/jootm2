@@ -287,6 +287,10 @@ def main() -> int:
                                    bag_weight=lambda ww: 0,
                                    max_hp=200, max_mp=323)
 
+        # §298 P3：预算按玩家金币限购，这里用金币充足的探针隔离「药包优先
+        # /负重回退」的既有断言，低金币规则另起小节验证。
+        probe_p = fake_player(10 ** 6)
+
         big_pack = pack_offer("魔法药(大)包", npc_id=20)
         strong_blue = potion_offer("强效魔法药", npc_id=21)
         check("药包内容识别：魔法药(大)包 → 强效魔法药 ×6",
@@ -295,25 +299,25 @@ def main() -> int:
         # §297 用户拍板：续航优先——缺口再小也买包（1 格换 6 瓶），
         # 旧口径「缺口 <6 买散药」让燕赤霞带 5 瓶散蓝、2~3 分钟又回城。
         off, units, _ = pilot_probe._plan_potion_purchase(
-            w, p, [strong_blue], [big_pack], 323, 1)
+            w, probe_p,[strong_blue], [big_pack], 323, 1)
         check("缺口 1 瓶：仍优先药包（不为省零头牺牲续航）",
               off[1]["index"] == big_pack[1]["index"] and units == 1,
               (off[1]["index"], units))
         # 缺口 12 瓶 → 同档药包 ×2
         off, units, _ = pilot_probe._plan_potion_purchase(
-            w, p, [strong_blue], [big_pack], 323, 12)
+            w, probe_p,[strong_blue], [big_pack], 323, 12)
         check("缺口 12 瓶：优先同档药包 ×2",
               off[1]["index"] == big_pack[1]["index"] and units == 2,
               (off[1]["index"], units))
         # 无药包货源才回退散药
         off, units, _ = pilot_probe._plan_potion_purchase(
-            w, p, [strong_blue], [], 323, 1)
+            w, probe_p,[strong_blue], [], 323, 1)
         check("无药包货源时回退散药",
               off[1]["index"] == strong_blue[1]["index"] and units == 1,
               (off[1]["index"], units))
         # 只有药包（无散药）且缺口 1 → 仍买包
         off, units, _ = pilot_probe._plan_potion_purchase(
-            w, p, [], [big_pack], 323, 1)
+            w, probe_p,[], [big_pack], 323, 1)
         check("无散药时缺口 1 也买包",
               off[1]["index"] == big_pack[1]["index"] and units == 1,
               (off[1]["index"], units))
@@ -332,6 +336,44 @@ def main() -> int:
             w, fake_player(0), [strong_blue], [big_pack], 323, 12)
         check("负重为 0 → 明确报负重不足",
               off is None and "负重" in why, (off, why))
+
+        # ---- 3c2. §298 P3 药费止血：降档 / 预算 / 包价回退 ----
+        print("\n=== 3c2. 低金币降档与单次预算（§298 P3）===")
+        mid_blue = potion_offer("魔法药(中量)", npc_id=22)
+        low_p = fake_player(10 ** 6)
+        low_p.gold = 7000
+        off, units, why = pilot_probe._plan_potion_purchase(
+            w, low_p, [strong_blue, mid_blue], [big_pack], 323, 12)
+        check("金币<8000 → 强效降中量",
+              off is not None and off[1]["index"] == mid_blue[1]["index"],
+              (int(off[1]["index"]) if off else None, why))
+        poor_p = fake_player(10 ** 6)
+        poor_p.gold = 6000
+        cheap_mid = (mid_blue[0],
+                     {"index": mid_blue[1]["index"], "price": 500}, mid_blue[2])
+        off, units, why = pilot_probe._plan_potion_purchase(
+            w, poor_p, [cheap_mid], [big_pack], 323, 12)
+        check("预算不够包价 → 回退散药",
+              off is not None and off[1]["index"] == mid_blue[1]["index"]
+              and units >= 1,
+              (int(off[1]["index"]) if off else None, units, why))
+        rich_p = fake_player(10 ** 6)
+        rich_p.gold = 20_000
+        off, units, why = pilot_probe._plan_potion_purchase(
+            w, rich_p, [strong_blue], [big_pack], 323, 12)
+        cost = units * int(off[1]["price"]) if off else -1
+        check("单次药费≤金币30% 且买后留 5000",
+              0 < cost <= 6000 and 20_000 - cost >= 5000,
+              f"cost={cost} units={units} why={why}")
+        p.gold = 3000
+        pilot_probe.supply_last_act_at = 0
+        near_npc = SimpleNamespace(id=9999, x=p.x, y=p.y, name="测试商人")
+        poor_pack = (near_npc,
+                     {"index": big_pack[1]["index"],
+                      "price": int(big_pack[1]["price"])}, big_pack[2])
+        pilot_probe._supply_buy_once(srv, w, p, 3_000_000, poor_pack, 1)
+        check("金币不足文案按包计价（不再写 /瓶）",
+              "金币/包" in pilot_probe.status, pilot_probe.status)
 
         # ---- 3d. 只带药包：触发按折算计；缺散药时自动拆包 ----
         print("\n=== 3d. 只带药包：触发折算 + 缺散药自动拆包 ===")
@@ -500,11 +542,19 @@ def main() -> int:
 
         print("\n=== 5. 真实过门：进 0102 即结束补给（不再走精确坐标）===")
         # 用同一代理直接驱动 GOTO_ANCHOR：目标图设为 0102；落点不必是 (8,6)
+        # §298 P0 修好后怪按 ZenTime 补刷，本节只验「进图即收工」，先把人
+        # 放到门附近、清掉拦路怪，不让远路/清怪把虚拟时钟耗光造成抖动。
+        # MapInfo.txt:53 0(308,264) → 0102；放在门旁 2 格，避免长途跋涉
+        check("放到 0→0102 门旁", place(srv, p2, 306, 262),
+              f"map={p2.map.name if p2.map else ''} pos=({p2.x},{p2.y})")
+        clear_threats(srv, p2)
         pilot.supply_state = SUPPLY_GOTO_ANCHOR
         pilot.supply_since = now
         pilot.anchor_map = "0102"
         pilot.anchor_x, pilot.anchor_y = 8, 6
-        now = drive(pilot, now, 300, player=p2,
+        # §298 P0 修好后怪物按 ZenTime 正常补刷，门点附近偶有拦路怪要清，
+        # 30s 虚拟窗口不够走到门（原 300 ticks）；放宽到 90s 避免测试抖动。
+        now = drive(pilot, now, 900, player=p2,
                     stop_when=lambda: p2.map.name == "0102"
                     and pilot.supply_state == "")
         check("踩门 0→0102 换图成功", p2.map.name == "0102",

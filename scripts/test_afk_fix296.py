@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from pyserver.afk import (CHASE_BAN_MS, CHASE_FAIL_ROAM, CHASE_GAP_MS,  # noqa: E402
-                          CHASE_STALL_MS, ROAM_DIST_MAX, ROAM_DIST_MIN,
+                          CHASE_MAX_CELLS, CHASE_STALL_MS, ROAM_DIST_MAX, ROAM_DIST_MIN,
                           STORAGE_CAP, SUPPLY_GOTO_ANCHOR,
                           SUPPLY_MAINT_RETURN, SUPPLY_MAINT_TRAVEL,
                           NullSession, OfflinePilot, goods_shelf_idx,
@@ -220,7 +220,8 @@ def main() -> int:
         pilot.chase_fails = pilot.chase_fails_at = 0
         pilot.roam_until = 0
 
-        far_a = spawn(srv, p, 40, 0)
+        # §298 P1：远追上界 30 格，A 必须在界内（40 格那只由下面的专项断言覆盖）
+        far_a = spawn(srv, p, 28, 0)
         far_b = spawn(srv, p, 0, 20)          # 比 A 近一半
         got = pilot._nearest_monster(w, p, cfg_p, t0, route)
         check("首次远追选中最近的一只", got is not None and got.id == far_b.id,
@@ -281,6 +282,19 @@ def main() -> int:
         pilot.roam_x, pilot.roam_y = p.x + 30, p.y
         check("漫游无怪 → 本 tick 由漫游占用", pilot._roam_tick(srv, w, p, cfg_p,
                                                                 t4 + 200) is True)
+
+        # §298 P1：6~8 分钟重生空窗里「最近怪」可能在半张图外，远追 >30 格
+        # 不再一路拔河（线上 chase_ban dist=151），直接换区等补刷。
+        clear_threats(srv, p)
+        pilot.chase_target_id = 0
+        pilot.roam_until = 0
+        spawn(srv, p, CHASE_MAX_CELLS + 30, 0)
+        t_far = t4 + 100_000
+        got_far = pilot._nearest_monster(w, p, cfg_p, t_far, route)
+        check("§298 P1 超过30格不追、直接换区",
+              got_far is None and pilot.chase_target_id == 0
+              and pilot.roam_until > t_far,
+              f"got={getattr(got_far, 'id', None)} roam={pilot.roam_until - t_far}")
 
         # ---------------------------------------------------------- P1-5
         print("\n=== P1-5 赶路被围殴 → 还手（有窗口上界）===")
@@ -453,9 +467,25 @@ def main() -> int:
         pilot.supply_route = []
         pilot.supply_leg_try = 0
         pilot._supply_tick_frame(srv, w, p, cfg_p, t7 + 1100)
+        # §298 P2：仍不走向远处锚点坐标，但门点/原地离怪 >25 格时会换到
+        # 怪堆中心——位置上不再要求「原地不动」。
         check("同图：到图即结束，不走向远处锚点坐标",
-              pilot.supply_state == "" and (p.x, p.y) == (300, 300),
+              pilot.supply_state == "" and (p.x, p.y) != (8, 6),
               f"state={pilot.supply_state} pos=({p.x},{p.y})")
+
+        # §298 P2 专项：门点离最近活怪超过 25 格 → 进图立刻挪到怪堆中心
+        clear_threats(srv, p)
+        place(srv, p, 300, 300, "0")
+        for dx, dy in ((0, 0), (2, 0), (0, 2), (2, 2)):
+            spawn(srv, p, 40 + dx, 40 + dy)
+        old = (p.x, p.y)
+        pilot._supply_land_in_hunting_ground(w, p, t7 + 2000)
+        near_dist = min(max(abs(a.x - p.x), abs(a.y - p.y))
+                        for a in p.map.actors.values()
+                        if isinstance(a, Monster) and a.alive and a.master_id < 0)
+        check("§298 P2 落点远离怪堆 → 传送到怪堆中心",
+              (p.x, p.y) != old and near_dist <= 25,
+              f"{old} → ({p.x},{p.y}) nearest={near_dist}")
 
         moved = place_free(srv, p, "0102")
         check("已站进 0102", moved and p.map.name == "0102", p.map.name)
