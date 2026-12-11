@@ -54,6 +54,16 @@
                   line-height:16px; color:#fff; text-shadow:0 0 3px #000; }
     .bar.hp > i { background:#8a2f2f; } .bar.mp > i { background:#2f5a8a; }
     .bar.exp > i { background:#7d6a2a; }
+    /* ---- 离线仓库管理（docs/AFK-STORAGE-PLAN.md，2026-12-11）---- */
+    .inv-tabs { display:flex; gap:6px; margin-bottom:8px; flex-wrap:wrap; }
+    .inv-tabs button { padding:5px 12px; font-size:12px; }
+    .inv-tabs button.sel { background:var(--gold); color:#1a140c; border-color:var(--gold); }
+    .inv-list { max-height:230px; overflow:auto; border:1px solid #332b1e;
+                border-radius:4px; background:#0f0d0b; }
+    .inv-list table { font-size:12px; }
+    .inv-list tr.picked { background:#2c2618; }
+    .inv-list tr.protected td:first-child { border-left:3px solid #c98a3a; }
+    .inv-empty { color:var(--dim); padding:14px; font-size:12px; text-align:center; }
     #advPosBox { position:relative; background:#0f0d0b; border:1px solid var(--line);
                  border-radius:4px; height:170px; overflow:hidden; }
     /* 本角色定位点：不能用 --gold——轮廓底图同为金色会糊在一起
@@ -104,6 +114,14 @@
         .grid { grid-template-columns:1fr 1fr; }
         #advPosBox { height:150px; }
         #advEvents { max-height:280px; }
+        /* 离线仓库管理竖屏适配（2026-12-11）：清单横向滚动不撑破屏，
+           tab 自动换行，勾选计数与卖出按钮纵向堆叠 */
+        .inv-tabs { gap:6px; }
+        .inv-tabs button { flex:1 1 auto; padding:9px 6px; font-size:13px; }
+        .inv-list { max-height:300px; overflow:auto; }
+        .inv-list table { min-width:300px; }
+        .inv-list td { white-space:normal; word-break:break-all; }
+        #invSell { width:100%; }
         /* GM 宽表改为横向滚动，不撑破屏幕 */
         #gmView .card { overflow-x:auto; }
         #gmView table { min-width:640px; }
@@ -209,6 +227,22 @@
                                 <div class="subnote" id="advPosText"></div>
                             </div>
                         </div>
+                        <hr style="border:none;border-top:1px solid var(--line);margin:14px 0">
+                        <div class="row">
+                            <div><label>离线仓库管理（角色不在线、且不在离线修炼时可卖出）</label></div>
+                            <div style="flex:0 0 auto;align-self:flex-end"><button id="invRefresh">刷新物品</button></div>
+                        </div>
+                        <div class="inv-tabs" id="invTabs">
+                            <button data-src="storage" class="sel">仓库</button>
+                            <button data-src="bag">背包</button>
+                            <button data-src="equipment">已装备（只读）</button>
+                        </div>
+                        <div class="inv-list" id="invList"><div class="inv-empty">点「刷新物品」加载</div></div>
+                        <div class="row" style="margin-top:8px;align-items:center">
+                            <div class="subnote" id="invPicked">已勾选 0 件</div>
+                            <div style="flex:0 0 auto"><button class="danger" id="invSell">卖出勾选</button></div>
+                        </div>
+                        <div class="subnote" id="invMsg"></div>
                         <hr style="border:none;border-top:1px solid var(--line);margin:14px 0">
                         <div class="row">
                             <div><label>修炼动态（日志 + 掉落，自动刷新）</label></div>
@@ -516,6 +550,107 @@ const EVENT_LABEL = {
     supply_begin: '开始补给', supply_end: '补给完成', supply_fail: '补给失败',
     supply_scroll: '补给传送', scroll_buy: '买回城卷', emergency_scroll: '紧急回城',
     item_sell: '出售物品', junk_drop: '丢弃杂物', item_broken: '装备损耗',
+};
+
+// ---- 离线仓库管理（内存态勾选，不入库；docs/AFK-STORAGE-PLAN.md）----
+let INV_TAB = 'storage';
+let INV_DATA = null;                    // 最近一次 view 返回
+let INV_PICKS = new Set();              // key = source + ':' + makeIndex（临时内存态）
+
+function invKey(src, mi) { return src + ':' + mi; }
+
+function invRender() {
+    const box = $('invList');
+    if (!INV_DATA || !INV_DATA.ok) {
+        box.innerHTML = '<div class="inv-empty">' + esc((INV_DATA && INV_DATA.error) || '加载失败') + '</div>';
+        return;
+    }
+    const rows = INV_DATA[INV_TAB] || [];
+    if (!rows.length) {
+        box.innerHTML = '<div class="inv-empty">（空）</div>';
+    } else {
+        const readOnly = INV_TAB === 'equipment';
+        const body = rows.map((it, i) => {
+            if (!it) return '<tr><td colspan="5">（空）</td></tr>';
+            const key = invKey(INV_TAB, it.makeIndex);
+            const on = !readOnly && INV_PICKS.has(key);
+            const cls = (on ? 'picked ' : '') + (it.protected ? 'protected' : '');
+            const cb = readOnly ? '' :
+                '<input type="checkbox" data-key="' + esc(key) + '"' + (on ? ' checked' : '') + '>';
+            const attrs = [it.dura + '/' + it.duraMax,
+                           it.sellPrice ? fmtNum(it.sellPrice) + '金' : '-',
+                           it.protected ? '保护类' : ''].filter(Boolean).join(' · ');
+            return '<tr class="' + cls + '"><td>' + cb + '</td><td>' + esc(it.name) +
+                   '</td><td>' + esc(attrs) + '</td></tr>';
+        }).join('');
+        box.innerHTML = '<table><thead><tr><th style="width:28px"></th><th>物品</th><th>属性 / 估价</th></tr></thead><tbody>' +
+                        body + '</tbody></table>';
+        if (!readOnly) {
+            box.querySelectorAll('input[type=checkbox]').forEach(el => {
+                el.onchange = () => {
+                    if (el.checked) INV_PICKS.add(el.dataset.key);
+                    else INV_PICKS.delete(el.dataset.key);
+                    invUpdateCount();
+                };
+            });
+        }
+    }
+    document.querySelectorAll('#invTabs button').forEach(b =>
+        b.classList.toggle('sel', b.dataset.src === INV_TAB));
+    invUpdateCount();
+}
+
+function invUpdateCount() {
+    $('invPicked').textContent = '已勾选 ' + INV_PICKS.size + ' 件' +
+        (INV_PICKS.size ? '（临时标记，刷新页面即清除）' : '');
+}
+
+async function invRefresh() {
+    const cid = $('charSel').value;
+    if (!cid) return;
+    msg($('invMsg'), '加载中…');
+    try {
+        const v = await api(`/api/dash/storage/view?token=${encodeURIComponent(TOKEN)}&charId=${cid}`);
+        INV_DATA = v;
+        INV_PICKS.clear();                  // 刷新即清临时标记
+        invRender();
+        msg($('invMsg'), v.ok === false ? (v.error || '加载失败') : '', v.ok === false ? 'err' : '');
+    } catch (e) { msg($('invMsg'), '请求失败：' + e.message, 'err'); }
+}
+
+$('invRefresh').onclick = invRefresh;
+document.querySelectorAll('#invTabs button').forEach(b => {
+    b.onclick = () => { INV_TAB = b.dataset.src; invRender(); };
+});
+
+$('invSell').onclick = async () => {
+    const cid = $('charSel').value;
+    if (!cid || INV_PICKS.size === 0) { msg($('invMsg'), '请先勾选要卖出的物品', 'err'); return; }
+    const picks = [];
+    INV_PICKS.forEach(key => {
+        const i = key.indexOf(':');
+        picks.push({ source: key.slice(0, i), makeIndex: Number(key.slice(i + 1)) });
+    });
+    const prot = (INV_DATA && (INV_DATA.storage || []).concat(INV_DATA.bag || [])
+        .filter(it => it && it.protected && picks.some(p => p.makeIndex === it.makeIndex))).length || 0;
+    const warn = prot ? `\n其中有 ${prot} 件保护类物品，确认仍按商店价卖出？` : '';
+    if (!confirm(`将让角色真实走到商店卖出勾选的 ${picks.length} 件物品（按商店收购价）。${warn}`)) return;
+    msg($('invMsg'), '执行中，请稍候…');
+    try {
+        const d = await api('/api/dash/storage/sell',
+            jsonOpts({ charId: Number(cid), picks, confirmProtected: prot > 0 }));
+        if (d.ok === false) {
+            msg($('invMsg'), '✗ ' + (d.error || '卖出失败'), 'err');
+            if (d.needConfirm) invRefresh();
+            return;
+        }
+        const lines = (d.results || []).map(r =>
+            (r.ok ? '✓ ' + r.name + ' +' + fmtNum(r.income) + '金 @' + r.npc
+                  : '✗ ' + (r.name || '?') + ' ' + (r.reason || '')));
+        msg($('invMsg'), `成交 ${d.sold} / 失败 ${d.failed} · 余额 ${fmtNum(d.gold)} 金｜` + lines.join('；'), 'ok');
+        await invRefresh();
+        if (typeof advRefresh === 'function') advRefresh();
+    } catch (e) { msg($('invMsg'), '请求失败：' + e.message, 'err'); }
 };
 
 function advRestartTimer() {

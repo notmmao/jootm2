@@ -1569,6 +1569,35 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                 cid = 0
             ev = query.get("events", "1") != "0"
             return encode(self.afk_dash.state(account, cid, with_events=ev))
+        # ---- 离线仓库管理（docs/AFK-STORAGE-PLAN.md，2026-12-11）--------
+        if path == "/api/dash/storage/view":
+            # 只读：离线读仓库/背包/已装备，属高级功能门禁；标记不在服务端落库。
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            try:
+                cid = int(query.get("charId", 0))
+            except (TypeError, ValueError):
+                cid = 0
+            return encode(self.afk_dash.storage_view(account, cid))
+        if path == "/api/dash/storage/sell" and method.upper() == "POST":
+            # 离线真实卖出：角色必须不在线且不在离线修炼（强门禁在视图层复核）。
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return encode({"ok": False, "error": "请求格式错误。"})
+            try:
+                cid = int(data.get("charId", 0))
+            except (TypeError, ValueError):
+                cid = 0
+            picks = data.get("picks") or []
+            confirm = bool(data.get("confirmProtected", False))
+            self.gm_log.event("afk_storage_sell", account=account.username,
+                              charId=cid, picks=len(picks) if isinstance(picks, list) else 0)
+            return encode(self.afk_dash.storage_sell(account, cid, picks, confirm))
         if path == "/api/dash/adv/mapshape":
             # 地图可通行轮廓（降采样+压缩，前端按图缓存，切换地图才请求一次）
             account, err = self._dash_account(query, body)

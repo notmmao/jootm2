@@ -128,6 +128,125 @@ class AfkDash:
             out["events"] = self.events(rec["name"], cfg.afk_dash_events_limit)
         return out
 
+    # ---- 离线仓库管理（docs/AFK-STORAGE-PLAN.md，2026-12-11）--------------
+    # 只读查存档（角色不必在线）；标记状态由前端内存态持有，服务端不落库。
+
+    def _best_sell_price(self, w, t, it: dict) -> int:
+        """全服肯出最高收购价的商店价，仅作展示参考（真实成交按执行时 NPC）。"""
+        if t is None:
+            return 0
+        best = 0
+        for npcs in getattr(w, "npcs_by_map", {}).values():
+            for npc in npcs:
+                if not getattr(npc, "merchant", False):
+                    continue
+                try:
+                    price = int(self.service._sell_price(npc, t, it))
+                except Exception:
+                    continue
+                if price > best:
+                    best = price
+        return best
+
+    def _item_view(self, w, it: dict) -> dict:
+        """单件物品的最小展示视图：名称/耐久/属性/收购估价/保护标记。"""
+        from .afk import is_rare_equip
+        t = w.item_templates.get(int(it.get("index", 0)))
+        return {
+            "makeIndex": int(it.get("makeIndex", 0) or 0),
+            "index": int(it.get("index", 0) or 0),
+            "name": getattr(t, "name", "?"),
+            "looks": int(getattr(t, "looks", 0) or 0),
+            "dura": int(it.get("durability", 0) or 0),
+            "duraMax": int(it.get("durabilityMax", 0) or 0),
+            "sellPrice": self._best_sell_price(w, t, it),
+            "protected": bool(is_rare_equip(w, t)),
+        }
+
+    def storage_view(self, account, cid: int) -> dict:
+        """离线读仓库/背包/已装备（高级功能门禁）。角色在线与否都能读。"""
+        db, world = self.service.db, self.service.world
+        rec = next((c for c in db.list_characters(account.id)
+                    if c["id"] == cid), None)
+        if rec is None:
+            return {"ok": False, "error": "角色不存在或不属于该账号。"}
+        ok, why = self.gate(account, rec)
+        if not ok:
+            return {"ok": False, "error": why}
+        p = world.player(rec["name"])   # 有则读实时，没有读存档
+        if p is not None:
+            bag, storage = p.bag, p.storage
+            equip = p.equipment
+        else:
+            bag = list(rec.get("items") or [])
+            storage = list(rec.get("storage") or [])
+            equip = [None] * 13
+            for it in bag:
+                slot = int(it.get("slot", -1))
+                if 0 <= slot < len(equip) and equip[slot] is None:
+                    equip[slot] = it
+            bag = [it for it in bag if int(it.get("slot", -1)) < 0]
+        def group(items):
+            return [self._item_view(world, it) for it in items if it]
+        return {
+            "ok": True, "charName": rec["name"],
+            "storage": group(storage),
+            "bag": group(bag),
+            "equipment": [group([it])[0] if it else None for it in equip],
+            "storageCap": 39,
+        }
+
+    def storage_sell(self, account, cid: int, picks: list,
+                     confirm_protected: bool = False) -> dict:
+        """离线卖出勾选物品（高级功能门禁 + 硬门禁：不在线且不在修炼）。
+
+        ``picks`` 只接受 ``{"source": "storage"|"bag", "makeIndex": int}``，
+        逐件校验来源/归属，绝不卖未勾选的或已装备的物品。保护类物品需
+        ``confirm_protected=True``（前端先提醒、用户确认后带上来）。
+        """
+        db, world = self.service.db, self.service.world
+        rec = next((c for c in db.list_characters(account.id)
+                    if c["id"] == cid), None)
+        if rec is None:
+            return {"ok": False, "error": "角色不存在或不属于该账号。"}
+        ok, why = self.gate(account, rec)
+        if not ok:
+            return {"ok": False, "error": why}
+        # 硬门禁：world 里存在该角色（真人在线或修炼代理）一律拒绝
+        if world.player(rec["name"]) is not None:
+            return {"ok": False, "error": "角色当前在线或正在离线修炼，不能执行离线卖出。"}
+        # 逐件校验 picks 合法：来源/实例存在，且（若保护类）已确认
+        clean: list[dict] = []
+        for raw in (picks or []):
+            if not isinstance(raw, dict):
+                continue
+            source = str(raw.get("source") or "")
+            if source not in ("storage", "bag"):
+                continue
+            try:
+                mi = int(raw.get("makeIndex", 0))
+            except (TypeError, ValueError):
+                continue
+            if mi <= 0:
+                continue
+            it = next((x for x in (rec.get("storage") if source == "storage"
+                                   else rec.get("items") or [])
+                       if int(x.get("makeIndex", 0)) == mi), None)
+            if it is None:
+                continue
+            t = world.item_templates.get(int(it.get("index", 0)))
+            from .afk import is_rare_equip
+            if is_rare_equip(world, t) and not confirm_protected:
+                return {"ok": False,
+                        "error": f"「{getattr(t, 'name', '?')}」是保护类物品，"
+                                 f"请确认后再卖出。",
+                        "needConfirm": True}
+            clean.append({"source": source, "makeIndex": mi})
+        if not clean:
+            return {"ok": False, "error": "没有有效的待卖出物品。"}
+        from .afk_store_sell import StoreSellExecutor
+        return StoreSellExecutor(self.service).run(rec, clean)
+
     def _char_brief(self, rec: dict, p) -> dict:
         """角色状态：在线/有代理时读世界对象（实时），否则读存档（离线）。"""
         if p is not None:
