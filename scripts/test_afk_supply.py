@@ -248,9 +248,11 @@ def main() -> int:
               grade_name(blue_offers + dual_only, 323) == "强效魔法药")
         # 2026-12-10 叶奈法复盘（P1-4）：法师蓝 keep 18→36（6 个大包只占 6 格，
         # 续航翻倍，单趟进城间隔从 12~20 分钟拉到 30+ 分钟）。
-        check("三职业保留线：战(20,0) 法(6,36) 道(10,10)",
-              potion_keep(0) == (20, 0) and potion_keep(1) == (6, 36)
-              and potion_keep(2) == (10, 10))
+        # 2026-12-11 用户拍板「战士道士也要提高续航」：战红 20→36、战蓝 6→12，
+        # 道红 10→12、道蓝 10→36；买药一律优先药包（1 格=6 瓶）。
+        check("三职业保留线：战(36,12) 法(6,36) 道(12,36)",
+              potion_keep(0) == (36, 12) and potion_keep(1) == (6, 36)
+              and potion_keep(2) == (12, 36))
         # 缓存商人只能在同档货源里挑，不会把选好的档串回缓存店的低档货
         cached_small = potion_offer("魔法药(小量)", npc_id=7, px=0, py=0)
         other_strong = potion_offer("强效魔法药", npc_id=8, px=50, py=50)
@@ -290,17 +292,24 @@ def main() -> int:
         check("药包内容识别：魔法药(大)包 → 强效魔法药 ×6",
               potion_pack_target(w, w.item_template_by_name("魔法药(大)包")).name
               == "强效魔法药" and PACK_CONTENTS == 6)
-        # 缺口 1 瓶且散药有货 → 买散药，不为 1 瓶多花一包钱
+        # §297 用户拍板：续航优先——缺口再小也买包（1 格换 6 瓶），
+        # 旧口径「缺口 <6 买散药」让燕赤霞带 5 瓶散蓝、2~3 分钟又回城。
         off, units, _ = pilot_probe._plan_potion_purchase(
             w, p, [strong_blue], [big_pack], 323, 1)
-        check("缺口 1 瓶：散药有货时买散药",
-              off[1]["index"] == strong_blue[1]["index"] and units == 1,
+        check("缺口 1 瓶：仍优先药包（不为省零头牺牲续航）",
+              off[1]["index"] == big_pack[1]["index"] and units == 1,
               (off[1]["index"], units))
-        # 缺口 ≥1 包 → 优先药包（1 格换 6 瓶）
+        # 缺口 12 瓶 → 同档药包 ×2
         off, units, _ = pilot_probe._plan_potion_purchase(
             w, p, [strong_blue], [big_pack], 323, 12)
         check("缺口 12 瓶：优先同档药包 ×2",
               off[1]["index"] == big_pack[1]["index"] and units == 2,
+              (off[1]["index"], units))
+        # 无药包货源才回退散药
+        off, units, _ = pilot_probe._plan_potion_purchase(
+            w, p, [strong_blue], [], 323, 1)
+        check("无药包货源时回退散药",
+              off[1]["index"] == strong_blue[1]["index"] and units == 1,
               (off[1]["index"], units))
         # 只有药包（无散药）且缺口 1 → 仍买包
         off, units, _ = pilot_probe._plan_potion_purchase(
@@ -471,9 +480,9 @@ def main() -> int:
         # 预期行为——这里只断言肉卖出 + 药款真实扣了账 + 没触发金币熔断。
         check("肉卖出且有买药支出（金币 < 起始 20000）",
               0 < p2.gold < 20000, f"gold 20000 → {p2.gold}")
-        check("回锚点（同图且 1 格内）",
-              p2.map.name == pilot.anchor_map
-              and max(abs(p2.x - pilot.anchor_x), abs(p2.y - pilot.anchor_y)) <= 1,
+        check("回到猎场图即结束补给（§297：不要求精确锚点坐标）",
+              p2.map.name == pilot.anchor_map,
+              f"map={p2.map.name} target={pilot.anchor_map} "
               f"pos=({p2.x},{p2.y}) anchor=({pilot.anchor_x},{pilot.anchor_y})")
         check("无补给失败计数", pilot.supply_fails == 0)
         pb = [(k, f) for k, f in afk_events if k == "potion_buy"]
@@ -489,8 +498,8 @@ def main() -> int:
               str([(f.get("goldBefore"), f.get("gold")) for k, f in pb][:3]))
         pilot.manager._log_event = _orig_log_event
 
-        print("\n=== 5. 真实过门：锚点跨到肉店房间(0102)再回比奇 ===")
-        # 用同一代理直接驱动 GOTO_ANCHOR：锚点设为 0102 房间内
+        print("\n=== 5. 真实过门：进 0102 即结束补给（不再走精确坐标）===")
+        # 用同一代理直接驱动 GOTO_ANCHOR：目标图设为 0102；落点不必是 (8,6)
         pilot.supply_state = SUPPLY_GOTO_ANCHOR
         pilot.supply_since = now
         pilot.anchor_map = "0102"
@@ -500,7 +509,10 @@ def main() -> int:
                     and pilot.supply_state == "")
         check("踩门 0→0102 换图成功", p2.map.name == "0102",
               f"map={p2.map.name} pos=({p2.x},{p2.y})")
-        check("补给完成并停在房间锚点", pilot.supply_state == "" and pilot.active)
+        check("进图即结束补给（不再精确走到 8,6）",
+              pilot.supply_state == "" and pilot.active
+              and p2.map.name == "0102",
+              f"state={pilot.supply_state} pos=({p2.x},{p2.y})")
         # 再驱动 GOTO_TOWN：从 0102 经回程门回比奇
         pilot.supply_state = SUPPLY_GOTO_TOWN
         pilot.supply_since = now

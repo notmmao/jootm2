@@ -336,14 +336,17 @@ SUPPLY_JUNK_MAX_PRICE = 100
 # 旧口径只清「战士蓝药 / 法道 4 瓶以上红药」，战士整包红药、法师整包蓝药
 # 永远不清——满包时宁可停拾取也不动药，装备掉在地上捡不了。现在各类药
 # 超出保留线就清（弱药先出手），卖不掉（商人拒收/无商人）则满包时丢弃。
-#   战士：红=主消耗品留 20（背包 46 的近半，靠红吃饭）；蓝不耗 → 0（全清），
-#         但会了半月(25)/烈火(26) 后挥刀耗蓝 → 保留线提到 6（见
-#         player_potion_keep，用户 2026-12-08）。
+#   战士：红=主消耗品留 36（2026-12-11 测试1 复盘：20 瓶≈4~5 分钟一趟城，
+#         36 瓶=6 个大包占 6 格，续航约翻倍）；蓝=半月/烈火挥刀耗蓝留 12。
 #   法师：蓝=输出命脉留 36（2026-12-10 叶奈法复盘：18 瓶≈12~20 分钟一趟城，
 #         单趟含走路 4~7 分钟，补给占时过高；36 瓶=6 个大包只占 6 格，
 #         续航翻倍）；红=保命底牌 6（多一个都占格）。
-#   道士：治愈术续航，红蓝各留 10 对半。
-POTION_KEEP = {0: (20, 0), 1: (6, 36), 2: (10, 10)}   # job → (红, 蓝)
+#   道士：灵魂火符持续耗蓝，蓝 10→36（2026-12-11 燕赤霞复盘：10 瓶只撑
+#         2~3 分钟，补给后 3 分钟就因「药水不足」再回城）；红=治愈术省红，
+#         10→12（2 包）留小幅安全垫。
+# 三职业续航同档（2026-12-11 用户拍板「战士道士也要提高续航」）：
+# 买药一律优先药包（1 格=6 瓶），36 瓶=6 格，背包 46 格预算充足。
+POTION_KEEP = {0: (36, 12), 1: (6, 36), 2: (12, 36)}   # job → (红, 蓝)
 # 战士会半月(25)/烈火(26) 后挥刀/蓄力耗蓝（每刀 3 蓝 = Magic.csv defSpell=3，
 # 客户端预检 MP≥3 与之一致），蓝药不再全清、保留 6 瓶（用户 2026-12-08）。
 WARRIOR_MP_SKILL_KEEP = 6
@@ -1656,10 +1659,10 @@ class OfflinePilot(AutoPilot):
         self.supply_cross_gave_up = False
         # 卖不掉的物品（太远/没人收）在同图跨补给周期保留黑名单，别每轮重试；
         # 换图后商人变了才清空。
-        # 锚点口径（§296 叶奈法/燕赤霞复盘）：优先回**猎场**（target_map）的
-        # 怪堆落点，而不是出发地——出发地若已是漂图后的外图（燕赤霞：紧急
-        # 喝卷进盟重后锚点全记盟重，整轮在补给城打怪+527 次丢弃），回出发地
-        # 等于把漂移固化。出发地就在猎场时行为与旧版一致（记当前位置）。
+        # 回程目标图口径（§297：只认图，不认精确坐标）：优先猎场 target_map。
+        # 出发地若已漂到外图（§296 燕赤霞：紧急喝卷进盟重后锚点全记盟重，
+        # 整轮在补给城打怪+527 次丢弃），回出发地等于把漂移固化。
+        # anchor_x/y 现在只作日志/面板记录，GOTO_ANCHOR 到图即收工。
         cur_map = p.map.name if p.map else ""
         new_map = cur_map
         if self.target_map and cur_map != self.target_map:
@@ -1756,19 +1759,14 @@ class OfflinePilot(AutoPilot):
         elif self.supply_state == SUPPLY_BUY:
             self._supply_buy(srv, w, p, now)
         elif self.supply_state == SUPPLY_GOTO_ANCHOR:
+            # §297（用户拍板）：回到**猎场图**即结束补给，不再精确走回触发
+            # 时的坐标。旧口径把 anchor 记成「上次打怪的角落」，买完药要从
+            # 城门徒步几百格回那个点——线上 8 轮补给实测占单轮 74%~96%，
+            # 回程经验只有正常修炼的 1/5~1/10。进图后交给下一拍正常战斗
+            # 从落点就近寻怪，边走边打；万一贴门被 A* 弹回上一张图，
+            # _relocate_off_hunting_ground 会把人送回猎场怪堆兜底。
             if self._supply_cross_map(srv, w, p, now, self.anchor_map):
-                if max(abs(p.x - self.anchor_x), abs(p.y - self.anchor_y)) <= 1:
-                    self._supply_finish(srv, w, p, now)
-                    return
-                if self._step_to(srv, w, p, self.anchor_x, self.anchor_y,
-                                 ("anchor", 0), "补给 · 返回锚点", now):
-                    self.supply_leg_try = 0
-                else:
-                    self.supply_leg_try += 1
-                    self.unreachable.pop(0, None)
-                    if self.supply_leg_try >= SUPPLY_LEG_RETRY:
-                        self._supply_fail(srv, w, p, now,
-                                          f"锚点 ({self.anchor_x},{self.anchor_y}) 无法返回")
+                self._supply_finish(srv, w, p, now)
         elif self.supply_state == SUPPLY_MAINT_TRAVEL:
             # §296 P2-7：去子图修这件。走不通不判整轮失败（soft），直接放弃
             # 跨门、原地回补给城买药。
@@ -3009,8 +3007,9 @@ class OfflinePilot(AutoPilot):
         """选本次买哪种：返回 (offer|None, 购买件数, 失败原因)。
 
         * 档位由 ``_pick_potion_grade`` 在「散药 + 药包内容」上按恢复量选；
-        * 同档同时有散药与药包时**优先药包**（缺口 ≥1 包）；缺口不足 1 包
-          且散药有货时买散药，避免为 1 瓶多花钱；
+        * 同档同时有散药与药包时**一律优先药包**（用户 2026-12-11：
+          1 格换 6 瓶，续航优先于零头省钱；旧口径「缺口 <6 瓶就买散药」
+          导致燕赤霞补给只带 5 瓶散蓝、2~3 分钟又回城）；
         * 负重放不下药包则回退同档散药；目标档都放不下时退到「放得下的
           最强散药」，仍放不下才报负重失败。
         """
@@ -3029,14 +3028,11 @@ class OfflinePilot(AutoPilot):
                      if u.index == unit.index and fit(t)]
         same_loose = [o for o in loose
                       if o[2].index == unit.index and fit(o[2])]
-        if same_pack and (short >= PACK_CONTENTS or not same_loose):
-            return self._supply_pick_offer(w, p, same_pack)[:3], \
-                (short + PACK_CONTENTS - 1) // PACK_CONTENTS, ""
-        if same_loose:
-            return self._supply_pick_offer(w, p, same_loose), short, ""
         if same_pack:
             return self._supply_pick_offer(w, p, same_pack)[:3], \
-                (short + PACK_CONTENTS - 1) // PACK_CONTENTS, ""
+                max(1, (short + PACK_CONTENTS - 1) // PACK_CONTENTS), ""
+        if same_loose:
+            return self._supply_pick_offer(w, p, same_loose), short, ""
         # 目标档（含药包）都放不下：退到放得下的最强**单回**散药
         # （双回药是应急物资，不参与常规补给，与 _pick_potion_grade 同口径）
         fit_loose = [o for o in loose if fit(o[2]) and not is_dual_potion(o[2])]

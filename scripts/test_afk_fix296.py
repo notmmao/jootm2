@@ -442,6 +442,34 @@ def main() -> int:
               pilot.supply_state == SUPPLY_MAINT_RETURN, pilot.supply_state)
         pilot.supply_state = ""
 
+        # ---------------------------------------------------------- §297
+        print("\n=== §297 回猎场图即结束补给（不再精确回锚点坐标）===")
+        place(srv, p, 300, 300, "0")
+        clear_threats(srv, p)
+        pilot.supply_state = SUPPLY_GOTO_ANCHOR
+        pilot.anchor_map = "0"
+        pilot.anchor_x, pilot.anchor_y = 8, 6      # 故意设成远处坐标
+        pilot.supply_since = t7 + 1000
+        pilot.supply_route = []
+        pilot.supply_leg_try = 0
+        pilot._supply_tick_frame(srv, w, p, cfg_p, t7 + 1100)
+        check("同图：到图即结束，不走向远处锚点坐标",
+              pilot.supply_state == "" and (p.x, p.y) == (300, 300),
+              f"state={pilot.supply_state} pos=({p.x},{p.y})")
+
+        moved = place_free(srv, p, "0102")
+        check("已站进 0102", moved and p.map.name == "0102", p.map.name)
+        pilot.supply_state = SUPPLY_GOTO_ANCHOR
+        pilot.anchor_map = "0102"
+        pilot.anchor_x, pilot.anchor_y = 8, 6
+        pilot.supply_since = t7 + 2000
+        pilot.supply_route = []
+        pilot._supply_tick_frame(srv, w, p, cfg_p, t7 + 2100)
+        check("跨图落点即结束（不要求精确到 8,6）",
+              pilot.supply_state == "" and p.map.name == "0102",
+              f"state={pilot.supply_state} pos=({p.x},{p.y})")
+        pilot.supply_state = ""
+
     finally:
         try:
             db.close()
