@@ -406,3 +406,28 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **本地模拟的诚实结论**：用 `sim_afk_matrix` 在 D601/E603 做 keep A/B（含给模拟角色补技能/蓝药），结果被死亡与缺药停机主导（27~28 级角色初始只带 12 瓶低级药、地图怪压制），不同 keep 的经验/补给轮数无稳定差异——**模拟器当前配置不足以验证该数值**，故补齐点按线上日志反推（道士 10 瓶蓝撑 2~3 分钟 → 36 瓶约 8~11 分钟；战士 20 瓶红撑 4~5 分钟 → 36 瓶约 7~9 分钟），证据等级为「机制推导 + 线上现象」，非受控 A/B。长跑后需再复核。
 - **验证**：新回归 §297 三条（同图/跨图落点即结束、不走到远处坐标）；全部回归 `test_afk_supply` 108/0、`test_afk_fix296` 52/0、`test_afk_maintain` 53/0、`test_afk_offline` 57/0、`test_afk_log` 50/0、`test_afk_stall_recovery` 18/18；py_compile OK。
 - **未做**：未提交、未部署（等用户明说）。临时模拟脚本已删；A/B 原始输出留 `data/tmp_analysis/keep_ab*.txt`（不入库）。
+
+## §298 长跑复核后的根因判定：刷怪/掉金两假设的证伪与真因（2026-12-11 下午）
+
+- **来源**：§297 上线后 3 角色各 3.3h 日志（`data/tmp_analysis/2026-12-11_*.jsonl`，12:52 切分，32 轮补给）+ 两个只读 probe（掉落经济 / 刷怪节奏）。本轮**只分析未改代码**。
+- **用户假设一「休息过频=刷怪间隔太慢」→ 半对，但真因是 P0 重生 bug**：
+  - MonGen 末列单位是**分钟**（`HANDOFF.md:96`、Delphi `LocalDB.pas:1237 ×60×1000`），D601 18 个点 ZenTime=6 分钟、满编约 155 只——配置与原版一致，**不要改 MonGen**。旧注释 `afk.py:1185`「8~23 分钟」数字量级对但非本图主因。
+  - **决定性 bug**：死亡怪与尸体是**同一 actor**；`world.py:2657 _expire_corpses` 在 `:2659 _respawn_dead` **之前**执行，尸体 3 分钟（`world_extra.py:32 CORPSE_MS=180_000`）过期时直接 `pending_respawn=False; respawn_at=0`（`world.py:3077-3079`）。D601 ZenTime 6min / D001 8min **均 > 3min** → 怪死后永不再生。进程内探针实证：`kill@0 pending=True respawn_at=+360s` → `@3min pending=False, respawn_at=0` → `@6min 无补刷`。唯一恢复途径是 rest → 整图清怪 → `player_entered` 满编重刷——这就是「必须下线 15 分钟才有怪」的根因，用户直觉对、机制错。
+  - 次因：`afk.py:1180-1240` 3min 零进展判定 << 6min ZenTime；远追 `chase_ban dist=151` 后 1min 即 rest；补给回程固定落点 (207,236)（`MapInfo.txt:1362` 门落点）空旷无怪，2/5 次 rest 与此重合。
+- **用户假设二「金币转负=怪物掉落太低」→ 部分成立但非主因**：
+  - 掉金公式 `world_extra.py:863-864` 正常；D601 每杀期望蜈蚣 62.9 / 恶蛆 49.9 / 跳跳蜂 62.4 / 蠕虫 62.4，D001 骷髅 66.5 / 蝙蝠 12.4 / 蝎子·洞蛆 0；属中低图非 bug。单纯提掉金打平需 ×6.6(燕)/×7.8(测)/×2.2(叶)，会把僵尸 140 抬到 840+，**不可取**。
+  - 事件快照闭合对账（非 `sum(dGold)/分`，后者口径错——会话首条 sample 的 dGold 是绝对 gold）：燕 拾取35+卖127−药561−修4−卷7=**−410/分**、测 −340/分、叶 −176/分。药费占支出 93~99%，三角色高度一致 → 主因是 **§297 keep 抬高后药费速率 421~561/分 vs 收入 162~252/分（2.2~3.5 倍）**，不是掉金。
+  - 「买不起→回城→再触发」死循环**影响次要**：失败期反而止血（净 +41/分）、deaths=0；真损失是拾取率腰斩 90→46/分（低药打怪效率降）。
+  - 修正口径：本轮早前报的 −609/−578/−227 与「despawned=2」均为口径误读（前者分母用采样条数，后者是本地模拟且实为 159），以本节数字为准。
+- **规则层方案（用户 2026-12-11 下午「改动，然后提交+部署」→ 已实施，掉金数值除外）**：
+  1. **P0 修重生 bug**：尸体过期不再清 `pending_respawn`（延长 corpse 到 `max(CORPSE_MS, ZenTime+60s)`，或对齐原版按 MonGen 计数批量补刷）。影响 `world.py:_expire_corpses`；回归 test_pyserver/test_all_messages/test_corpse_*。
+  2. **P1 熔断适配**：`afk_stall_ms` 180s→420s（覆盖 6min ZenTime + 余量）或 `travel_grace` 3→5；远追 >30 格不追、直接换区。回归 test_afk_fix296/stall_recovery。
+  3. **P2 补给落点**：回程进图落点改 `monster_dense_pos`，距最近刷怪点 >25 格强制 relocate。
+  4. **P3 药费平衡**：金币 <8000 强效降中量；单次补给药费 ≤ 持有金币 30%；金币 < 包价回退散药/降档；下限保护 5000；修文案「需 3608 金币/瓶」→「/包」。D601 定向补掉金至 100~120/杀为辅（需用户拍板才动数值）。目标「拾取+卖货 ≥ 药费 60%」（当前燕 29%/测 33%/叶 60% 临界）。
+- **实施落地（2026-12-11 16:xx）**：
+  1. **P0 修重生 bug（已改）**：`world.py` 新增 `_ghost_respawns` 待重生容器；`_expire_corpses` 只做 MakeGhost（出图/出 actors/广播移除 + `corpse_until=0`），**保留** `pending_respawn/respawn_at`，仅把仍欠一次 MonGen 补刷的野怪转入容器；`_respawn_dead` 同时扫 actors 与容器，复用抽出的 `_respawn_one()` 到点补刷（±Area 重散布、race96 特例、新 id/新对象、broadcast 均原样）；`clear_map_monsters` 与 `_despawn_idle_maps` 同步清容器，防清图后凭空补怪。尸体视觉仍 3 分钟，6~8 分钟重生不再被 3 分钟尸体连带取消。进程内探针：`kill@0 pending=True respawn_at=+360s → @3min pending=True 且 respawn_at 原值 → @6min alive +1`，`P0_BUG_REPRODUCED=False`。
+  2. **P1 熔断/远追（已改）**：`config.py` 的 `afk_stall_ms` 默认 180s→**420s**（dataclass + `load()` 两处；线上 `server.properties` 未显式覆盖）；`afk.py` 新增 `CHASE_MAX_CELLS=30`（切比雪夫），超距目标不再粘追，记 `chase_too_far` 事件并直接 `_begin_roam` 换区。
+  3. **P2 回程落点（已改）**：`_supply_tick` 进猎场图即结束补给前调 `_supply_land_in_hunting_ground()`；落点距最近活怪 >25 格才用 `hunting_landing(w, gm)` 传送到怪堆中心（避门格），否则原地开打；传送后清 path/plan/target/unreachable 并刷新进展快照，记 `supply_landing` 事件。
+  4. **P3 药费止血（已改，规则层）**：`GOLD_FLOOR=5000`、`LOW_GOLD_LINE=8000`、`POTION_GOLD_FRACTION=0.30`；单次采购预算 `min(金币×30%, 金币−5000)` 同时作用于选档与下单件数；金币 <8000 在可用档里降一档（强效→中量），包价超预算回退散药；预算为 0 明确报「金币不足无法补给」；药包不足文案由「/瓶」改「/包」。**D601 定向补掉金至 100~120/杀未动数值**——该项仍需单独拍板。
+- **回归（改动后）**：`test_respawn_corpse_expire` 33/0（新增）、`test_afk_supply` 113/0、`test_afk_fix296` 54/0（新增 P1 超距/P2 落点专项）、`test_afk_stall_recovery` 19/19（熔断默认 420s 断言）、`test_pyserver` 152/0、`test_afk_maintain` 53/0、`test_afk_offline` 57/0、`test_afk_log` 50/0、`test_spawn_rate` 22/0；全部 py_compile OK。`test_tick_systems` / `test_all_messages` 的少量 FAIL 为子代理复核过的**预存失败**（MonItems 尾随空格、消息清单落后、Bot 锁定），把重生函数换回 HEAD 仍同样失败，非本轮引入。
+- 证据产物：`data/tmp_analysis/drop_probe_out.txt`、`drop_probe2_out.txt`（不入库）。
