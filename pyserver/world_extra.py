@@ -1376,6 +1376,46 @@ class WorldExtra:
                 return x, y
         return self.start_x, self.start_y
 
+    def monster_dense_pos(self, game_map, k=6, radius=25):
+        """进图落点：采样若干活怪位置，取「邻域怪最密」的一簇中心，再挑
+        离它最近的可走格。用户 2026-12-10「进图后先走一段才开打，进门就要
+        立刻开打，不用锚点」——旧落点 random_walk_pos 可能落在荒区，角色
+        要跋涉 40+ 格才见怪，途中还被围。改落怪堆里，落地即可索敌。
+
+        只读 ``game_map.actors``（活野怪，排除有主召唤物），O(怪数×k) 小
+        采样，不遍历全图。无怪或找不到可走点时退回 ``random_walk_pos``。
+        """
+        from .world import Monster
+        mons = [(a.x, a.y) for a in game_map.actors.values()
+                if isinstance(a, Monster) and a.alive and a.master_id < 0]
+        if not mons:
+            return self.random_walk_pos(game_map)
+        # 每只怪数它 radius 邻域内的怪数（k 只最密的怪之一作落点候选），
+        # 取计数最高的那只，站在它旁边等于站进怪堆中心。
+        best, best_cnt = None, -1
+        for (mx, my) in mons:
+            cnt = 0
+            for (ox, oy) in mons:
+                if abs(ox - mx) <= radius and abs(oy - my) <= radius:
+                    cnt += 1
+            if cnt > best_cnt:
+                best, best_cnt = (mx, my), cnt
+            if best_cnt >= k:       # 够密即可，不必扫完全部怪
+                break
+        bx, by = best
+        # 从最密怪位螺旋找最近可走格（怪可能站树上/水面，落点要在旁边能站）
+        for ring in range(0, 8):
+            for dy in range(-ring, ring + 1):
+                for dx in range(-ring, ring + 1):
+                    if max(abs(dx), abs(dy)) != ring:
+                        continue
+                    nx, ny = bx + dx, by + dy
+                    if 0 <= nx < game_map.width and 0 <= ny < game_map.height \
+                            and game_map.can_walk(nx, ny):
+                        return nx, ny
+        return self.random_walk_pos(game_map)
+
+
     def use_scroll(self, p, shape: int) -> bool:
         # 原版 EatUseItems（ObjBase.pas:23518-23574）逐 shape 对齐：
         #   1 地牢逃脱卷 → BaseObjectMove(m_sHomeMap,'','')：**随机**落点（空串

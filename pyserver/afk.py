@@ -19,6 +19,8 @@
 """
 from __future__ import annotations
 
+import math
+import random
 import time
 from collections import deque
 from dataclasses import dataclass, field
@@ -27,7 +29,8 @@ from typing import Any
 from .afk_log import AfkSessionLog
 from .autopilot import (CLEAN_INTERVAL_MS, DEFAULT_PRESET, PRESETS, STUCK_MS,
                         AutoPilot, _find_town_scroll, _template,
-                        npc_really_repairs, attack_interval_ms, normalize_preset)
+                        npc_really_repairs, attack_interval_ms, normalize_preset,
+                        route_for)
 from .util import (RED_NAME_PK_POINT, SLOT_NAMES, U_ARMRINGL, U_BUJUK,
                    U_DRESS, U_WEAPON)
 from .world import BAG_SIZE, Monster, Player, now_ms
@@ -73,11 +76,20 @@ def today() -> str:
 # 全程走既有 handler 与走/跑节拍（540/360ms），不加速不绕校验。
 SUPPLY_GOTO_TOWN = "goto_town"
 SUPPLY_SELL = "sell"
+SUPPLY_STORE = "store"       # §296 稀有货存仓库（专程进城轮，卖/买之间执行）
 SUPPLY_BUY = "buy"
 SUPPLY_GOTO_ANCHOR = "goto_anchor"
+# §296 P2-7 跨门修理（用户 2026-12-10：盟重/比奇的修理商人在子图里，要进门）
+SUPPLY_MAINT_TRAVEL = "maint_travel"   # 补给城 → 能修这件的子图
+SUPPLY_MAINT_RETURN = "maint_return"   # 子图 → 补给城（修完必须回城再买药）
 SUPPLY_CHECK_MS = 10_000        # 触发判定节流（不每 tick 重算）
 SUPPLY_ACT_MS = 600             # 卖/买动作节奏（对齐客户端操作间隔）
 SUPPLY_LEG_RETRY = 4            # 同一段门连续寻路受阻次数上限
+# §296 P1-5（用户 2026-12-10「进门就要立刻开打」）：赶路途中被怪盯上就还手，
+# 但必须有上界——否则遇到打不死的怪会把补给拖成清怪专场（历史坑：20 分钟卡死）。
+SUPPLY_DEFEND_WINDOW_MS = 15_000    # 单次还手窗口
+SUPPLY_DEFEND_COOLDOWN_MS = 5_000   # 窗口之间的赶路冷却
+SUPPLY_DEFEND_MAX_WINDOWS = 3       # 每轮补给最多开几个还手窗口
 SUPPLY_RETRY_MS = 60_000        # 一次补给失败后的重试冷却（按失败次数翻倍）
 SUPPLY_LONG_RETRY_MS = 30 * 60_000  # 连续失败达上限后的长冷却（不直接停挂）
 SUPPLY_FAIL_RESET_MS = 15 * 60_000  # 稳定升级一段时间后清零失败计数
@@ -140,6 +152,113 @@ def may_sell_book(w, p, t) -> bool:
         return False
     have = sum(1 for x in p.bag if int(x.get("index", 0)) == int(t.index))
     return have > BOOK_KEEP_PER_NAME
+
+
+# ---- 高价值装备保货（§296 用户 2026-12-10：测试1「重盔甲+4475 吓人」）----
+# 口径：商店货架上**有售**的模板（爆件只是复制品，折金不心疼）→ 照卖；
+# 货架**没有**的（稀有掉落，全服买不到）→ 优先存仓库；仓库满 → 保留不卖
+# 不丢。旧口径「专程进城非物资全卖」把祖玛武器级掉落也折成了金，用户
+# 拍板改成保货。判定用「全服任一商人 goods 出现过该 index」，进程内缓存。
+
+def goods_shelf_idx(w) -> set:
+    """全服所有商人货架上出现过的物品 index 集合（按 world 实例缓存）。"""
+    idx = getattr(w, "_goods_shelf_idx", None)
+    if idx is None:
+        idx = set()
+        for npcs in getattr(w, "npcs_by_map", {}).values():
+            for npc in npcs:
+                if not getattr(npc, "merchant", False):
+                    continue
+                try:
+                    for row in w.goods(npc):
+                        idx.add(int(row.get("index", 0)))
+                except Exception:
+                    continue
+        w._goods_shelf_idx = idx
+    return idx
+
+
+def npc_can_store(npc) -> bool:
+    """该 NPC 脚本是否真有仓库投放段（@storage）。``_npc_select`` 正是按这个
+    段置 storage_mode，口径一致。
+
+    注意口径比「仓库保管员」宽：2026-12-11 探针实测全服 14 个带 @storage 的
+    商人里包含麦家铺子/廖家店老板/悦来客栈老板这类普通店铺（它们的脚本也
+    写了 ``[@storage]``）。对离线代理无害——服务端 ``_storage_store``
+    （handlers_social.py:292-312）只校验同图 + 距离 <15，**不校验** NPC 是否
+    有该段，所以能存就是能存。
+    """
+    script = getattr(npc, "script", None)
+    if script is None:
+        return False
+    try:
+        return script.section("storage") is not None
+    except Exception:
+        return False
+
+
+def warehouse_npc_on_map(w, map_name: str, px: int | None = None,
+                         py: int | None = None):
+    """该图上带 @storage 段的商人；给了坐标就取**最近**的，没有返回 None。
+
+    探针 2026-12-11：比奇 0 有仓库保管员 (301,257) 和廖家店老板 (621,642)
+    两个，0125 只有麦家铺子——「取列表第一个」会为了存货横穿半张图。
+    """
+    best, best_d = None, 1 << 30
+    for npc in w.npcs_by_map.get(map_name, ()):
+        if not getattr(npc, "merchant", False) or not npc_can_store(npc):
+            continue
+        if px is None or py is None:
+            return npc
+        d = max(abs(px - npc.x), abs(py - npc.y))
+        if d < best_d:
+            best, best_d = npc, d
+    return best
+
+
+EQUIP_STD_MODES = frozenset({5, 6, 10, 11, 15, 19, 20, 21, 22, 23, 24, 26})
+# 5/6=武器 10/11/15=防具(衣/盔) 19~24/26=首饰(戒指/项链/手镯/手套)。
+# 保货只针对「装备」：肉(40)/挖矿产物(42)/矿石(43)/药(0/31)/书(4)/卷(3/25)
+# 都是可卖杂物或补给物资，走各自的卖货链路，不进稀有存仓库判定。
+
+
+def is_equip_tpl(t) -> bool:
+    return t is not None and t.stdMode in EQUIP_STD_MODES
+
+
+def is_rare_equip(w, t) -> bool:
+    """稀有装备 = 是装备、且全服任一商店货架都不卖它（爆出的买不到的货）。
+    这类不折金卖，优先存仓库（用户 2026-12-10 测试1「重盔甲吓人」拍板）。
+    蝎子尾巴等 stdMode 42 不是装备，恒返回 False（照卖）。"""
+    return is_equip_tpl(t) and int(t.index) not in goods_shelf_idx(w)
+
+
+def hunting_landing(w, gm) -> tuple[int, int]:
+    """猎场落点：怪堆中心 + 避开门格邻域（复用 _safe_anchor 的判据：贴门
+    会被 A* 穿门弹图，实测图3↔0155 双向门 90% 时间在横跳）。"""
+    x, y = w.monster_dense_pos(gm)
+    gates = getattr(w, "gates_by_src", {}).get(gm.name, ())
+    if not gates:
+        return x, y
+    cells = [(g.src_x, g.src_y) for g in gates]
+
+    def gate_dist(ax, ay):
+        return min(max(abs(ax - gx), abs(ay - gy)) for gx, gy in cells)
+
+    if gate_dist(x, y) >= 3:
+        return x, y
+    for ring in range(2, 8):
+        for dy in range(-ring, ring + 1):
+            for dx in range(-ring, ring + 1):
+                if max(abs(dx), abs(dy)) != ring:
+                    continue
+                nx, ny = x + dx, y + dy
+                if (0 <= nx < gm.width and 0 <= ny < gm.height
+                        and gm.can_walk(nx, ny) and gate_dist(nx, ny) >= 3):
+                    return nx, ny
+    return x, y
+
+
 # 卖货时只找这么近的商人：1000×800 大图上某些杂物只有几十格外的 NPC 收，
 # 为几十金币跑 200 格纯属浪费挂机时间（实测补给占时 74%）。太远就不卖，
 # 满包靠 bagFullStop=0 继续打怪不拾取，经验照赚。
@@ -157,6 +276,28 @@ SUPPLY_TOWN_MAX_DIST = 1200
 # 祖玛系列（D505/D5063）到比奇省要跨 11 段门，单程 10+ 分钟，往返把整段
 # 挂机时间吃光——实测 D505 补给占时 91%、每杀净亏 95 金币（2026-11-24）。
 SUPPLY_MAX_ROUTE_LEGS = 6
+# ---- 追击震荡治理（§296 叶奈法 D011 stall_grace 复盘）----
+# 症状：3 分钟零进展触发熔断，但采样显示人在 15 格范围内来回震荡，远追
+# 目标在骷髅/蝙蝠/蝎子间来回切换，距离 37~46 永远缩不到视野内——旧实现
+# 每拍都取「最近远怪」，怪一晃动就换人拔河，永远走不到。
+CHASE_STALL_MS = 120_000        # 粘追目标 2 分钟没实质逼近 → 判无望
+CHASE_PROGRESS_CELLS = 10       # 「实质逼近」线：2 分钟至少要拉近 10 格
+CHASE_BAN_MS = 10 * 60_000      # 无望目标拉黑时长（比寻路失败拉黑狠）
+CHASE_FAIL_ROAM = 3             # 连续 3 次无望 → 换区漫游（别留在原地拔河）
+CHASE_FAIL_WINDOW_MS = 10 * 60_000  # 失败计数的滚动窗口
+CHASE_GAP_MS = 5_000            # 远追中断超过这么久 → 旧观察窗作废重选
+ROAM_MS = 150_000               # 漫游单程时长（到点/到达即结束）
+ROAM_DIST_MIN, ROAM_DIST_MAX = 45, 70  # 漫游距离（跳出震荡圈又不至于换图）
+ROAM_END_DIST = 6               # 距漫游点 ≤6 格即算换区完成（不必踩点）
+# 仓库容量（与 handlers_social._storage_store 的原版上限一致，:24720）
+STORAGE_CAP = 39
+# 跨门修理预算（§296 P2-7 用户 2026-12-10：盟重省修理商人在子图，要进门）：
+# 从补给城出发最多走这么多个门段去找「能修这件」的商人（盟重3→0151铁匠
+# 铺/0154首饰店都只有 1 段门）。再远就当「本图没有」跳过，别把修理变成远征。
+SUPPLY_MAINT_MAX_LEGS = 2
+# 稀有货存仓库后背包仍然紧张时的补给冷却（防「背包将满→进城→存不下→
+# 回来→又满」每 10s 一轮的死循环）
+SUPPLY_STORE_RETRY_MS = 10 * 60_000
 SUPPLY_BAG_TRIGGER = 4          # 背包剩余空位 ≤4 触发补给
 SUPPLY_POTION_MIN_LEVEL = 10    # 药尽触发门槛
 SUPPLY_POTIONS_PER_30MIN = 6    # 按剩余修炼时长粗估的买药量（每 30 分钟）
@@ -198,9 +339,11 @@ SUPPLY_JUNK_MAX_PRICE = 100
 #   战士：红=主消耗品留 20（背包 46 的近半，靠红吃饭）；蓝不耗 → 0（全清），
 #         但会了半月(25)/烈火(26) 后挥刀耗蓝 → 保留线提到 6（见
 #         player_potion_keep，用户 2026-12-08）。
-#   法师：蓝=输出命脉留 18；红=保命底牌 6（多一个都占格）。
+#   法师：蓝=输出命脉留 36（2026-12-10 叶奈法复盘：18 瓶≈12~20 分钟一趟城，
+#         单趟含走路 4~7 分钟，补给占时过高；36 瓶=6 个大包只占 6 格，
+#         续航翻倍）；红=保命底牌 6（多一个都占格）。
 #   道士：治愈术续航，红蓝各留 10 对半。
-POTION_KEEP = {0: (20, 0), 1: (6, 18), 2: (10, 10)}   # job → (红, 蓝)
+POTION_KEEP = {0: (20, 0), 1: (6, 36), 2: (10, 10)}   # job → (红, 蓝)
 # 战士会半月(25)/烈火(26) 后挥刀/蓄力耗蓝（每刀 3 蓝 = Magic.csv defSpell=3，
 # 客户端预检 MP≥3 与之一致），蓝药不再全清、保留 6 瓶（用户 2026-12-08）。
 WARRIOR_MP_SKILL_KEEP = 6
@@ -615,6 +758,8 @@ class OfflinePilot(AutoPilot):
     supply_scroll_try: int = 0    # 走向回城卷商人连续受阻计数
     supply_return_tries: int = 0  # 补给失败后「先回锚点」的连续尝试次数
     supply_defend_since: int = 0  # 赶路清挡路怪的起始时刻（>15s 放弃，防卡死）
+    supply_defend_until: int = 0  # §296 P1-5：被围殴还手窗口到点时刻
+    supply_defend_windows: int = 0  # §296 P1-5：本轮补给已开过的还手窗口数
     supply_route: list = field(default_factory=list)   # 剩余门段 [(src,gx,gy,dst)]
     supply_unsellable: set = field(default_factory=set) # 无商人收购的 makeIndex
     junk_dropped: bool = False    # 最近一轮 _on_bag_full 是否丢了垃圾（状态文案用）
@@ -632,6 +777,31 @@ class OfflinePilot(AutoPilot):
     anchor_map: str = ""          # 挂机锚点（补给出发前记忆）
     anchor_x: int = 0
     anchor_y: int = 0
+    # ---- 猎场忠诚（§296 用户 2026-12-10：燕赤霞挂到盟重省复盘）----
+    # 计划开挂时所在图 = 猎场。死亡复活(home)/休整重登/重启 resume 都可能
+    # 把角色留在猎场外（重启瞬间恰在补给途中的存档位就是燕赤霞中招路径），
+    # 之后锚点/补给全部漂到外图，527 次丢弃+39 次修理白试全在盟重烧。
+    # tick 帧首检查：非补给/休整状态而人在猎场外 → 直接传送回怪堆落点。
+    target_map: str = ""          # 猎场图号（promote/resume 时定）
+    relocate_try_at: int = 0      # 上次回迁尝试时刻（10s 冷却防连传）
+    # ---- 追击震荡（§296 叶奈法 stall_grace 复盘）----
+    chase_target_id: int = 0      # 正在远追（视野外）的目标怪
+    chase_since: int = 0          # 开追时刻
+    chase_start_dist: int = 0     # 开追时与它的距离
+    chase_seen_at: int = 0        # 上次进远追链路的时刻（中断太久即重选）
+    chase_fails: int = 0          # 近期连续「追击无望」次数（≥3 触发漫游）
+    chase_fails_at: int = 0       # 第 1 次失败时刻（滚动窗口起点）
+    roam_until: int = 0           # >0 = 漫游换区中（到点结束）
+    roam_x: int = 0
+    roam_y: int = 0
+    # ---- 跨门修理 / 稀有货存仓库（§296 P2-7 / P2-8）----
+    maint_dest: str = ""          # 修理目标商人所在子图（""=本图）；"travel"/
+                                  # "return" 子状态用它当门链目的地
+    maint_crossed: bool = False   # 本轮补给已跨过一次门（不重复远征）
+    supply_town_frozen: str = ""  # 本轮补给城（冻结！子图里重算会漂去别的城）
+    supply_cross_gave_up: bool = False  # soft 跨图走不通（调用方自己收尾）
+    supply_store_skipped: set = field(default_factory=set)  # 仓库满后不再尝试的 mi
+    supply_store_block_until: int = 0  # 仓满后的存货冷却（不再为存货跑路）
     # ---- 零进展恢复（下线等刷新再上线）----
     rest_until: int = 0           # >0 = 正在休整，到点重新上线（单位 ms）
     rest_name: str = ""           # 休整中的角色名（真人登录时要结算）
@@ -935,8 +1105,10 @@ class OfflinePilot(AutoPilot):
                 continue
             if is_dual_potion(t):
                 continue          # 太阳水/强效太阳水：应急双回药，永不丢
-            if t.stdMode in (3, 25, 40, 4, 41) or t.price > SUPPLY_JUNK_MAX_PRICE:
-                continue          # 卷轴/符/肉/技能书是物资；高价货不丢
+            if is_rare_equip(w, t):
+                continue          # §296 P2-8：货架买不到的装备只存仓/保留，绝不丢
+            if t.stdMode in (3, 25, 40, 4, 41, PACK_STD_MODE) or t.price > SUPPLY_JUNK_MAX_PRICE:
+                continue          # 卷轴/符/肉/技能书/药包是物资；高价货不丢
             if t.stdMode == 0 and mi not in excess:
                 continue          # 药水只丢超出三职业保留线的过剩部分
             self.last_clean_at = now
@@ -985,18 +1157,24 @@ class OfflinePilot(AutoPilot):
             mgr.handle_death(p, self)
             return
         cfg = self.adjust_cfg(PRESETS[self.preset])
+        # 猎场忠诚（§296）：不在补给/休整流程而人漂到了计划图外（死亡复活
+        # 回 home、重启 resume 按存档位拉起等路径都会造成），直接传送回猎场
+        # 怪堆落点。燕赤霞 2026-12-10 复盘：重启瞬间人在盟重存档 → 整轮挂机
+        # 的锚点/补给/修理全部漂到盟重，527 次丢弃+39 次修理白试。
+        if not self.supply_state and self._relocate_off_hunting_ground(srv, w, p, now):
+            return
         if self.supply_state:
             self._supply_tick_frame(srv, w, p, cfg, now)
             return
         # 补给赶路期间不做零进展熔断（卖/买/赶路本来就没经验），
         # 由状态超时与失败熔断兜底。
-        if self._tick_progress(p, now):
+        if self._tick_progress(p, now, w):
             return
         if self._supply_check_trigger(srv, w, p, now):
             return
         AutoPilot._tick_combat(self, srv, w, p, cfg, now)
 
-    def _tick_progress(self, p, now: int) -> bool:
+    def _tick_progress(self, p, now: int, w=None) -> bool:
         """离线版零进展处理：赶路宽限 → 下线等刷新 → 才熔断停机。
 
         线上 16/102 轮「长时间没有获得经验」停机里，只有 5 轮末段真在
@@ -1031,11 +1209,23 @@ class OfflinePilot(AutoPilot):
             if moving and self.travel_grace < grace_max:
                 self.travel_grace += 1
                 self.last_progress_at = now
+                # §296 P1-3：宽限事件必须能回答「在追谁、追了多远、这段
+                # 时间到底杀没杀到东西」——2026-12-10 叶奈法复盘时只有
+                # status/map，光看日志分不清是「真在长途奔袭」还是
+                # 「在 15 格圈里来回拔河」。
+                tid = self.target_id or self.chase_target_id
+                tgt = w.actor(tid) if (w is not None and tid > 0) else None
                 self.manager._log_event(
                     self, p, "stall_grace", stage="travel",
                     count=self.travel_grace, limit=grace_max,
                     status=self.status, map=p.map.name if p.map else "",
-                    remaining=self.remaining)
+                    remaining=self.remaining,
+                    target=getattr(tgt, "name", ""),
+                    targetId=int(tid or 0),
+                    targetDist=(p.distance_to(tgt) if tgt is not None else -1),
+                    chaseFails=self.chase_fails,
+                    roam=bool(self.roam_until),
+                    dKills=max(0, self.kills - self.log_kills))
                 self.set_status(f"长途赶路 · 熔断顺延 "
                                 f"{self.travel_grace}/{grace_max}", now, force=True)
                 return False
@@ -1045,6 +1235,207 @@ class OfflinePilot(AutoPilot):
                 return True
         self.manager.disable(p, "长时间没有获得经验，托管已停止")
         return True
+
+    # ---- 猎场忠诚（§296）-------------------------------------------------
+
+    def _relocate_off_hunting_ground(self, srv, w, p, now: int) -> bool:
+        """人在计划猎场外 → 传送回去（返回 True = 本 tick 已占用）。
+
+        只在**非补给状态**下跑：补给途中漂图是状态机自己的事（goto 门链），
+        别抢它的方向盘。触发路径实测（燕赤霞 2026-12-10）：重启 resume 按
+        存档位拉起，存档瞬间人在盟重买药 → target_map 若也丢了就永远漂着；
+        所以 target_map 为空时按「当前图」补记一次（人在哪就把哪当猎场，
+        至少后续死亡复活有锚可回）。传送复用 ``_do_enter`` 同款
+        ``change_map``+怪堆落点原语，与 remote_start 一致。
+        """
+        if p.map is None:
+            return False
+        if not self.target_map:
+            self.target_map = p.map.name
+            return False
+        if p.map.name == self.target_map:
+            return False
+        if now - self.relocate_try_at < 10_000:
+            return False        # 上一拍刚试过，等传送生效
+        self.relocate_try_at = now
+        if p.hp < max(1, p.max_hp) * 0.5:
+            # 血量不足半（死亡复活点 HP=max_hp//10，实测 handle_death）：
+            # 传送进怪堆等于送死。原地喝药回血，或等补给触发链处理——
+            # _supply_begin 的锚点口径已优先猎场，进城补完自然会回怪堆。
+            return False
+        gm = w.get_or_load_map(self.target_map)
+        if gm is None:
+            # 猎场图加载不出来（图号被内容策略过滤等）：放弃忠诚，别再空转
+            self.target_map = p.map.name
+            return False
+        x, y = w.monster_dense_pos(gm)
+        w.change_map(p, gm.name, x, y)
+        self.path.clear()
+        self.path_key = ()
+        self.plan = None
+        self.target_id = self.loot_id = 0
+        self.unreachable.clear()
+        self.chase_target_id = self.chase_since = self.chase_start_dist = 0
+        self.last_progress_at = now     # 传送本身算进展，防立刻被熔断
+        self.anchor_map, self.anchor_x, self.anchor_y = gm.name, x, y
+        self.manager._log_event(self, p, "relocate", to=self.target_map,
+                                at=[x, y], reason="不在猎场")
+        title = w.map_titles.get(gm.name, gm.name)
+        self.set_status(f"返回猎场「{title}」", now, force=True)
+        return True
+
+    # ---- 追击震荡治理（§296 P1-3 叶奈法 D011 stall_grace 复盘）----------
+
+    def _fight(self, srv, w, p, cfg, now: int) -> None:
+        """离线版战斗入口：漫游换区期间由本类接管，其余原样走父类。
+
+        ⚠️ 必须显式写 ``AutoPilot._fight``：OfflinePilot 是 slots dataclass
+        子类，Python 3.10~3.12 不修正零参数 super() 的 ``__class__`` cell。
+        """
+        if self.acted:
+            return
+        if self._roam_tick(srv, w, p, cfg, now):
+            return
+        AutoPilot._fight(self, srv, w, p, cfg, now)
+
+    def _roam_tick(self, srv, w, p, cfg, now: int) -> bool:
+        """漫游换区中 → 走向漫游点；返回 True = 本 tick 已占用。
+
+        漫游的语义是「离开这片拔河区」，不是「去打怪」：
+        * 视野内一出现可打怪就立刻收工，交给父类正常战斗（不会为了赶路
+          路过怪堆而不打）；
+        * 走到 ROAM_END_DIST 以内 / 超时 / 走不到（寻路放弃）即结束本段。
+
+        为什么不用「伪目标怪」实现：父类 ``_fight`` 拿到远追目标后会按职业
+        分支，法师/道士在 8 格内会**对着伪目标施法**（targetId 查无实体被
+        服务端丢弃），白耗一拍动作锁；战士会对着空地出刀。所以漫游必须在
+        ``_fight`` 入口拦下，自己走。
+        """
+        if not self.roam_until:
+            return False
+        if now >= self.roam_until or p.map is None:
+            self.roam_until = 0
+            return False
+        if self._choose_target(w, p, cfg, route_for(p.level), now) is not None:
+            self.roam_until = 0        # 有得打了：停止换区
+            return False
+        d = max(abs(p.x - self.roam_x), abs(p.y - self.roam_y))
+        if d <= ROAM_END_DIST:
+            self.roam_until = 0        # 到点了：换区完成
+            return False
+        if not self._step_to(srv, w, p, self.roam_x, self.roam_y,
+                             ("roam", 0), "换区漫游", now):
+            self.roam_until = 0        # 走不到（被拉黑/墙）：放弃这段漫游
+        return True
+
+    def _nearest_monster(self, w, p, cfg, now: int, route=None):
+        """离线版远追：粘住同一目标，追击「逼近失效」即拉黑换区。
+
+        父类每拍都取全图最近可打怪——D011 实测（2026-12-10 叶奈法）在
+        骷髅战士/山洞蝙蝠/蝎子三个 37~46 格目标间来回切换，怪一走动
+        就换人拔河，15 格圈里震荡 8 分钟零进展。这里：
+
+        * 已有粘追目标且仍是活怪 → 不换人（哪怕别人更近）；
+        * 追 CHASE_STALL_MS 没拉近 CHASE_PROGRESS_CELLS 格 → 判无望，
+          该怪拉黑 CHASE_BAN_MS（比寻路失败的拉黑狠，防止它晃回来再勾）；
+        * 连续 CHASE_FAIL_ROAM 次无望 → 就地漫游换区（见 ``_roam_tick``），
+          别在同一片荒区死磕。
+
+        视野内选怪链路（_choose_target）不受影响：本方法只在视野无怪时
+        被调用。
+        """
+        if now - self.chase_seen_at > CHASE_GAP_MS:
+            # 距上次远追已隔了一段时间（视野内开打 / 补给 / 传送）：旧的
+            # 观察窗早过期，直接沿用会把「刚换的目标」误判成无望并拉黑。
+            self.chase_target_id = 0
+        self.chase_seen_at = now
+        # 粘追：保留目标只要还是活野怪（未被拉黑/没死/同图）就不换人。
+        # 完整过滤（dc/血牛/名字）交给父类兜底重扫，代价是可能多追一只
+        # 暂时打不动的怪——由逼近失效拉黑收尾，有上界。
+        keep = (w.actor(self.chase_target_id)
+                if self.chase_target_id > 0 else None)
+        keep_ok = (isinstance(keep, Monster) and keep.alive
+                   and keep.master_id < 0 and keep.map is p.map
+                   and keep.template is not None
+                   and self.unreachable.get(keep.id, 0) <= now)
+        if keep_ok:
+            far = keep
+        else:
+            self.chase_target_id = 0
+            far = AutoPilot._nearest_monster(self, w, p, cfg, now, route)
+        if far is None:
+            self.chase_target_id = 0
+            return None
+        if far.id != self.chase_target_id:
+            self.chase_target_id = far.id
+            self.chase_since = now
+            self.chase_start_dist = p.distance_to(far)
+            return far
+        d = p.distance_to(far)
+        if now - self.chase_since < CHASE_STALL_MS:
+            return far
+        if d <= self.chase_start_dist - CHASE_PROGRESS_CELLS:
+            # 实质拉近了：重置观察窗（长距离追击合法）
+            self.chase_since = now
+            self.chase_start_dist = d
+            return far
+        # 无望：拉黑这只怪，累计失败次数决定要不要换区
+        self.unreachable[far.id] = now + CHASE_BAN_MS
+        if not self.chase_fails_at or now - self.chase_fails_at > CHASE_FAIL_WINDOW_MS:
+            self.chase_fails, self.chase_fails_at = 0, now
+        self.chase_fails += 1
+        self.chase_target_id = 0
+        self.manager._log_event(
+            self, p, "chase_ban", monster=far.name, mid=far.id,
+            at=[far.x, far.y], dist=d, fails=self.chase_fails,
+            map=p.map.name if p.map else "", remaining=self.remaining)
+        if self.chase_fails >= CHASE_FAIL_ROAM and self._begin_roam(w, p, now):
+            self.chase_fails = 0
+        return None
+
+    def _begin_roam(self, w, p, now: int) -> bool:
+        """就近换区：在当前点 45~70 格环带随机挑一个可走点走过去。
+
+        挑「离怪堆近」的点没有意义（震荡区的怪刚被成批拉黑），目的就是
+        **离开这片拔河区**。24 次极角采样，落点要求可走（±3 格螺旋找
+        最近可走位，怪堆/水域边缘采样常踩墙）。全部失败返回 False，
+        下一拍由零进展链路兜底（宽限→休整）。
+        """
+        gm = p.map
+        if gm is None:
+            return False
+        for _ in range(24):
+            ang = random.random() * math.tau
+            ux, uy = math.cos(ang), math.sin(ang)
+            # 按**切比雪夫**距离定标（游戏里的格距口径）：欧氏采样在 45° 方向
+            # 只有 45/√2≈32 格，达不到「换区」的意图。
+            scale = max(abs(ux), abs(uy)) or 1.0
+            dist = ROAM_DIST_MIN + random.random() * (ROAM_DIST_MAX - ROAM_DIST_MIN)
+            tx = int(p.x + ux / scale * dist)
+            ty = int(p.y + uy / scale * dist)
+            if not (0 <= tx < gm.width and 0 <= ty < gm.height):
+                continue
+            for ring in range(4):
+                hit = False
+                for dy in range(-ring, ring + 1):
+                    for dx in range(-ring, ring + 1):
+                        if max(abs(dx), abs(dy)) != ring:
+                            continue
+                        nx, ny = tx + dx, ty + dy
+                        if 0 <= nx < gm.width and 0 <= ny < gm.height \
+                                and gm.can_walk(nx, ny):
+                            self.roam_x, self.roam_y = nx, ny
+                            hit = True
+                            break
+                    if hit:
+                        break
+                if hit:
+                    self.roam_until = now + ROAM_MS
+                    self.manager._log_event(
+                        self, p, "roam", to=[self.roam_x, self.roam_y],
+                        map=gm.name, remaining=self.remaining)
+                    return True
+        return False
 
     # ---- 补给触发 -------------------------------------------------------
 
@@ -1254,9 +1645,27 @@ class OfflinePilot(AutoPilot):
         self.supply_route = []
         self.supply_leg_try = 0
         self.supply_defend_since = 0
+        self.supply_defend_until = 0
+        self.supply_defend_windows = 0
+        # §296 P2-7：补给城**开局冻结**。子图（0151/0154/0105…）零药商，
+        # 在里面重算 `_supply_town_map` 会回落到 home_map/config，把人从
+        # 盟重子图拉去比奇（0151→0 要 3 段门）。
+        self.supply_town_frozen = self._supply_town_map(srv, w, p)
+        self.maint_dest = ""
+        self.maint_crossed = False
+        self.supply_cross_gave_up = False
         # 卖不掉的物品（太远/没人收）在同图跨补给周期保留黑名单，别每轮重试；
         # 换图后商人变了才清空。
-        new_map = p.map.name if p.map else ""
+        # 锚点口径（§296 叶奈法/燕赤霞复盘）：优先回**猎场**（target_map）的
+        # 怪堆落点，而不是出发地——出发地若已是漂图后的外图（燕赤霞：紧急
+        # 喝卷进盟重后锚点全记盟重，整轮在补给城打怪+527 次丢弃），回出发地
+        # 等于把漂移固化。出发地就在猎场时行为与旧版一致（记当前位置）。
+        cur_map = p.map.name if p.map else ""
+        new_map = cur_map
+        if self.target_map and cur_map != self.target_map:
+            gm = w.get_or_load_map(self.target_map)
+            if gm is not None:
+                new_map = self.target_map
         if new_map != getattr(self, "anchor_map", ""):
             self.supply_unsellable.clear()
         self.supply_npc_id = 0
@@ -1267,7 +1676,14 @@ class OfflinePilot(AutoPilot):
         self.supply_amulet_try = 0
         self.supply_scroll_try = 0
         self.anchor_map = new_map
-        self.anchor_x, self.anchor_y = self._safe_anchor(w, p, p.x, p.y)
+        if new_map == self.target_map and cur_map != new_map:
+            # 锚点设在猎场怪堆旁（人此刻不在猎场，只能预置落点；
+            # _supply_tick 的 GOTO_ANCHOR 按图号放行、到图后再走近坐标）
+            gm = w.get_or_load_map(new_map)
+            self.anchor_x, self.anchor_y = (hunting_landing(w, gm)
+                                            if gm is not None else (p.x, p.y))
+        else:
+            self.anchor_x, self.anchor_y = self._safe_anchor(w, p, p.x, p.y)
         self.log_supplies += 1
         self.manager._log_event(self, p, "supply_begin", why=why,
                                 seq=self.log_supplies,
@@ -1308,17 +1724,24 @@ class OfflinePilot(AutoPilot):
         # 赶路被围：仅在跨图赶路（goto_town/goto_anchor）时清挡路怪。
         # 绝不能在 sell/buy 阶段用——那是城内找商人，若寻路一时受阻，
         # _defend_blocker 会盯住一只打不死的怪每 tick return，实测卡死 20 分钟。
-        if (self.supply_state in (SUPPLY_GOTO_TOWN, SUPPLY_GOTO_ANCHOR)
-                and self.supply_leg_try > 0
-                and (not self.supply_defend_since
+        if self.supply_state in (SUPPLY_GOTO_TOWN, SUPPLY_GOTO_ANCHOR,
+                                 SUPPLY_MAINT_TRAVEL, SUPPLY_MAINT_RETURN):
+            if self.supply_leg_try > 0:
+                if ((not self.supply_defend_since
                      or now - self.supply_defend_since < 15_000)
-                and self._defend_blocker(srv, w, p, now)):
-            if not self.supply_defend_since:
-                self.supply_defend_since = now
-            return
+                        and self._defend_blocker(srv, w, p, now)):
+                    if not self.supply_defend_since:
+                        self.supply_defend_since = now
+                    return
+            elif self._defend_under_attack(srv, w, p, now):
+                # §296 P1-5（用户 2026-12-10「进门就要立刻开打」）：进图落点
+                # 已改怪堆中心，回锚点/进城的路上必然迎面撞上怪。旧口径只在
+                # 「寻路已经失败」时才还手，等于先站着挨打直到 A* 算不出路。
+                # 现在被怪盯上（挨打）就清，但窗口有上界，见该方法。
+                return
         if self.supply_leg_try == 0:
             self.supply_defend_since = 0     # 寻路恢复：重置清怪窗口
-        town = self._supply_town_map(srv, w, p)
+        town = self.supply_town_frozen or self._supply_town_map(srv, w, p)
         if self.supply_state == SUPPLY_GOTO_TOWN:
             if self._supply_try_town_scroll(srv, w, p, now, town):
                 return
@@ -1346,8 +1769,89 @@ class OfflinePilot(AutoPilot):
                     if self.supply_leg_try >= SUPPLY_LEG_RETRY:
                         self._supply_fail(srv, w, p, now,
                                           f"锚点 ({self.anchor_x},{self.anchor_y}) 无法返回")
+        elif self.supply_state == SUPPLY_MAINT_TRAVEL:
+            # §296 P2-7：去子图修这件。走不通不判整轮失败（soft），直接放弃
+            # 跨门、原地回补给城买药。
+            if self._supply_cross_map(srv, w, p, now, self.maint_dest,
+                                      soft=True):
+                # 子图落点紧贴回程门 1 格（0151 落点 (6,22) / 门 (6,23)），
+                # 先挪开门格邻域再找商人，否则 A* 可能穿门弹回补给城。
+                sx, sy = self._safe_anchor(w, p, p.x, p.y)
+                if (sx, sy) != (p.x, p.y) and self._step_to(
+                        srv, w, p, sx, sy, ("maint_settle", 0),
+                        "补给 · 离开门格", now):
+                    return
+                self.supply_state = SUPPLY_SELL
+                self.supply_since = now
+                self.supply_leg_try = 0
+                self.set_status("补给 · 已进子图，修理装备", now, force=True)
+            elif self.supply_cross_gave_up:
+                self._abandon_cross_repair(srv, w, p, now, "跨门走不通")
+        elif self.supply_state == SUPPLY_MAINT_RETURN:
+            # 修完必须回**冻结的**补给城再买药：子图零货源，在里面 BUY 会
+            # 静默零采购（探针实测 0151/0154/0105 散药/药包/回城卷全为 0）。
+            if self._supply_cross_map(srv, w, p, now, town, soft=True):
+                self.supply_state = SUPPLY_BUY
+                self.supply_since = now
+                self.supply_npc_id = 0
+                self.supply_leg_try = 0
+                self.set_status("补给 · 已回补给城，采购药水", now, force=True)
+            elif self.supply_cross_gave_up:
+                self._supply_fail(srv, w, p, now, "跨门修理后回不了补给城")
 
-    def _defend_blocker(self, srv, w, p, now: int) -> bool:
+    def _abandon_cross_repair(self, srv, w, p, now: int, why: str) -> None:
+        """跨门修理走不通：放弃本轮跨门，回补给城继续买药。
+
+        不记 ``supply_fails``（否则修不成一件装备就能把整轮挂机停掉），
+        改用 ``gear_retry_until`` 长冷却，避免每轮补给都重跑一次门链。
+        """
+        self.maint_dest = ""
+        self.maint_crossed = True
+        self.gear_retry_until = now + SUPPLY_LONG_RETRY_MS
+        self.supply_state = SUPPLY_MAINT_RETURN
+        self.supply_since = now
+        self.supply_route = []
+        self.supply_leg_try = 0
+        self.manager._log_event(self, p, "cross_repair_giveup", why=why,
+                                map=p.map.name if p.map else "",
+                                remaining=self.remaining)
+        self.set_status(f"补给 · 跨门修理放弃（{why}），回城买药", now, force=True)
+
+    def _defend_under_attack(self, srv, w, p, now: int) -> bool:
+        """赶路途中**被怪盯上**（挨打）就还手清掉，返回 True = 本 tick 已占用。
+
+        §296 P1-5（用户 2026-12-10）：进图落点改怪堆中心后，回锚点/进城的
+        路上必然撞怪。旧口径要等「寻路失败」才出手，等于先站着挨打。这里
+        放宽成「被攻击即清」，但保留三条上界，防止把补给拖成清怪专场：
+
+        * 只在 ``supply_leg_try == 0``（路还走得通）时启用——寻路已失败时
+          仍走原来的 ``_defend_blocker`` 15 秒窗口；
+        * 单次还手窗口 ``SUPPLY_DEFEND_WINDOW_MS``，到点强制赶路；
+        * 每轮补给最多 ``SUPPLY_DEFEND_MAX_WINDOWS`` 个窗口，窗口之间留
+          ``SUPPLY_DEFEND_COOLDOWN_MS`` 冷却——遇到打不死的怪也不会无限清。
+        """
+        if p.map is None:
+            return False
+        if now >= self.supply_defend_until:
+            if self.supply_defend_windows >= SUPPLY_DEFEND_MAX_WINDOWS:
+                return False
+            if self.supply_defend_until and now - self.supply_defend_until < SUPPLY_DEFEND_COOLDOWN_MS:
+                return False
+            if not any(isinstance(a, Monster) and a.alive and a.master_id < 0
+                       and a.target_id == p.id
+                       for a in w.nearby(p.map, p.x, p.y, 3)):
+                return False        # 没被盯上：不打断赶路
+            self.supply_defend_until = now + SUPPLY_DEFEND_WINDOW_MS
+            self.supply_defend_windows += 1
+            self.manager._log_event(
+                self, p, "supply_defend", state=self.supply_state,
+                window=self.supply_defend_windows,
+                map=p.map.name, hp=p.hp, maxHp=p.max_hp,
+                remaining=self.remaining)
+        return self._defend_blocker(srv, w, p, now, only_attackers=True)
+
+    def _defend_blocker(self, srv, w, p, now: int,
+                        only_attackers: bool = False) -> bool:
         """补给赶路被怪贴身堵住时先清掉一只，返回 True = 本 tick 已占用。
 
         背景：补给状态不主动打怪，玩家站着不动会被怪围成一圈——A* 的八个
@@ -1355,6 +1859,9 @@ class OfflinePilot(AutoPilot):
         ``_step_to`` 立刻返回 False，四拍就计一次「门无法抵达」，两次补给
         失败直接停机（模拟里 20~30 分钟必现）。这里只在「寻路已经失败过」
         时出手，不把赶路变成清怪，节奏仍然快。
+
+        ``only_attackers=True``（§296 P1-5）：只清**已经锁定我**的怪，不
+        因为路过怪堆就停下来打——那是战斗循环的活，不是补给赶路的活。
         """
         if p.map is None:
             return False
@@ -1366,7 +1873,9 @@ class OfflinePilot(AutoPilot):
             if not isinstance(a, Monster) or not a.alive or a.master_id >= 0:
                 continue
             d = p.distance_to(a)
-            if (d <= max_pick or a.target_id == p.id) and d < best_d:
+            hit = (a.target_id == p.id if only_attackers
+                   else (d <= max_pick or a.target_id == p.id))
+            if hit and d < best_d:
                 blocker, best_d = a, d
         if blocker is None:
             return False
@@ -1384,11 +1893,22 @@ class OfflinePilot(AutoPilot):
         return False
 
     # ---- 跨图导航 -------------------------------------------------------
-    def _supply_cross_map(self, srv, w, p, now: int, dest_map: str) -> bool:
+    def _supply_cross_map(self, srv, w, p, now: int, dest_map: str,
+                          soft: bool = False) -> bool:
         """沿门链路逐段走到 dest_map。返回 True = 已在目标图；
-        False = 仍在途中（致命失败已在内部熔断/计失败）。"""
+        False = 仍在途中（致命失败已在内部熔断/计失败）。
+
+        ``soft=True``（§296 P2-7 跨门修理专用）：走不通时**不**把整轮补给
+        判失败（``_supply_fail`` 会累计 ``supply_fails``、达上限直接停挂），
+        只返回 False 并置 ``supply_cross_gave_up=True``，由调用方把该件记进
+        ``supply_repaired`` 后继续买药。
+        """
+        self.supply_cross_gave_up = False
         if p.map is None:
-            self._supply_fail(srv, w, p, now, "角色无地图状态")
+            if not soft:
+                self._supply_fail(srv, w, p, now, "角色无地图状态")
+            else:
+                self.supply_cross_gave_up = True
             return False
         if p.map.name == dest_map:
             self.supply_route = []
@@ -1397,8 +1917,11 @@ class OfflinePilot(AutoPilot):
         if not self.supply_route:
             route = supply_gate_route(w.gates_by_src, p.map.name, dest_map)
             if route is None:
-                self._supply_fail(srv, w, p, now,
-                                  f"{p.map.name} → {dest_map} 无门链路")
+                if not soft:
+                    self._supply_fail(srv, w, p, now,
+                                      f"{p.map.name} → {dest_map} 无门链路")
+                else:
+                    self.supply_cross_gave_up = True
                 return False
             self.supply_route = route
             self.supply_leg_try = 0
@@ -1430,9 +1953,101 @@ class OfflinePilot(AutoPilot):
             self.supply_leg_try += 1
             self.unreachable.pop(id(leg), None)
             if self.supply_leg_try >= SUPPLY_LEG_RETRY:
-                self._supply_fail(srv, w, p, now,
-                                  f"补给门 {leg[0]}({gx},{gy}) 无法抵达")
+                if not soft:
+                    self._supply_fail(srv, w, p, now,
+                                      f"补给门 {leg[0]}({gx},{gy}) 无法抵达")
+                else:
+                    self.supply_cross_gave_up = True
+                return False
         return False
+
+    # ---- 跨门修理（§296 P2-7）------------------------------------------
+
+    def _repair_submap_for(self, srv, w, p, it, tpl) -> str:
+        """本图没人能修这件时，在 SUPPLY_MAINT_MAX_LEGS 段门内找能修它的子图。
+
+        用户 2026-12-10 指正「盟重省的修理商人在子图里，要进门」；取证
+        （2026-12-11）确认：
+        * 盟重 3 本图靠**宽松回退**（``srv._repair_allowed`` + 空 item_types）
+          的悦来客栈老板其实什么都能修，线上已实测修成；
+        * 真正必须跨门的是**比奇 0 的首饰**（19~26）：本图 5 家严格修理商
+          都不经营首饰，宽松回退又因为「本图有严格商人」而不生效 →
+          只能进 0105/0141 杂货店（各 1 段门）。
+        * 燕赤霞 39 次「本图无商人能修这件」其实是**距离预算 40 格**不够
+          （``_supply_npc_max_dist``），不是本图没有——那一类由猎场忠诚
+          （锚点回猎场 → 补给必进城 → 预算 1200）解决，不该触发跨门。
+
+        只认**严格**修理商（``npc_really_repairs``）：宽松回退会让任何
+        ``item_types`` 为空的店铺都「能修」，跨门判定就永远不触发。
+        """
+        if p.map is None or self.maint_crossed or tpl is None:
+            return ""
+        src = p.map.name
+        gates_by_src = getattr(w, "gates_by_src", {})
+        npcs_by_map = getattr(w, "npcs_by_map", {})
+        # 候选：门图里 dst 出现的图，按段数升序（少的优先）
+        seen, best = {src}, ""
+        frontier = [src]
+        for _depth in range(SUPPLY_MAINT_MAX_LEGS):
+            nxt = []
+            for m in frontier:
+                for g in gates_by_src.get(m, ()):
+                    dst = g.dst_map
+                    if dst in seen:
+                        continue
+                    seen.add(dst)
+                    nxt.append(dst)
+            frontier = nxt
+            for cand in nxt:
+                route = supply_gate_route(gates_by_src, src, cand)
+                if route is None or len(route) > SUPPLY_MAINT_MAX_LEGS:
+                    continue
+                for npc in npcs_by_map.get(cand, ()):
+                    if not getattr(npc, "merchant", False):
+                        continue
+                    if not self._npc_really_repairs(npc):
+                        continue
+                    try:
+                        if srv._repair_price(npc, tpl, it, "repair") < 0:
+                            continue      # 这家店不经营这类货
+                    except AttributeError:
+                        pass
+                    return cand       # 段数已按层升序：先命中即最短
+        return best
+
+    def _try_cross_repair(self, srv, w, p, it, tpl, now: int) -> bool:
+        """本图没人能修这件 → 切到「跨门修理」。返回 True = 本 tick 已占用。
+
+        前置条件（缺一不可）：
+        * ``maint_stage == ""``——身上装备的脱/穿流程没在跑（装备还穿着，
+          跨门途中不会裸装）；
+        * 本图**确实没有**能修它的商人（``_map_can_repair``），不是距离
+          预算不够；
+        * 本轮还没跨过门（``maint_crossed``），不把一次补给变成远征。
+
+        走不通时由 ``_supply_tick`` 的 soft 跨图收尾（``_abandon_cross_repair``
+        走 ``gear_retry_until`` 长冷却），不把整轮补给判失败。
+        """
+        if self.maint_stage or self.maint_crossed:
+            return False
+        if self._map_can_repair(srv, w, p, it, tpl):
+            return False        # 本图有，只是太远：不该跨门
+        dest = self._repair_submap_for(srv, w, p, it, tpl)
+        if not dest:
+            return False
+        self.maint_dest = dest
+        self.maint_crossed = True
+        self.supply_state = SUPPLY_MAINT_TRAVEL
+        self.supply_since = now
+        self.supply_route = []
+        self.supply_leg_try = 0
+        self.supply_npc_id = 0
+        self.manager._log_event(
+            self, p, "cross_repair", dest=dest,
+            item=getattr(tpl, "name", "?"), mi=int(it.get("makeIndex", 0)),
+            map=p.map.name if p.map else "", remaining=self.remaining)
+        self.set_status(f"补给 · 本图修不了，进门去 {dest} 修理", now, force=True)
+        return True
 
     def _ensure_equipment(self, srv, w, p, now: int) -> None:
         """覆盖父类：修理流程占用该槽时不要「自动补装」把它塞回背包去。
@@ -1473,6 +2088,85 @@ class OfflinePilot(AutoPilot):
         exc = pick_excess_potion(w, p, skip_mi=self.supply_unsellable)
         return exc
 
+    def _supply_store(self, srv, w, p, now: int) -> bool:
+        """§296 P2-8：把「货架买不到」的稀有装备存进仓库。True=本 tick 已占用。
+
+        用户 2026-12-10 拍板（测试1「出售重盔甲(男)+4475」吓人）：
+        * 商店货架**有售**的装备 → 照卖（爆件只是复制品，折金不心疼）；
+        * 货架**没有**的稀有掉落 → 优先**存仓库**；
+        * 仓库满（39 格，与 handlers_social.py:302 同口径）或本图没有仓库
+          → **保留**，不卖也不丢（绝不进 ``supply_unsellable``，否则满包
+          清理会把 price≤100 的那件当垃圾丢掉）。
+
+        服务端入口 ``srv._storage_store``（handlers_social.py:292-312）：只
+        校验同图 + 切比雪夫距离 <15，**不校验** NPC 有没有 @storage 段、也
+        不要求先开仓窗；存满时回「仓库已满」且物品留在背包。所以这里自己
+        判满、判距离、判成功（物品已离开背包并出现在 ``p.storage``）。
+        """
+        if p.map is None or now < self.supply_store_block_until:
+            return False
+        cands = []
+        for it in p.bag:
+            mi = int(it.get("makeIndex", 0))
+            if mi in self.supply_store_skipped:
+                continue
+            t = w.item_templates.get(int(it.get("index", 0)))
+            if is_rare_equip(w, t):
+                cands.append((mi, it, t))
+        if not cands:
+            return False            # 没有稀有货：交回卖货链路
+        npc = warehouse_npc_on_map(w, p.map.name, p.x, p.y)
+        if npc is None or npc.map is not p.map:
+            return False            # 本图没有仓库：保留，不卖不丢
+        if max(abs(p.x - npc.x), abs(p.y - npc.y)) > self._supply_npc_max_dist(p):
+            return False            # 仓库太远：不值得为存货横穿地图（补给占时优先）
+        if max(abs(p.x - npc.x), abs(p.y - npc.y)) > 12:
+            if self._step_to(srv, w, p, npc.x, npc.y, ("supply_npc", npc.id),
+                             f"补给 · 前往{npc.name}存货", now):
+                self.supply_leg_try = 0
+            else:
+                self.supply_leg_try += 1
+                self.unreachable.pop(npc.id, None)
+                if self.supply_leg_try >= SUPPLY_LEG_RETRY:
+                    # 走不到仓库：整批标记跳过，别每轮补给都白跑一趟
+                    for mi, _it, _t in cands:
+                        self.supply_store_skipped.add(mi)
+                    self.supply_leg_try = 0
+                    self.unreachable.pop(npc.id, None)
+            return True
+        storage = getattr(p, "storage", None)
+        if storage is None:
+            return False
+        if len(storage) >= STORAGE_CAP:
+            # 仓满：保留不卖不丢；冷却期内不再为存货跑路（防「背包将满→
+            # 进城→存不下→回来→又满」每 10 秒一轮的死循环）
+            for mi, _it, _t in cands:
+                self.supply_store_skipped.add(mi)
+            self.supply_store_block_until = now + SUPPLY_STORE_RETRY_MS
+            self.manager._log_event(self, p, "store_full", storage=len(storage),
+                                    kept=len(cands), map=p.map.name,
+                                    remaining=self.remaining)
+            self.set_status("补给 · 仓库已满，稀有装备保留在背包", now, force=True)
+            return False
+        if now - self.supply_last_act_at < SUPPLY_ACT_MS:
+            return True
+        mi, it, t = cands[0]
+        before = len(storage)
+        self.supply_last_act_at = now
+        self.supply_npc_id = npc.id
+        srv._storage_store(p.session, {"type": "storageStore",
+                                       "npcId": npc.id, "makeIndex": mi})
+        after = getattr(p, "storage", ())
+        ok = (len(after) > before and p.bag_item(mi) is None
+              and any(int(x.get("makeIndex", 0)) == mi for x in after))
+        if not ok:
+            self.supply_store_skipped.add(mi)     # 本轮不再重试这件
+        self.manager._log_event(self, p, "item_store", ok=ok,
+                                item=getattr(t, "name", "?"), mi=mi,
+                                npc=getattr(npc, "name", ""),
+                                storage=len(after), bag=len(p.bag))
+        return True
+
     def _supply_sell(self, srv, w, p, now: int) -> None:
         """逐个卖掉肉（StdMode 40）与杂物；卖空转买药。
 
@@ -1499,6 +2193,10 @@ class OfflinePilot(AutoPilot):
         # 一旦开始就独占，直到 _maint_reset。
         if self.maint_stage:
             self._supply_maintain_equipped(srv, w, p, now)
+            return
+        # §296 P2-8：稀有装备先存仓库（用户 2026-12-10 测试1「重盔甲+4475」
+        # 拍板）——货架上买得到的装备照卖，买不到的掉落货存仓，仓满则保留。
+        if self._supply_store(srv, w, p, now):
             return
         # 专程进城 → 全清口径；锚点图就地 → 低价口径。
         # §225：装备低于修理线的长途轮（supply_gear_trip）等同专程进城——
@@ -1556,10 +2254,16 @@ class OfflinePilot(AutoPilot):
             mi = int(it.get("makeIndex", 0))
             if mi in self.supply_unsellable:
                 continue
+            if is_rare_equip(w, t):
+                continue          # §296 P2-8：货架买不到的装备只存仓/保留，绝不折金
             if t.stdMode == 40 or is_dig_junk(t) or (
                     t.stdMode == 4 and may_sell_book(w, p, t)) or (
-                    t.stdMode not in (0, 3, 25, 4, 41)
+                    t.stdMode not in (0, 3, 25, 4, 41, PACK_STD_MODE)
                     and (in_town or t.price <= SUPPLY_SELL_MAX_PRICE)):
+                # 药包(31) 与散药(0) 同级保护（用户 2026-12-10 叶奈法复盘）：
+                # 旧名单漏了 31，「专程进城全清」把刚买的魔法药(大)包当杂物
+                # 卖掉——每包 3608 买入 1804 卖出，12 轮补给白扔 2.1 万金。
+                # 过剩药只走 excess_potion_cands（散药口径），药包永不进池。
                 # 技能书(4)：用户 2026-12-08 定稿——只有陈家铺子老板货架上的
                 # 7 本基础书、且背包里多于 1 本才卖；其余技能书与命运之书(41)
                 # 绝不自动卖（用户 2026-11-29/12-08），留在包里不卖不丢。
@@ -1576,13 +2280,15 @@ class OfflinePilot(AutoPilot):
             best, best_t, best_p = None, None, 1 << 60
             for it in p.bag:
                 t = w.item_templates.get(int(it.get("index", 0)))
-                if t is None or t.stdMode in (0, 3, 25, 41):
-                    continue          # 药品/卷轴/符/命运之书不卖
+                if t is None or t.stdMode in (0, 3, 25, 41, PACK_STD_MODE):
+                    continue          # 药品/药包/卷轴/符/命运之书不卖（§295）
                 if t.stdMode == 4 and not may_sell_book(w, p, t):
                     continue          # 技能书：仅货架书且有富余才卖（2026-12-08）
                 mi = int(it.get("makeIndex", 0))
                 if mi in self.supply_unsellable:
                     continue
+                if is_rare_equip(w, t):
+                    continue      # §296 P2-8：腾格子也不卖稀有货（宁可少修一件）
                 npc_ok = self._supply_sell_npc(srv, w, p, t, it)
                 if npc_ok is None:
                     continue
@@ -1606,6 +2312,17 @@ class OfflinePilot(AutoPilot):
             if self._supply_maintain_equipped(srv, w, p, now):
                 return
             if self._supply_maintain(srv, w, p, now):
+                return
+            # §296 P2-7：跨门修过装备且人还在子图 → 必须先回补给城再买药
+            # （子图零货源，在里面 BUY 会静默零采购）。
+            if self.maint_crossed and p.map is not None \
+                    and self.supply_town_frozen \
+                    and p.map.name != self.supply_town_frozen:
+                self.supply_state = SUPPLY_MAINT_RETURN
+                self.supply_since = now
+                self.supply_route = []
+                self.supply_leg_try = 0
+                self.set_status("补给 · 修理完成，回补给城买药", now, force=True)
                 return
             self.supply_state = SUPPLY_BUY
             self.supply_since = now
@@ -1724,6 +2441,32 @@ class OfflinePilot(AutoPilot):
             return None
         return best
 
+    def _map_can_repair(self, srv, w, p, item, item_tpl) -> bool:
+        """本图**有没有**能修这件的商人（不看距离预算）。
+
+        §296 P2-7 的关键判据：``_supply_repair_npc`` 返回 None 有两种原因
+        ——「本图根本没有能修它的商人」和「有，但超出距离预算」。只有前者
+        该触发跨门；后者（燕赤霞 2026-12-10 的 39 次失败全是这一类，40 格
+        预算不够）跨门只会把「够不到」误判成「本图没有」，白跑一趟门链。
+        """
+        if p.map is None:
+            return False
+        npcs = [n for n in w.npcs_by_map.get(p.map.name, ())
+                if n.merchant and n.map is p.map
+                and self._npc_really_repairs(n)]
+        if not npcs:
+            npcs = [n for n in w.npcs_by_map.get(p.map.name, ())
+                    if n.merchant and n.map is p.map
+                    and srv._repair_allowed(n, "repair")]
+        for npc in npcs:
+            try:
+                if srv._repair_price(npc, item_tpl, item, "repair") < 0:
+                    continue
+            except AttributeError:
+                pass
+            return True
+        return False
+
     def _supply_unbind_candidate(self, w, p):
         """背包里能拆出**所需类型**药水的卷包（判据 unbind_need，与在线同口径）。"""
         need = unbind_need(w, p)
@@ -1814,6 +2557,11 @@ class OfflinePilot(AutoPilot):
         # 交给背包逻辑。候选要传进去：服装店有 [@repair] 但修不了武器。
         npc = self._supply_repair_npc(srv, w, p, cand_it, cand_t)
         if npc is None:
+            # §296 P2-7：本图**根本没有**能修它的商人（不是距离预算不够）
+            # → 进门去子图修。装备此刻还穿在身上（maint_stage=""），跨门
+            # 途中不会裸装。
+            if self._try_cross_repair(srv, w, p, cand_it, cand_t, now):
+                return True
             self.supply_repaired.add(mi)
             self._log_repair(srv, w, p, where="equipped", ok=False,
                              it=cand_it, why="本图无商人能修这件")
@@ -2015,6 +2763,9 @@ class OfflinePilot(AutoPilot):
                     continue
                 nn = self._supply_repair_npc(srv, w, p, it, t0)
                 if nn is None:
+                    # §296 P2-7：本图根本没有能修它的商人 → 进门去子图修
+                    if self._try_cross_repair(srv, w, p, it, t0, now):
+                        return True
                     self.supply_repaired.add(mi0)   # 没人能修这件，本轮跳过
                     self._log_repair(srv, w, p, where="bag", ok=False,
                                      it=it, why="本图无商人能修这件")
@@ -2088,9 +2839,14 @@ class OfflinePilot(AutoPilot):
     # ---- 买药 -----------------------------------------------------------
 
     def _supply_potion_target(self) -> int:
-        """按剩余修炼分钟粗估买药数量：每 30 分钟 6 瓶，限 4~24。"""
+        """按剩余修炼分钟粗估买药数量：每 30 分钟 6 瓶，限 4~36。
+
+        上限 24→36（2026-12-10 叶奈法复盘）：法师蓝 keep 提到 36 后，
+        旧封顶 24 会让「长会话也只买 24 瓶」，续航提升落空。36 瓶 =
+        6 个大包 = 6 格，背包预算足够。
+        """
         rem = max(0, int(self.remaining))
-        return max(4, min(24, (rem + 29) // 30 * SUPPLY_POTIONS_PER_30MIN))
+        return max(4, min(36, (rem + 29) // 30 * SUPPLY_POTIONS_PER_30MIN))
 
     def _supply_potion_offers(self, srv, w, p, want_mp: bool) -> list:
         """补给城内所有药水货源：[(npc, goods行, 模板)]，含血药（及蓝药）。"""
@@ -2671,10 +3427,15 @@ class OfflineAgentManager:
         # （复活多半已在城内，GOTO_TOWN 立即到达，接着卖/买）；赶路状态保持，
         # 状态机本来就会按当前位置重新规划门序列。
         if pilot.supply_state:
+            # §296 P2-7：死亡可能打断「脱下→修理→穿回」，装备还躺在背包里
+            # 裸装——先穿回再回退状态（handle_death 原本没有这一步）。
+            pilot._maint_reclaim(self.service, w, p)
             pilot.supply_route = []
             pilot.supply_leg_try = 0
             pilot.supply_npc_id = 0
-            if pilot.supply_state in (SUPPLY_SELL, SUPPLY_BUY):
+            if pilot.supply_state in (SUPPLY_SELL, SUPPLY_BUY,
+                                      SUPPLY_MAINT_TRAVEL,
+                                      SUPPLY_MAINT_RETURN):
                 pilot.supply_state = SUPPLY_GOTO_TOWN
                 pilot.supply_since = now_ms()
         pilot.set_status(f"死亡复活 · 剩余 {pilot.deaths}/{cfg.afk_death_stop} 次", now_ms(), force=True)
@@ -2791,7 +3552,7 @@ class OfflineAgentManager:
         # 存档位不在目标图 → 先搬过去；已在目标图 → 保留存档位原地开挂。
         need_prep = orig[0] != gm.name
         if need_prep:
-            x, y = world.random_walk_pos(gm)
+            x, y = hunting_landing(world, gm)
             world.change_map(p, gm.name, x, y)
         p.afk_plan = {"minutes": clipped, "preset": DEFAULT_PRESET,
                       "ignoreDc": False, "remote": True}
@@ -2925,6 +3686,7 @@ class OfflineAgentManager:
                              remaining=minutes)
         pilot.log = self._open_log(p)
         pilot.log_at = pilot.log_exp = pilot.log_kills = pilot.log_gold = 0
+        pilot.target_map = p.map.name if p.map else ""   # §296 猎场=下线时的图
         self._log_event(pilot, p, "session_start",
                         preset=pilot.preset, plan=minutes,
                         level=p.level, exp=p.exp, gold=p.gold,
@@ -3189,6 +3951,11 @@ class OfflineAgentManager:
                                  last_gold=p.gold, last_progress_at=now_ms(),
                                  restart_bonus=bonus, deaths=int(row["deaths"]))
             pilot.remaining = remaining
+            # 猎场忠诚（§296）：会话表记的是**计划猎场图**（燕赤霞中招路径：
+            # 重启瞬间存档位恰在盟重买药点，_do_enter 把人放进盟重后整轮挂机
+            # 漂出猎场）。resume 一律以会话表 map_name 为猎场，tick 帧首的
+            # 忠诚检查会把他传送回去。
+            pilot.target_map = str(row["map_name"] or "")
             db.update_afk_remaining(p.character_id, remaining, pilot.deaths, bonus)
             pilot.log = self._open_log(p)
             self._log_event(pilot, p, "session_start", preset=pilot.preset,

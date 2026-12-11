@@ -191,7 +191,10 @@ def main() -> int:
         check("零时长下限 4 瓶", pilot_probe._supply_potion_target() == 4,
               str(pilot_probe._supply_potion_target()))
         pilot_probe.remaining = 600
-        check("长时长上限 24 瓶", pilot_probe._supply_potion_target() == 24)
+        # 2026-12-10 叶奈法复盘（P1-4）：封顶 24→36，否则法师蓝 keep 提到 36
+        # 后长会话仍只买 24 瓶，续航提升落空。
+        check("长时长上限 36 瓶", pilot_probe._supply_potion_target() == 36,
+              str(pilot_probe._supply_potion_target()))
         pilot_probe.remaining = 60
         clear_threats(srv, p)
         place(srv, p, 320, 280)
@@ -243,8 +246,10 @@ def main() -> int:
               _pick_potion_grade(dual_only, 323) is None)
         check("双回药混在候选里也被排除（蓝按纯蓝选）",
               grade_name(blue_offers + dual_only, 323) == "强效魔法药")
-        check("三职业保留线不变：战(20,0) 法(6,18) 道(10,10)",
-              potion_keep(0) == (20, 0) and potion_keep(1) == (6, 18)
+        # 2026-12-10 叶奈法复盘（P1-4）：法师蓝 keep 18→36（6 个大包只占 6 格，
+        # 续航翻倍，单趟进城间隔从 12~20 分钟拉到 30+ 分钟）。
+        check("三职业保留线：战(20,0) 法(6,36) 道(10,10)",
+              potion_keep(0) == (20, 0) and potion_keep(1) == (6, 36)
               and potion_keep(2) == (10, 10))
         # 缓存商人只能在同档货源里挑，不会把选好的档串回缓存店的低档货
         cached_small = potion_offer("魔法药(小量)", npc_id=7, px=0, py=0)
