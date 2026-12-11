@@ -431,3 +431,11 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
   4. **P3 药费止血（已改，规则层）**：`GOLD_FLOOR=5000`、`LOW_GOLD_LINE=8000`、`POTION_GOLD_FRACTION=0.30`；单次采购预算 `min(金币×30%, 金币−5000)` 同时作用于选档与下单件数；金币 <8000 在可用档里降一档（强效→中量），包价超预算回退散药；预算为 0 明确报「金币不足无法补给」；药包不足文案由「/瓶」改「/包」。**D601 定向补掉金至 100~120/杀未动数值**——该项仍需单独拍板。
 - **回归（改动后）**：`test_respawn_corpse_expire` 33/0（新增）、`test_afk_supply` 113/0、`test_afk_fix296` 54/0（新增 P1 超距/P2 落点专项）、`test_afk_stall_recovery` 19/19（熔断默认 420s 断言）、`test_pyserver` 152/0、`test_afk_maintain` 53/0、`test_afk_offline` 57/0、`test_afk_log` 50/0、`test_spawn_rate` 22/0；全部 py_compile OK。`test_tick_systems` / `test_all_messages` 的少量 FAIL 为子代理复核过的**预存失败**（MonItems 尾随空格、消息清单落后、Bot 锁定），把重生函数换回 HEAD 仍同样失败，非本轮引入。
 - 证据产物：`data/tmp_analysis/drop_probe_out.txt`、`drop_probe2_out.txt`（不入库）。
+
+## §299 afk.html 离线仓库管理（2026-12-11 晚，用户新需求「先写 plan 后实现」确立）
+- **方案先行**：用户确立长期偏好「新需求来了先写 plan、只写规则不写实现细节」（已记入 `MEMORY.md`）。本功能方案 `docs/AFK-STORAGE-PLAN.md`，四轮拍板：①卖出=游戏内角色真实卖出（取出→商店卖、商店价、记 item_sell 日志）；②标记不入库（前端内存态）；③门禁=不在线且不在离线修炼（纯触发条件）；④属高级功能、标记范围仓库+背包（已装备只读）、不做批量、保护类提醒后确认仍可卖。
+- **后端**：新增 `pyserver/afk_store_sell.py::StoreSellExecutor`——同步执行器：审核通过后临时 `NullSession` + `_do_enter(name, deliver_afk_reports=False)` 载入角色 → 逐件走到仓库 NPC `storageTake` 取出、走到肯收购商店 `_sell_item` 成交 → `item_sell` 日志（含 source 字段）→ `persist` + `remove_player`。不进 `_pilots`（不扣时长、不占名额、不跑战斗 tick）。A* 走位带步数/批量超时兜底，异常也落库退场。
+- `afk_dash.py` 新增 `storage_view()`（离线读存档仓库/背包/装备，逐件估价 `sellPrice` + 保护标记 `protected`）、`storage_sell()`（归属/等级门禁 + world 里有角色即拒 + picks 逐件校验 + 保护类需 `confirmProtected`）；`service.py` 注册 `GET /api/dash/storage/view`、`POST /api/dash/storage/sell`（均走高级功能门禁，后者记 gm_log）。
+- **前端** `frontend/afk.html`：高级面板加「离线仓库管理」区——仓库/背包/已装备（只读）三 tab、逐件勾选（内存态 Set、刷新即清）、估价/保护类显示、卖出确认（保护类单独提示）、逐件结果与余额反馈；沿用现有 `.card/.row/button` 风格；新增 `.inv-*` 样式纳入 `@media(max-width:520px)` 竖屏适配（tab 均分换行、清单横滚、卖出按钮整行）。
+- **回归**：新增 `scripts/test_afk_storage_sell.py` 17/0（查看/门禁在线+修炼拒绝/保护类提醒确认/真实取物卖出+item_sell 日志/逐件隔离/退场）、`scripts/test_afk_storage_ui.py` 9/0（Playwright：三 tab、只读装备、竖屏 375×812 无横溢、无 pageerror）；截图 `data/shots/afk-storage-ui/` 3 张。既有 `test_pyserver` 152/0、`test_afk_supply` 113/0、`test_afk_fix296` 54/0、`test_afk_offline` 57/0、`test_afk_log` 50/0、`test_afk_maintain` 53/0 全绿；py_compile 全通过。
+- **状态**：改动留工作区，未提交、未部署，等用户明说。
