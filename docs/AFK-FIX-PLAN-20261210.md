@@ -1,7 +1,8 @@
 # 离线挂机问题修复方案（2026-12-10 三角色线上复盘）
 
-> 状态：执行中（本文档为会话目标锚点，暂停/续跑以此为准）。
+> 状态：**实现完成，回归全绿，停在工作区未提交**（2026-12-11 11:00）。
 > 证据源：线上 `data/afk-logs/2026-12-10_{叶奈法,燕赤霞,测试1}.jsonl`（已拉到本地 `data/tmp_analysis/`）。
+> 新增专项回归：`scripts/test_afk_fix296.py`（49 断言，连跑 3 次稳定全绿）。
 
 ## 一、背景与根因（已取证，勿重复分析）
 
@@ -34,14 +35,29 @@
 ### 收尾
 - **任务 #17**：离线回归四件套（test_afk_dash_afk 45 / test_afk_supply 43 / test_afk_offline 57 / test_afk_log 47）全绿 + REST E2E（test_afk_dashboard）+ 浏览器 E2E 带截图（test_afk_dash_adv_ui --shots，CLAUDE.md 规则6）→ 提交（分标签，不 push 除非用户说）→ **等用户说部署再部署**。
 
-## 三、当前进度快照（2026-12-11 10:36 暂停点）
+## 三、当前进度快照（2026-12-11 11:00 收尾点）
 
-- 已完成任务：#9 取证、#10 P0-1、#13 P1-4。
-- 进行中 #11 P0-2：`target_map` 字段+三入口接线（resume 已从会话表读）、`_relocate_off_hunting_ground`（含血量门槛、10s 冷却、标题状态）、`hunting_landing`/`monster_dense_pos` 落点助手已写，py_compile 通过。**未完成**：tick 帧首挂钩的最终核对、rest 重登路径、`_supply_begin` 锚点优先猎场的收尾验证。
-- 已写未验证：#12 P1-3 的字段（chase_*/roam_*）、常量、`_RoamTarget` 伪目标、`_nearest_monster` 覆盖主体——**尚未跑回归**。
-- 未开始：#14 P1-5 的围殴还手部分（落点部分已做）、#15 P2-7、#16 P2-8（字段 maint_dest/supply_store_* 已加，逻辑未写；`goods_shelf_idx`/`is_rare_equip`/`warehouse_npc_on_map`/`npc_can_store` 助手已建，探针数据已齐）。
-- 工作区：`pyserver/afk.py`、`pyserver/world_extra.py` 有未提交改动；三个临时探针 `scripts/_tmp_probe_{gates,mapkeys,rare}.py` 用完即删，不入库。
-- 关键取证事实：仓库保管员在 map 0/0140/0145/2/D002/11；`@storage` 脚本在 Market_Def/6Bwh-仓库保管员-0.txt；storage 由 5 分钟周期 persist 落库；复活 HP=max_hp//10。
+- **全部实现完成**：P0-1 / P0-2 / P1-3 / P1-4 / P1-5 / P2-7 / P2-8；P2-6 用户明示不管。
+- **回归**：新增 `scripts/test_afk_fix296.py` **49/49**（连跑 3 次稳定）；既有四件套
+  `test_afk_supply` 107/0、`test_afk_maintain` 53/0、`test_afk_offline` 57/0、
+  `test_afk_log` 50/0、`test_afk_stall_recovery` 18/18 全绿。
+  本轮**无前端改动** → 按 CLAUDE.md 规则 6 不需要 Playwright 截图。
+- **实现要点（与初版方案的差异）**：
+  - P1-3 漫游**不用伪目标怪**：改为 `OfflinePilot._fight` 入口拦截 + `_roam_tick` 自己走。
+    伪目标会被父类按职业分支「法师 8 格内施法 / 战士出刀」白耗一拍动作锁。
+  - P1-3 粘追观察窗加了 `CHASE_GAP_MS`(5s)：远追中断超过 5 秒（视野内开打/补给/传送）
+    就作废旧观察窗重选，否则「刚换的目标」会被误判无望并拉黑。
+  - P1-5 还手窗口三条上界：只在寻路未失败时启用、单窗 15s、每轮最多 3 窗 + 5s 冷却。
+  - P2-7 关键取证：**盟重本图靠宽松回退其实什么都能修**（悦来客栈老板，线上已实测修成），
+    真正必须跨门的是**比奇首饰 19~26**；燕赤霞 39 次失败是**距离预算 40 格**不是本图没人。
+    所以触发条件是「本图严格商人里没人能修这件」（`_map_can_repair`），不是「找不到商人」。
+    跨门走不通走 soft 失败，不累计 `supply_fails`（不会因修不成一件装备停挂）。
+  - P2-8 存仓走 `srv._storage_store`（服务端只校验同图+距离<15，**不校验** NPC 有无
+    `@storage` 段）；仓满/无仓库/仓库超出距离预算 → 保留不卖不丢，且绝不进
+    `supply_unsellable`（否则满包清理会当垃圾丢）。
+- **工作区**：`pyserver/afk.py`、`pyserver/world_extra.py`、`scripts/test_afk_supply.py`
+  （2 条断言随 P1-4 改值）、新增 `scripts/test_afk_fix296.py`；临时探针已删。
+- **未做**：未提交（等用户明说）、未部署（等用户明说）。
 
 ## 四、执行纪律（用户既有约定）
 

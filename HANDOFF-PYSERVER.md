@@ -375,3 +375,22 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **改法**：本角色点换成**白芯 + 深色描边 + 青色光晕**（`background:#fff`、`border:2px solid #10141a`、`box-shadow` 白 6px + 青 `rgba(96,208,255,.85)` 14px），尺寸 10→12px；再加 `::after` 青色脉冲环（`advPing` 1.6s scale .55→1.6 淡出）做动态吸引视线。`prefers-reduced-motion:reduce` 下关掉动画只留静态白点。图例行「本角色」同步改成白色带青色 text-shadow，保证图例与画布观感一致。
 - **为什么选冷色而不是加深金色或换红**：金色系再怎么调亮度都与底图同色相，对比只靠明度差，手机小屏易糊；红色已被怪物占用，蓝/紫/绿已被玩家三类占用；白+青是面板里唯一未用的色位，且在暖金底图上色相对立最强。DOM 点仍用 `#advPosDot` + 百分比定位，坐标换算逻辑与既有断言（`style.display === 'block'`）零改动。
 - **验证**：浏览器 ui **29/29**（新断言 [3.2]「本角色点非金色」——`getComputedStyle().backgroundColor === 'rgb(255, 255, 255)'`；轮廓金色成片、红点占比小、蓝点标注等原断言全不受影响）。截图 `data/shots/afk-dash-adv-ui/05_pos_outline.png`、`06_running_d401.png` 可核对白点青环效果。**停在工作区未提交**。
+
+## §296 离线挂机三角色复盘修复：猎场忠诚 / 追击震荡 / 跨门修理 / 稀有保货（2026-12-11）
+
+- **来源**：`docs/AFK-FIX-PLAN-20261210.md`（线上 `2026-12-10_{叶奈法,燕赤霞,测试1}.jsonl` 复盘）。本轮全部实现完成，**停在工作区未提交**。
+- **P0-1 药包保护**：卖货两处 + 满包丢弃链路把 `PACK_STD_MODE`(31) 提到与散药同级保护。旧名单 `(0,3,25,4,41)` 漏了 31，「专程进城全清」把刚买的魔法药(大)包卖掉（3608 买 1804 卖，12 轮白扔 2.1 万金）。
+- **P0-2 猎场忠诚**：`OfflinePilot.target_map`（promote=下线时所在图 / resume=会话表 map_name）。`tick` 帧首 `_relocate_off_hunting_ground`：非补给状态且人在猎场外 → `change_map` 回猎场**怪堆落点**（`monster_dense_pos` + 避门格 `hunting_landing`）；血量 <50% 不传（死亡复活 HP=max_hp//10，传进怪堆等于送死）、10s 冷却、`target_map` 为空时认当前图。`_supply_begin` 锚点口径改为优先猎场。杜绝燕赤霞「重启瞬间存档位在盟重 → 整轮在补给城打怪 + 527 次丢弃 + 39 次修理白试」。
+- **P1-3 追击震荡**：`_nearest_monster` 覆盖——粘追同一目标（更近的怪出现也不换人）；`CHASE_STALL_MS`(2min) 内没拉近 `CHASE_PROGRESS_CELLS`(10 格) → 拉黑 `CHASE_BAN_MS`(10min)；连续 `CHASE_FAIL_ROAM`(3) 次 → `_begin_roam` 就近换区 45~70 格（**按切比雪夫定标**，欧氏采样在 45° 方向只有 32 格）。`stall_grace` 事件补 `target/targetId/targetDist/chaseFails/roam/dKills`。
+  - ⚠️ 漫游**不用伪目标怪**：`OfflinePilot._fight` 入口拦截 + `_roam_tick` 自己走。伪目标会被父类按职业分支「法师 8 格内施法 / 战士出刀」白耗一拍动作锁。
+  - ⚠️ 粘追观察窗加了 `CHASE_GAP_MS`(5s)：远追中断超 5s（视野内开打/补给/传送）就作废重选，否则「刚换的目标」被误判无望并拉黑。
+- **P1-4 法师续航**：`POTION_KEEP` 法师蓝 18→36、买药封顶 24→36（`test_afk_supply` 两条断言同步改值）。
+- **P1-5 进图即开打**：`remote_start` 落点改怪堆中心；赶路途中**被怪盯上**就还手（`_defend_under_attack`），但三条上界：只在寻路未失败时启用、单窗 15s、每轮最多 3 窗 + 5s 冷却（历史坑：`_defend_blocker` 盯住打不死的怪卡死 20 分钟）。
+- **P2-7 跨门修理**（用户「有修理商人，需要进门，你要加入」）：新增 `SUPPLY_MAINT_TRAVEL/RETURN` 两态 + `_supply_cross_map(soft=True)`（走不通**不**判整轮补给失败，改 `gear_retry_until` 长冷却）+ `_repair_submap_for`（2 段门内找**严格**修理商）+ `_map_can_repair`。
+  - **关键取证**：盟重本图靠宽松回退其实什么都能修（悦来客栈老板，线上已实测修成）；真正必须跨门的是**比奇首饰 19~26**（本图 5 家严格修理商都不经营，宽松回退因「本图有严格商人」不生效）→ 进 0105/0141（各 1 段门）。燕赤霞 39 次「本图无商人能修这件」实为**距离预算 40 格**不够，不是本图没人——所以触发条件是 `_map_can_repair` 为假，不是「找不到商人」。
+  - 补给城在 `_supply_begin` **冻结**（`supply_town_frozen`）：子图零货源，在里面重算 `_supply_town_map` 会把人从盟重子图拉去比奇（3 段门）；修完必须回城再 BUY，否则 BUY 静默零采购。
+  - 进子图后先 `_safe_anchor` 挪开门格邻域（0151 落点 (6,22) 紧贴回程门 (6,23)，A* 可能穿门弹回城）；`handle_death` 补 `_maint_reclaim`（原缺口：死亡后装备留包裸装）。
+- **P2-8 稀有保货**（用户「重盔甲+4475 吓人」）：`is_rare_equip` = 是装备且全服任一货架都没得卖 → `_supply_store` 存仓库（`srv._storage_store`，`{"type":"storageStore","npcId","makeIndex"}`）；仓满 39 / 本图无仓库 / 仓库超距离预算 → **保留不卖不丢**，且绝不进 `supply_unsellable`（否则满包清理会当垃圾丢）。货架有售的装备照卖，蝎子尾巴等 stdMode 42 照卖。
+  - 服务端 `_storage_store` 只校验同图 + 切比雪夫 <15，**不校验** NPC 有无 `@storage` 段；存满只回消息不移动物品。仓库 NPC 口径比「仓库保管员」宽（麦家铺子/廖家店老板/悦来客栈老板也带 `@storage`），`warehouse_npc_on_map` 改取**最近**的。
+- **验证**：新 `scripts/test_afk_fix296.py` **49/49**（连跑 3 次稳定）；`test_afk_supply` 107/0、`test_afk_maintain` 53/0、`test_afk_offline` 57/0、`test_afk_log` 50/0、`test_afk_stall_recovery` 18/18、`test_afk_dashboard` 45/45。本轮无前端改动 → 无需 Playwright 截图。
+- **未做**：未提交（等用户明说）、未部署。
