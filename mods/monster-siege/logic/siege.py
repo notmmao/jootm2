@@ -50,6 +50,10 @@ _FALSE = {"0", "false", "no", "off", ""}
 
 MOD_ID = "monster-siege"
 ASSETS_PREFIX = f"/resources/mods/{MOD_ID}/assets/"
+# 客户端回传「参加 / 不参与」用的 WS 消息类型（需求 #13）。类型名由服务端在
+# ``eventChoice.replyType`` 里下发给前端（前端不硬编码任何活动名），mod 自己把
+# 它挂到核心消息分派表——pyserver 不出现一行活动代码（见 _bind_client_hook）。
+CLIENT_REPLY_TYPE = "siegeChoice"
 
 
 def _asset_url(name: Any) -> str | None:
@@ -91,6 +95,8 @@ class SiegeLog:
     _IMMEDIATE = frozenset({
         "config_load", "notice", "countdown_start", "teleport", "settle",
         "gm", "stop", "error",
+        # 参与意向（#13）：运维排查「谁选了不参与 / 谁被托管跳过」要能实时 tail。
+        "opt_out", "opt_in", "opt_skip",
     })
 
     def __init__(self, root: Path | str, enabled: bool = True) -> None:
@@ -239,6 +245,15 @@ class Siege:
         self.last_guard_scan = 0
         self.last_tick_ms = 0
         self.stats: dict[str, Any] = self._new_stats()
+        # ---- 本场参与意向（需求 #13，用户 2026-12-13 拍板）----------------
+        # choice: 玩家 id → True=参加 / False=本场不参与。**仅本场一次性**：
+        # 新一轮倒计时（_begin_countdown）与 _stop 各清一次，未作答=默认参与。
+        # 不做持久化、不落库，重登即是新对象 id，自然回到默认参与。
+        self.choice: dict[int, bool] = {}
+        self._asked: set[int] = set()      # 本轮已弹过选择框的玩家（防每拍重发）
+        self._badged: set[int] = set()     # 已推过「参加攻城」常驻按钮的玩家
+        self._joined: set[int] = set()     # 本场已到场（倒计时传送 + 中途加入）
+        self._ws_bound = False             # mod 自有 WS 消息是否已挂到核心分派表
         self._last_state_sig: tuple[int, int] | None = None  # 指示器快照签名
         self.log = SiegeLog(_DEFAULT_LOG_DIR)
         self.reload()
@@ -505,6 +520,10 @@ class Siege:
     def _begin_countdown(self, now: int, secs: int) -> None:
         self.phase = "countdown"
         self.countdown_until = now + secs * 1000
+        # 新一轮倒计时 = 新一场：上一场的参与意向整份丢弃（需求「仅本场一次性，
+        # 活动结束清除，下次默认参与」）。不放在 _start 清：倒计时阶段玩家正在
+        # 作答，而 _teleport_all 在 _start 之前执行，清早了等于把答案作废。
+        self._reset_choices()
         bgm = self.cfg.get("bgm") or ""
         bgm_url = _asset_url(bgm) if bgm else None
         msg: dict[str, Any] = {
@@ -522,18 +541,23 @@ class Siege:
             self.teleport_pending = True
             msg["hint"] = (f"倒计时结束后将全员传送至比奇城战场 "
                            f"({self.cfg['teleport_map']}:{self.cfg['teleport_x']},"
-                           f"{self.cfg['teleport_y']})，死亡角色不传送。")
+                           f"{self.cfg['teleport_y']})，死亡角色不传送。"
+                           f"可选择不参与，托管角色不参与。")
         else:
             msg["hint"] = "倒计时结束后活动开始，请做好准备。"
         if self.cfg.get("announce"):
             self.w.broadcast_all(msg)
+            tail = ("可选择不参与（活动期间仍可加入），托管角色不参与。"
+                    if self.cfg.get("teleport") else "")
             self.w.broadcast_all({"type": "systemMessage",
-                                  "text": f"[怪物攻城] 距活动开始还有 {secs} 秒，即将传送至比奇城战场。"})
+                                  "text": f"[怪物攻城] 距活动开始还有 {secs} 秒，即将传送至比奇城战场。{tail}"})
             self._push_state({"title": "怪物攻城", "phase": "countdown",
                               "ends_at_ms": self.countdown_until,
                               "hint": msg["hint"], "bgmUrl": bgm_url})
+        self._ask_choices(now, secs)
         self.log.event("countdown_start", seconds=secs, bgm=bgm_url or None,
-                       teleport_pending=self.teleport_pending)
+                       teleport_pending=self.teleport_pending,
+                       asked=len(self._asked))
 
     def _prestart(self, now: int, dt: datetime) -> None:
         """窗口未到时的预告 / 倒计时推进（每 500ms 调，消息只发一次）。"""
@@ -554,7 +578,8 @@ class Siege:
                 self.phase = "notice"
                 mins = max(1, round(secs / 60))
                 self._event_notice("怪物攻城 · 战前预告",
-                                   f"距怪物攻城开始还有约 {mins} 分钟，请速回比奇城备战！",
+                                   f"距怪物攻城开始还有约 {mins} 分钟，请速回比奇城备战！"
+                                   f"（开战前可选择不参与，托管角色不参与）",
                                    seconds=8, sfx=self.cfg["sfx"], flash=True)
                 self._push_state({"title": "怪物攻城", "phase": "notice",
                                   "ends_at_ms": now + secs * 1000})
@@ -562,14 +587,258 @@ class Siege:
             self.phase = "idle"
             self._push_state(None)         # 窗口异常中断：收掉指示器
 
+    # ---- 本场参与意向（需求 #13，用户 2026-12-13 拍板）--------------------
+
+    def _reset_choices(self) -> None:
+        """清空本场参与意向与询问/按钮/到场台账。
+
+        这是「仅本场一次性」的唯一清理点：新一轮倒计时（_begin_countdown）
+        与 _stop 各清一次。不落库、不做跨场记忆，重登是新建的玩家对象（新
+        id）即回到默认参与。
+        """
+        self.choice.clear()
+        self._asked.clear()
+        self._badged.clear()
+        self._joined.clear()
+
+    def _pilot_manager(self, p: Player) -> str:
+        """返回正在托管该玩家的管理器名（"autopilot"/"afk"），未托管返回 ""。
+
+        取法与 _reset_pilot_path 同源（``svc.autopilot.get`` / ``svc.afk.get``）：
+        有代理对象即视为无人值守，既不弹窗也不传送（用户拍板第 4 条）。
+        唯一的例外是**已暂停**的托管（``active`` 为 False）：那是玩家手动接管
+        了角色（核心 MANUAL_TYPES 一动就 pause），属于「手动在线玩家」，必须
+        照常能选参加 / 不参与，否则会被静默排除。
+        """
+        for attr in ("autopilot", "afk"):
+            mgr = getattr(self.svc, attr, None)
+            if mgr is None or not hasattr(mgr, "get"):
+                continue
+            try:
+                pilot = mgr.get(p)
+            except Exception:
+                continue
+            if pilot is not None and getattr(pilot, "active", True):
+                return attr
+        return ""
+
+    def _interactive(self, p: Any) -> bool:
+        """可以询问 / 可以传送的玩家：在线、存活、未被托管。"""
+        return (isinstance(p, Player) and p.session is not None and p.alive
+                and not self._pilot_manager(p))
+
+    def _choice_id(self) -> str:
+        """本场选择的批次 id（倒计时截止时刻）；客户端原样回传，仅作回执关联。"""
+        return f"{MOD_ID}:{self.countdown_until}"
+
+    def _send(self, p: Player, msg: dict[str, Any]) -> None:
+        try:
+            p.session.send_json(msg)      # type: ignore[union-attr]
+        except Exception as e:
+            self.log.event("error", stage="choice_send",
+                           reason=f"{type(e).__name__}: {e}",
+                           player=getattr(p, "name", "?"))
+
+    def _ask_choices(self, now: int, secs: int) -> int:
+        """倒计时阶段向在线且未托管的玩家推「参加 / 不参与」选择框。
+
+        未作答 = 默认参与（用户拍板第 3 条），所以这里只发一次、不做任何
+        强制；每拍复查一次，倒计时途中上线 / 重登的玩家会拿到新弹窗
+        （重登是新对象 id，不在已询问台账里）。
+        """
+        if not self.cfg.get("teleport"):
+            return 0
+        left = max(1, int(secs or 0),
+                   int((self.countdown_until - now) / 1000) + 1)
+        sent = 0
+        for p in list(self.w.players_by_name.values()):
+            if not self._interactive(p) or p.id in self._asked:
+                continue
+            self._asked.add(p.id)
+            self._send(p, {
+                "type": "eventChoice", "id": MOD_ID,
+                "choiceId": self._choice_id(),
+                "mode": "prompt",
+                # 回传用的消息类型由服务端指定：前端不硬编码活动名/指令名。
+                "replyType": CLIENT_REPLY_TYPE,
+                "title": "怪物攻城",
+                "text": (f"距活动开始还有 {left} 秒，倒计时结束会把在线玩家传送"
+                         f"到比奇城战场 ({self.cfg['teleport_map']}:"
+                         f"{self.cfg['teleport_x']},{self.cfg['teleport_y']})。\n"
+                         f"选择「不参与」本场原地不动，活动期间随时可点"
+                         f"「参加攻城」加入。"),
+                "options": [{"id": "join", "label": "参加"},
+                            {"id": "skip", "label": "不参与"}],
+                "seconds": left,
+            })
+            sent += 1
+        return sent
+
+    def _badge_join(self, p: Player) -> None:
+        """给未到场且未托管的在线玩家挂常驻「参加攻城」小按钮（中途加入入口）。"""
+        if p.id in self._badged:
+            return
+        self._badged.add(p.id)
+        self._send(p, {
+            "type": "eventChoice", "id": MOD_ID, "choiceId": self._choice_id(),
+            "mode": "join", "replyType": CLIENT_REPLY_TYPE,
+            "title": "参加攻城",
+            "text": "本场你不是参与者，点这里加入战场。",
+            "options": [{"id": "join", "label": "参加"}],
+        })
+
+    def _ask_late_joiners(self) -> None:
+        """running 阶段补挂按钮：选了不参与的人（含活动期间重登回来的人）。"""
+        if not self.cfg.get("teleport"):
+            return
+        for p in list(self.w.players_by_name.values()):
+            if not self._interactive(p) or p.id in self._joined:
+                continue
+            self._badge_join(p)
+
+    def _join_now(self, p: Player, now: int) -> tuple[bool, str]:
+        """running 阶段中途加入：单独送到落点 + 登记临时复活点 + 计入参与者。"""
+        if not self.cfg.get("teleport"):
+            return False, "本场活动未开启传送，直接走过去即可。"
+        pilot = self._pilot_manager(p)
+        if pilot:
+            self.log.event("opt_skip", player=getattr(p, "name", "?"),
+                           reason="pilot", pilot=pilot)
+            return False, "托管 / 离线挂机角色不参与本场活动，请先关闭托管。"
+        if not p.alive:
+            return False, "死亡状态无法加入战场。"
+        map_id = str(self.cfg["teleport_map"])
+        gm = self.w.get_or_load_map(map_id)
+        if gm is None:
+            self.log.event("error", stage="join", reason="map missing", map=map_id)
+            return False, "战场地图不可用，请联系 GM。"
+        if not self._teleport_one(p, map_id, gm,
+                                  int(self.cfg["teleport_x"]),
+                                  int(self.cfg["teleport_y"]), now):
+            return False, "传送失败，请稍后再试。"
+        self.choice[p.id] = True
+        self.stats["participants"].add(p.id)
+        self.log.event("opt_in", player=getattr(p, "name", "?"), phase=self.phase,
+                       live=True)
+        return True, "已加入怪物攻城战场，祝你武运昌隆！"
+
+    def _on_choice_message(self, session: Any, msg: dict[str, Any]) -> None:
+        """客户端回传的「参加 / 不参与」（WS，type=CLIENT_REPLY_TYPE）。
+
+        由 mod 自己挂到核心消息分派表（见 _bind_client_hook），pyserver 零活动代码。
+        """
+        if str(msg.get("id") or MOD_ID) != MOD_ID:
+            return
+        finder = getattr(self.svc, "find_by_session", None)
+        p = None
+        if finder is not None:
+            try:
+                p = finder(session)
+            except Exception:
+                p = None
+        if not isinstance(p, Player):
+            return
+        opt = str(msg.get("option") or "").strip().lower()
+        want = opt in ("join", "in", "yes", "参加")
+        skip = opt in ("skip", "out", "no", "不参与")
+        if not (want or skip):
+            return
+        now = now_ms()
+        name = getattr(p, "name", "?")
+        if self.phase == "idle":
+            self._send(p, {"type": "eventChoiceResult", "id": MOD_ID, "ok": False,
+                           "option": opt, "text": "当前没有进行中的怪物攻城。"})
+            return
+        if self.phase == "running":
+            if want:
+                ok, text = self._join_now(p, now)
+            else:
+                ok, text = False, "活动已开始，本场不会再传送你；原地不动即可。"
+            self._send(p, {"type": "eventChoiceResult", "id": MOD_ID, "ok": ok,
+                           "option": opt, "text": text})
+            return
+        # ---- 倒计时阶段：只记本场意向，归零时按意向决定传不传 ----------------
+        pilot = self._pilot_manager(p)
+        if pilot:
+            self.log.event("opt_skip", player=name, reason="pilot", pilot=pilot)
+            self._send(p, {"type": "eventChoiceResult", "id": MOD_ID, "ok": False,
+                           "option": opt,
+                           "text": "托管 / 离线挂机角色不参与本场活动，请先关闭托管。"})
+            return
+        self.choice[p.id] = bool(want)
+        if want:
+            self.log.event("opt_in", player=name, phase=self.phase, live=False)
+            text = "已选择参加，倒计时结束后传送到战场。"
+        else:
+            self.log.event("opt_out", player=name, phase=self.phase)
+            text = "已选择本场不参与，不会被传送。活动期间可点「参加攻城」中途加入。"
+            self._badge_join(p)    # 立刻给出中途加入入口，不吃 running 复查的时序
+        self._send(p, {"type": "eventChoiceResult", "id": MOD_ID, "ok": True,
+                       "option": opt, "text": text})
+
+    def _bind_client_hook(self) -> None:
+        """把 mod 自有 WS 消息挂到核心消息分派表（核心零改动）。
+
+        时序：``ModLogic.load()``（service.py:149-150）在核心构造
+        ``self._handlers``（service.py:155）**之前**调用，setup 阶段拿不到分派
+        表，所以在首拍 ``on_tick`` 里补挂；``setdefault`` 幂等且不覆盖别人。
+        """
+        if self._ws_bound:
+            return
+        handlers = getattr(self.svc, "_handlers", None)
+        if not isinstance(handlers, dict):
+            return
+        handlers.setdefault(CLIENT_REPLY_TYPE, self._on_choice_message)
+        self._ws_bound = True
+        print(f"[siege] 已挂载客户端选择消息: {CLIENT_REPLY_TYPE}")
+
+    def _unbind_client_hook(self) -> None:
+        handlers = getattr(self.svc, "_handlers", None)
+        if (isinstance(handlers, dict)
+                and handlers.get(CLIENT_REPLY_TYPE) == self._on_choice_message):
+            handlers.pop(CLIENT_REPLY_TYPE, None)
+        self._ws_bound = False
+
     # ---- 传送到场 ---------------------------------------------------------
 
+    def _teleport_one(self, p: Player, map_id: str, gm: Any, x: int, y: int,
+                      now: int) -> bool:
+        """把一名玩家送进战场（space_move 序列 + 临时复活点 + 清旧寻路路径）。"""
+        pos = self.w._free_near(gm, x, y, 8)
+        if pos is None:
+            self.log.event("error", stage="teleport", reason="no free tile",
+                           player=getattr(p, "name", "?"))
+            return False
+        try:
+            self.w.space_move(p, map_id, pos[0], pos[1])
+            p.session.send_json(self.w.map_snapshot(p, "changeMap"))
+            self.w.broadcast_entity_add(p)
+            self.w.space_move_show(p)
+            self._reset_pilot_path(p, now)
+        except Exception as e:
+            self.log.event("error", stage="teleport",
+                           reason=f"{type(e).__name__}: {e}",
+                           player=getattr(p, "name", "?"))
+            return False
+        # 活动临时复活点：被送进战场的玩家死亡重登时复活到安全区，
+        # 不碰原版 HP:=14（用户 2026-12-08 拍板撤销全局满血+无敌）。
+        if self.cfg.get("revive"):
+            self.w.set_event_revive(p.name, str(self.cfg["revive_map"]),
+                                    int(self.cfg["revive_x"]),
+                                    int(self.cfg["revive_y"]))
+        self._joined.add(p.id)
+        return True
+
     def _teleport_all(self, now: int) -> int:
-        """倒计时归零：全服在线且存活的玩家传送到配置落点。
+        """倒计时归零：把在线、存活、未被托管、未选择不参与的玩家传到落点。
 
         照回城卷的成熟序列（world_extra.py 的 space_move → changeMap 快照 →
         broadcast_entity_add → space_move_show）执行；托管/离线挂机的旧路径
         同时清空，否则会被送到新图后继续追旧图坐标（撞墙空转）。
+
+        需求 #13（用户 2026-12-13 拍板）：选「不参与」本场不传送（活动期间
+        可中途加入）；托管 / 离线挂机一律跳过（不弹窗、不传送）；未作答 =
+        默认参与，与改造前的行为一致。
         """
         if not self.cfg.get("teleport"):
             return 0
@@ -580,39 +849,33 @@ class Siege:
                            map=map_id)
             return 0
         x, y = int(self.cfg["teleport_x"]), int(self.cfg["teleport_y"])
-        moved = 0
+        moved = skipped_pilot = skipped_out = 0
         for p in list(self.w.players_by_name.values()):
             if not isinstance(p, Player) or not p.alive or p.session is None:
                 continue
-            pos = self.w._free_near(gm, x, y, 8)
-            if pos is None:
-                self.log.event("error", stage="teleport", reason="no free tile",
-                               player=getattr(p, "name", "?"))
+            pilot = self._pilot_manager(p)
+            if pilot:
+                skipped_pilot += 1
+                self.log.event("opt_skip", player=getattr(p, "name", "?"),
+                               reason="pilot", pilot=pilot)
                 continue
-            try:
-                self.w.space_move(p, map_id, pos[0], pos[1])
-                p.session.send_json(self.w.map_snapshot(p, "changeMap"))
-                self.w.broadcast_entity_add(p)
-                self.w.space_move_show(p)
-                self._reset_pilot_path(p, now)
-            except Exception as e:
-                self.log.event("error", stage="teleport",
-                               reason=f"{type(e).__name__}: {e}",
-                               player=getattr(p, "name", "?"))
+            if self.choice.get(p.id) is False:
+                skipped_out += 1
                 continue
-            # 活动临时复活点：被送进战场的玩家死亡重登时复活到安全区，
-            # 不碰原版 HP:=14（用户 2026-12-08 拍板撤销全局满血+无敌）。
-            if self.cfg.get("revive"):
-                self.w.set_event_revive(p.name, str(self.cfg["revive_map"]),
-                                        int(self.cfg["revive_x"]),
-                                        int(self.cfg["revive_y"]))
-            moved += 1
-        self.log.event("teleport", count=moved, map=map_id, x=x, y=y)
-        print(f"[siege] 倒计时结束：传送 {moved} 名玩家 → {map_id}({x},{y})")
+            if self._teleport_one(p, map_id, gm, x, y, now):
+                moved += 1
+        self.log.event("teleport", count=moved, skipped_pilot=skipped_pilot,
+                       opted_out=skipped_out, map=map_id, x=x, y=y)
+        print(f"[siege] 倒计时结束：传送 {moved} 名玩家 → {map_id}({x},{y})"
+              f"（跳过 托管={skipped_pilot} 不参与={skipped_out}）")
         return moved
 
     def _reset_pilot_path(self, p: Player, now: int) -> None:
-        """换图后清掉在线托管 / 离线挂机的旧路径，避免按旧图坐标空转。"""
+        """换图后清掉在线托管 / 离线挂机的旧路径，避免按旧图坐标空转。
+
+        需求 #13 起托管角色不再被活动传送，所以这里基本只对「托管判定与传送
+        之间刚好新开托管」的竞态兜底；保留清除逻辑，成本一次 getattr 而已。
+        """
         for attr in ("autopilot", "afk"):
             mgr = getattr(self.svc, attr, None)
             if mgr is None or not hasattr(mgr, "get"):
@@ -694,12 +957,21 @@ class Siege:
                   f"击杀={self.stats['kills']} 阵亡={self.stats['deaths']} "
                   f"参与={len(self.stats['participants'])}")
         self._cancel_countdown()
+        # 本场选择一次性：活动结束即清（用户拍板第 3 条），下一场默认参与。
+        # 前端的选择弹窗 / 「参加攻城」按钮也一并收掉，别留在屏幕上。
+        opted_out = sum(1 for v in self.choice.values() if v is False)
+        opted_in = sum(1 for v in self.choice.values() if v is True)
+        if self.choice or self._joined:
+            self.w.broadcast_all({"type": "eventChoice", "id": MOD_ID,
+                                  "cancel": True})
+        self._reset_choices()
         self.phase = "idle"
         self.forced = False
         self.forced_until = 0
         self._push_state(None)             # 注销快照：前端收掉指示器
         self._last_state_sig = None
-        self.log.event("stop", was_running=was_running, cleanup=removed)
+        self.log.event("stop", was_running=was_running, cleanup=removed,
+                       opted_in=opted_in, opted_out=opted_out)
 
     def _settle(self, now: int, removed: int) -> None:
         s = self.stats
@@ -769,9 +1041,11 @@ class Siege:
         s = self.stats
         gm = self.w.get_or_load_map(self.cfg["map"])
         # 参与者：活动期间出现在目标地图上的玩家（比 last_hiter 口径更全）。
+        # 但「本场明确选了不参与、且从未被传送/中途加入」的人不算参与者——
+        # 战场就在比奇省（map 0），他们原地不动也在这张图上（需求 #13 验收 2）。
         if gm is not None:
             for p in gm.players.values():
-                if isinstance(p, Player):
+                if isinstance(p, Player) and not self._opted_out(p.id):
                     s["participants"].add(p.id)
         # 击杀：活动怪 alive 由真变假即记一次，带主人归一到主人。
         for mid in list(self.spawned_ids):
@@ -807,10 +1081,15 @@ class Siege:
             was = self._player_alive.get(p.id, True)
             if was and not p.alive:
                 s["deaths"] += 1
-                s["participants"].add(p.id)
+                if not self._opted_out(p.id):
+                    s["participants"].add(p.id)
                 self.log.event("player_death", player=getattr(p, "name", "?"),
                                map=getattr(p.map, "name", "?"))
             self._player_alive[p.id] = p.alive
+
+    def _opted_out(self, pid: int) -> bool:
+        """本场明确选了不参与、且从未到场（被传送 / 中途加入）的玩家。"""
+        return self.choice.get(pid) is False and pid not in self._joined
 
     # ---- 刷怪 / 锁定守卫 ---------------------------------------------------
 
@@ -988,6 +1267,16 @@ class Siege:
         if now - self.last_tick_ms < 500:      # 100ms 一拍，这里 500ms 节流
             return
         self.last_tick_ms = now
+        # 核心 _handlers 在 mod 加载之后才构造，首拍补挂 mod 自有 WS 消息（幂等）。
+        if not self._ws_bound:
+            self._bind_client_hook()
+        # 参与意向复查（#13）：倒计时阶段给途中上线 / 重登的玩家补弹选择框；
+        # running 阶段给「未到场且未托管」的人补挂「参加攻城」按钮。
+        # 放在窗口判定之前——自动场次的倒计时本就发生在窗口外（_prestart 分支）。
+        if self.phase == "countdown" and self.teleport_pending:
+            self._ask_choices(now, int((self.countdown_until - now) / 1000) + 1)
+        elif self.phase == "running":
+            self._ask_late_joiners()
         dt = datetime.now()
         active = self.in_window(dt)
         forced_hold = now < self.forced_until
@@ -1081,11 +1370,16 @@ class Siege:
             alive_monsters = [m for mid in self.spawned_ids
                               if isinstance((m := w.actor(mid)), Monster) and m.alive]
             leftovers = " ".join(f"{m.name}({m.x},{m.y})" for m in alive_monsters[:3])
+            # 参与意向（#13）：GM 要看得出「本场谁选了不参与 / 谁被托管跳过」。
+            opted_in = sum(1 for v in self.choice.values() if v is True)
+            opted_out = sum(1 for v in self.choice.values() if v is False)
             w.send_system(p, f"[怪物攻城] 阶段={self.phase} 批次={self.wave_index}/{len(self.waves)} "
                              f"存活={len(alive_monsters)} 守卫={len(self.guard_ids)} "
                              f"漏怪={leftovers or '无'} "
                              f"击杀={s['kills']} 阵亡={s['deaths']} "
                              f"参与={len(s['participants'])} 窗口={self.in_window()} "
+                             f"选择=参加{opted_in}/不参与{opted_out} "
+                             f"到场={len(self._joined)} "
                              f"传送={self.cfg['teleport']} "
                              f"落点={self.cfg['teleport_map']}({self.cfg['teleport_x']},"
                              f"{self.cfg['teleport_y']}) "
@@ -1102,6 +1396,7 @@ class Siege:
     def shutdown(self) -> None:
         if self.phase != "idle":
             self._stop(now_ms())
+        self._unbind_client_hook()
         self.log.close()
 
 
