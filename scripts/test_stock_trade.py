@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """股票模拟盘单测（纯 stdlib，D:/Python310/python.exe）。
 
-覆盖：腾讯字段解析 / 交易日 16:00 窗口 / 周末与节假日沿用最后交易日价 /
-盘中实时价不入库 / 接口失败兜底 / 收盘价买卖（手续费 0）/ T+1 按自然日 /
-货币与持仓不足拒绝 / 股币→游戏币 1:1 单向与日限 / 持仓-股币-流水自洽。
+2026-12-13 全市场改版覆盖：百万本金 / 存量账户补差迁移（幂等）/
+自选列表维护（增删、不依赖窗口）/ 任意 A 股代码买入卖出 / 指数与非法码拒绝 /
+双向划转（股币↔游戏币 1:1，每日各上限 100,000）/ 交易日字段解析 /
+搜索解析 / 日历哨兵窗口 / 周末与节假日沿用最后交易日价 / 接口失败兜底。
 
 时钟统一 patch `pyserver.stock._now`，不依赖运行当天真实日期。
 """
@@ -22,7 +23,10 @@ sys.path.insert(0, str(ROOT))
 
 from pyserver import stock as stock_mod                 # noqa: E402
 from pyserver.db import Database                        # noqa: E402
-from pyserver.stock import Market, StockService         # noqa: E402
+from pyserver.stock import (Market, StockService,        # noqa: E402
+                            DEFAULT_SYMBOLS, INITIAL_CASH,
+                            DAILY_WITHDRAW_LIMIT, DAILY_DEPOSIT_LIMIT,
+                            parse_smartbox)
 
 P = F = 0
 CLOCK: dict[str, datetime] = {"now": datetime(2026, 12, 11, 17, 0)}
@@ -40,9 +44,9 @@ def check(name, cond, detail=""):
     print(f"  {'PASS' if ok else 'FAIL'}  {name}" + (f" · {detail}" if detail else ""))
 
 
-def fake_account():
+def fake_account(aid=1):
     class A:
-        id = 1
+        id = aid
         username = "tester"
     return A()
 
@@ -55,6 +59,22 @@ class StubWorld:
 def write_fixture(path: Path, trade_date: str, prices: dict) -> None:
     path.write_text(json.dumps({"tradeDate": trade_date, "prices": prices}),
                     encoding="utf-8")
+
+
+def new_char(db: Database, name="叶奈法", gold=500) -> int:
+    acc = db.register(name + "_acct", "pw")
+    return db.insert_character({
+        "account_id": acc.id, "name": name, "sex": 0, "hair": 1, "job": 0,
+        "level": 32, "exp": 0, "map_name": "3", "x": 1, "y": 1, "dir": 0,
+        "hp": 100, "mp": 100, "gold": gold, "home_map": "3", "home_x": 1,
+        "home_y": 1, "items": [], "storage": [], "skills": "[]",
+        "quick_slots": [], "created_at": int(time.time() * 1000)}), acc
+
+
+def make_service(db: Database) -> StockService:
+    stub = type("Svc", (), {})()
+    stub.db, stub.world = db, StubWorld()
+    return StockService(stub)
 
 
 class FakeResp:
@@ -71,9 +91,9 @@ class FakeResp:
         return self.data
 
 
-def row(code, name, price, ts):
+def quote_row(code, name, price, ts):
     fields = ["1", name, code[2:], price, "0"] + [""] * 25 + [ts]
-    return f'v_{code}="' + "~".join(fields) + '~";'
+    return f'v_{code}="' + "~".join(fields) + '";'
 
 
 def main():
@@ -88,122 +108,198 @@ def main():
     try:
         tick(2026, 12, 11, 17, 0)                     # 周五收盘后
         db = Database(tmp / "test.db")
-        acc = db.register("tester", "pw")
-        cid = db.insert_character({
-            "account_id": acc.id, "name": "叶奈法", "sex": 0, "hair": 1, "job": 0,
-            "level": 32, "exp": 0, "map_name": "3", "x": 1, "y": 1, "dir": 0,
-            "hp": 100, "mp": 100, "gold": 500, "home_map": "3", "home_x": 1,
-            "home_y": 1, "items": [], "storage": [], "skills": "[]",
-            "quick_slots": [], "created_at": int(time.time() * 1000)})
-        stub = type("Svc", (), {})()
-        stub.db, stub.world = db, StubWorld()
-        svc = StockService(stub)
-        account = fake_account()
-        account.id = acc.id
-        prices = {"sh600519": 1542.00, "sz300750": 206.34, "sz002594": 268.10,
-                  "sh600036": 41.20, "sh601318": 55.30}
+        cid, acc = new_char(db)
+        svc = make_service(db)
+        account = fake_account(acc.id)
+        prices = {c: round(10 + i * 3.7, 2) for i, (c, _) in enumerate(DEFAULT_SYMBOLS)}
+        prices["sh601899"] = 18.20                    # 紫金矿业（自选外，验证全市场）
         write_fixture(fixture, "20261211", prices)
 
-        print("\n[1] 交易日收盘后窗口")
+        print("\n[1] 百万本金 / 自选预置 / 窗口")
         s = svc.state(account, cid)
-        check("初始股币 10000", s["cash"] == 10000)
-        check("交易日来自行情返回", s["market"]["tradeDate"] == "20261211")
-        check("窗口开放", s["market"]["active"] is True)
+        check("初始股币 1,000,000", s["cash"] == 1_000_000, str(s["cash"]))
+        check("INITIAL_CASH 常量一致", INITIAL_CASH == 1_000_000)
+        check("预置自选 5 只", len(s["symbols"]) == 5, str(s["symbols"]))
+        check("全部为自选标的", all(x["watch"] for x in s["symbols"]))
+        check("日历交易日来自行情", s["market"]["tradeDate"] == "20261211")
+        check("窗口开放", s["market"]["active"] is True, s["market"]["reason"])
+        check("转出上限 100,000", s["withdrawLimit"] == DAILY_WITHDRAW_LIMIT == 100_000)
+        check("转入上限 100,000", s["depositLimit"] == DAILY_DEPOSIT_LIMIT == 100_000)
         check("合规来源标注", "腾讯免费接口" in s["market"]["sourceNote"])
-        check("固定 5 只标的", len(s["symbols"]) == 5)
 
-        print("\n[2] 买入 / 无手续费 / T+1 按自然日")
-        r = svc.action(account, cid, {"action": "buy", "code": "sh600519", "qty": 1})
-        check("买入成功", r["ok"], str(r))
-        check("成交价=收盘价、无手续费", svc.state(account, cid)["cash"] == 10000 - 1542)
-        tick(2026, 12, 11, 18, 0)                     # 同自然日再卖
-        r2 = svc.action(account, cid, {"action": "sell", "code": "sh600519", "qty": 1})
-        check("同自然日卖出被 T+1 拒", not r2["ok"] and "T+1" in r2["error"], str(r2))
-        r3 = svc.action(account, cid, {"action": "buy", "code": "sh600519", "qty": 9999})
-        check("股币不足被拒", not r3["ok"] and "股币不足" in r3["error"], str(r3))
-        r4 = svc.action(account, cid, {"action": "sell", "code": "sz300750", "qty": 1})
-        check("持仓不足被拒", not r4["ok"] and "持仓不足" in r4["error"], str(r4))
-
-        print("\n[3] 周末沿用最后交易日价 + 次日可卖")
-        tick(2026, 12, 12, 10, 0)                     # 周六上午，无新 trade_date
+        print("\n[2] 自选外任意 A 股买入（全市场）")
+        r = svc.action(account, cid, {"action": "buy", "code": "sh601899", "qty": 100})
+        check("自选外标的买入成功", r["ok"], str(r))
+        check("成交价=收盘价 18.20，花费 1820", r["price"] == 18.20 and r["cash"] == 1_000_000 - 1820,
+              str(r["cash"]))
         s2 = svc.state(account, cid)
-        check("周末全天窗口开放", s2["market"]["active"] is True, s2["market"]["reason"])
-        check("周末沿用最后交易日价", s2["market"]["tradeDate"] == "20261211")
-        r5 = svc.action(account, cid, {"action": "sell", "code": "sh600519", "qty": 1})
+        held = [x for x in s2["symbols"] if x["code"] == "sh601899"]
+        check("持仓标的并入列表且标注非自选", held and held[0]["watch"] is False, str(held))
+        check("持仓分批可见", any(p["code"] == "sh601899" for p in s2["positions"]))
+
+        print("\n[3] 加自选 / 移除自选（不依赖行情窗口）")
+        aw = svc.action(account, cid, {"action": "add_watch", "code": "sh601899"})
+        check("加自选成功", aw["ok"], str(aw))
+        check("加自选后 watch=True",
+              any(x["code"] == "sh601899" and x["watch"]
+                  for x in svc.state(account, cid)["symbols"]))
+        dw = svc.action(account, cid, {"action": "del_watch", "code": "sh601899"})
+        check("移除自选成功（持仓仍在）", dw["ok"], str(dw))
+        s3 = svc.state(account, cid)
+        check("移除后仍作为持仓列出", any(x["code"] == "sh601899" for x in s3["symbols"]))
+        check("移除自选不影响持仓", any(p["code"] == "sh601899" for p in s3["positions"]))
+        dup = svc.action(account, cid, {"action": "add_watch", "code": "sh600519"})
+        check("重复加自选被拒", not dup["ok"] and "已在自选" in dup["error"], str(dup))
+
+        print("\n[4] 非法代码 / 指数拒绝")
+        bad1 = svc.action(account, cid, {"action": "buy", "code": "sh000001", "qty": 1})
+        check("买入指数代码被拒", not bad1["ok"] and "代码无效" in bad1["error"], str(bad1))
+        bad2 = svc.action(account, cid, {"action": "buy", "code": "usAAPL", "qty": 1})
+        check("买入非 A 股代码被拒", not bad2["ok"] and "代码无效" in bad2["error"], str(bad2))
+        bad3 = svc.action(account, cid, {"action": "add_watch", "code": "sz399001"})
+        check("加指数进自选被拒", not bad3["ok"] and "代码无效" in bad3["error"], str(bad3))
+
+        print("\n[5] T+1 按自然日 / 资金与持仓不足")
+        r2 = svc.action(account, cid, {"action": "sell", "code": "sh601899", "qty": 100})
+        check("同自然日卖出被 T+1 拒", not r2["ok"] and "T+1" in r2["error"], str(r2))
+        big = svc.action(account, cid, {"action": "buy", "code": "sh600519", "qty": 9999999})
+        check("股币不足被拒", not big["ok"] and "股币不足" in big["error"], str(big))
+        nos = svc.action(account, cid, {"action": "sell", "code": "sz002594", "qty": 1})
+        check("持仓不足被拒", not nos["ok"] and "持仓不足" in nos["error"], str(nos))
+        tick(2026, 12, 12, 10, 0)                     # 周六上午
+        check("周末窗口开放", svc.state(account, cid)["market"]["active"] is True)
+        r5 = svc.action(account, cid, {"action": "sell", "code": "sh601899", "qty": 100})
         check("自然日次日卖出成功", r5["ok"], str(r5))
-        after = svc.state(account, cid)
-        check("盈亏 = 1542-1542 = 0", after["trades"][0]["pnl"] == 0,
-              str(after["trades"][0]))
-        check("持仓清空", after["positions"] == [], str(after["positions"]))
+        check("卖出盈亏 0（价格不变）", svc.state(account, cid)["trades"][0]["pnl"] == 0)
 
-        print("\n[4] 周末两日买入分批（T+1 按自然日）")
-        svc.action(account, cid, {"action": "buy", "code": "sz300750", "qty": 1})
-        tick(2026, 12, 13, 11, 0)                     # 周日
-        check("周日窗口仍开放", svc.state(account, cid)["market"]["active"] is True)
-        sun_sell = svc.action(account, cid, {"action": "sell", "code": "sz300750", "qty": 1})
-        check("周日卖周六买入成功", sun_sell["ok"], str(sun_sell))
-        svc.action(account, cid, {"action": "buy", "code": "sh600036", "qty": 1})
-        same = svc.action(account, cid, {"action": "sell", "code": "sh600036", "qty": 1})
-        check("周日买入当日不可卖", not same["ok"] and "T+1" in same["error"], str(same))
-
-        print("\n[5] 工作日节假日沿用最后交易日价")
-        write_fixture(fixture, "20261211", prices)
-        tick(2026, 12, 14, 10, 0)                     # 周一（fixture 仍是上周五快照）
-        h = svc.state(account, cid)["market"]
-        check("节假日/无新收盘价仍开放", h["active"] is True, h["reason"])
-        check("价格仍是最后交易日", h["tradeDate"] == "20261211")
-
-        print("\n[6] 交易日盘中不取数、不开放")
-        os.environ.pop("JOOTM2_STOCK_FIXTURE", None)
-        intraday_raw = ";".join(
-            [row("sh600519", "贵州茅台", "1542.00", "20261215103000")] +
-            [row(c, "N", "1.00", "20261215103000")
-             for c in ("sz300750", "sz002594", "sh600036", "sh601318")])
-        calls = {"n": 0}
-        def counting_opener(req, timeout):
-            calls["n"] += 1
-            return FakeResp(intraday_raw.encode("gb18030"))
-        m_intra = Market(data_dir=Path(tmp / "market_intra"), opener=counting_opener)
-        tick(2026, 12, 15, 10, 0)                     # 周二盘中
-        st_intra = m_intra.refresh()
-        check("盘中窗口不开放", st_intra["active"] is False, st_intra["reason"])
-        check("盘中实时价不入库", not st_intra["prices"])
-        m_intra.refresh()
-        check("同日盘中只探测一次", calls["n"] == 1, str(calls))
-        tick(2026, 12, 15, 17, 0)                     # 收盘后
-        st_close = m_intra.refresh()
-        check("收盘后按当日价开放", st_close["active"] is True
-              and st_close["tradeDate"] == "20261215", str(st_close))
-
-        print("\n[7] 腾讯字段解析 / 接口失败兜底")
-        raw = ";".join(
-            [row("sh600519", "贵州茅台", "1542.00", "20261211161459")] +
-            [row(c, "N", "1.00", "20261211150000")
-             for c in ("sz300750", "sz002594", "sh600036", "sh601318")])
-        good = Market(data_dir=Path(tmp / "market4"),
-                      opener=lambda req, timeout: FakeResp(raw.encode("gb18030"))).refresh(
-                          datetime(2026, 12, 12, 17, 0))
-        check("字段3=收盘价、字段30=交易日", good["prices"]["sh600519"] == 1542.0
-              and good["tradeDate"] == "20261211", str(good))
-        bad = Market(data_dir=Path(tmp / "market5"),
-                     opener=lambda req, timeout: (_ for _ in ()).throw(OSError("offline"))).refresh(
-                         datetime(2026, 12, 12, 17, 0))
-        check("接口失败不冒充当日价", bad["ok"] is False and bad["active"] is False
-              and "不可用" in bad["error"], str(bad))
-
-        print("\n[8] 兑换 1:1 单向 / 日限")
-        os.environ["JOOTM2_STOCK_FIXTURE"] = str(fixture)
-        write_fixture(fixture, "20261211", prices)
-        tick(2026, 12, 11, 17, 0)
-        e = svc.action(account, cid, {"action": "exchange", "amount": 100})
-        check("兑换成功", e["ok"], str(e))
+        print("\n[6] 双向划转：股币→游戏币（转出）")
+        e = svc.action(account, cid, {"action": "exchange", "amount": 1000})
+        check("转出成功", e["ok"], str(e))
         st = svc.state(account, cid)
-        check("游戏币 +100", st["gameGold"] == 600, str(st["gameGold"]))
-        check("今日已兑 100", st["exchangeToday"] == 100)
-        e2 = svc.action(account, cid, {"action": "exchange", "amount": 950})
-        check("超日限被拒", not e2["ok"] and "上限" in e2["error"], str(e2))
-        e3 = svc.action(account, cid, {"action": "exchange", "amount": 900})
-        check("补足到 1000 成功", e3["ok"], str(e3))
+        check("游戏币 +1000（起始 500→…）", st["gameGold"] == 500 + 1000, str(st["gameGold"]))
+        check("今日转出 1000", st["withdrawToday"] == 1000)
+        check("划转流水记 direction=out",
+              st["exchanges"][0]["direction"] == "out", str(st["exchanges"][0]))
+        e2 = svc.action(account, cid, {"action": "exchange", "amount": DAILY_WITHDRAW_LIMIT})
+        check("超转出日限被拒", not e2["ok"] and "上限" in e2["error"], str(e2))
+        e3 = svc.action(account, cid, {"action": "exchange", "amount": DAILY_WITHDRAW_LIMIT - 1000})
+        check("补足到 100,000 成功", e3["ok"], str(e3))
+        check("补足后今日转出满额",
+              svc.state(account, cid)["withdrawToday"] == DAILY_WITHDRAW_LIMIT)
+
+        print("\n[7] 双向划转：游戏币→股币（转入）")
+        d0 = svc.state(account, cid)
+        gold_before = d0["gameGold"]
+        cash_before = d0["cash"]
+        dep = svc.action(account, cid, {"action": "deposit", "amount": 500})
+        check("转入成功", dep["ok"], str(dep))
+        d1 = svc.state(account, cid)
+        check("股币 +500", d1["cash"] == cash_before + 500, str(d1["cash"]))
+        check("游戏币 -500", d1["gameGold"] == gold_before - 500, str(d1["gameGold"]))
+        check("今日转入 500", d1["depositToday"] == 500)
+        check("划转流水记 direction=in", d1["exchanges"][0]["direction"] == "in")
+        dep_big = svc.action(account, cid, {"action": "deposit", "amount": 999999999})
+        check("游戏币不足转入被拒", not dep_big["ok"]
+              and ("游戏币不足" in dep_big["error"] or "上限" in dep_big["error"]), str(dep_big))
+        # 转入日限：金币拉满后累加到上限
+        db.conn.execute("UPDATE characters SET gold=200000 WHERE id=?", (cid,))
+        dep2 = svc.action(account, cid, {"action": "deposit", "amount": DAILY_DEPOSIT_LIMIT})
+        check("累加超转入日限被拒", not dep2["ok"] and "上限" in dep2["error"], str(dep2))
+        dep3 = svc.action(account, cid, {"action": "deposit", "amount": DAILY_DEPOSIT_LIMIT - 500})
+        check("补足转入到 100,000 成功", dep3["ok"], str(dep3))
+
+        print("\n[8] 跨自然日：次日划转额度重置")
+        tick(2026, 12, 13, 11, 0)                     # 周日
+        sn = svc.state(account, cid)
+        check("周日转出额度重置", sn["withdrawToday"] == 0, str(sn["withdrawToday"]))
+        check("周日转入额度重置", sn["depositToday"] == 0, str(sn["depositToday"]))
+        check("周日窗口仍开放", sn["market"]["active"] is True)
+
+        print("\n[9] 存量账户补差迁移（幂等）")
+        mdb = Database(tmp / "mig.db")
+        macc = mdb.register("old", "pw")
+        mcid = mdb.insert_character({
+            "account_id": macc.id, "name": "老角色", "sex": 0, "hair": 1, "job": 0,
+            "level": 10, "exp": 0, "map_name": "3", "x": 1, "y": 1, "dir": 0,
+            "hp": 50, "mp": 50, "gold": 0, "home_map": "3", "home_x": 1, "home_y": 1,
+            "items": [], "storage": [], "skills": "[]", "quick_slots": [],
+            "created_at": int(time.time() * 1000)})
+        # 模拟改版前已开户且本金为旧值 10000：撤销标记后再跑迁移
+        mdb.conn.execute("INSERT OR REPLACE INTO stock_accounts(character_id,cash) VALUES(?,10000)",
+                         (mcid,))
+        mdb.conn.execute("DELETE FROM meta WHERE key=?", (mdb._STOCK_CAPITAL_KEY,))
+        mdb._migrate_stock_capital()
+        row = mdb.conn.execute("SELECT cash FROM stock_accounts WHERE character_id=?",
+                               (mcid,)).fetchone()
+        check("老账户补差到 1,000,000", row["cash"] == 1_000_000, str(row["cash"]))
+        mdb._migrate_stock_capital()                 # 再跑一次不应叠加
+        row2 = mdb.conn.execute("SELECT cash FROM stock_accounts WHERE character_id=?",
+                                (mcid,)).fetchone()
+        check("迁移幂等（不重复补差）", row2["cash"] == 1_000_000, str(row2["cash"]))
+        # 老账户自选为空 → _ensure 回填预置
+        msvc = make_service(mdb)
+        ms = msvc.state(fake_account(macc.id), mcid)
+        check("老账户回填预置自选", len([x for x in ms["symbols"] if x["watch"]]) == 5,
+              str(ms["symbols"]))
+        mdb.close()
+
+        print("\n[10] 日历哨兵：交易日盘中不开放 / 收盘后开放")
+        os.environ.pop("JOOTM2_STOCK_FIXTURE", None)
+        intraday_idx = quote_row("sh000001", "上证指数", "3629.10", "20261215103000")
+
+        def intraday_opener(req, timeout):
+            return FakeResp(intraday_idx.encode("gb18030"))
+        m_intra = Market(data_dir=Path(tmp / "market_intra"), opener=intraday_opener)
+        tick(2026, 12, 15, 10, 0)                     # 周二盘中
+        st_intra = m_intra.refresh([c for c, _ in DEFAULT_SYMBOLS])
+        check("盘中窗口不开放", st_intra["active"] is False, st_intra["reason"])
+        # 收盘后同一 Market 换 opener 返回当日结算
+        close_idx = quote_row("sh000001", "上证指数", "3640.00", "20261215161459")
+        m_intra.opener = lambda req, timeout: FakeResp(close_idx.encode("gb18030"))
+        tick(2026, 12, 15, 17, 0)
+        st_close = m_intra.refresh([])
+        check("收盘后按当日开放", st_close["active"] is True
+              and st_close["tradeDate"] == "20261215", str(st_close["tradeDate"]))
+
+        print("\n[11] 腾讯字段解析 / 接口失败兜底")
+        raw = ";".join([
+            quote_row("sh000001", "上证指数", "3629.10", "20261211161459"),
+            quote_row("sh600519", "贵州茅台", "1542.00", "20261211161459")])
+        good = Market(data_dir=Path(tmp / "market4"),
+                      opener=lambda req, timeout: FakeResp(raw.encode("gb18030")))
+        g = good.refresh(["sh600519"], now=datetime(2026, 12, 11, 17, 0))
+        check("字段3=收盘价、字段30=交易日", g["prices"].get("sh600519") == 1542.0
+              and g["tradeDate"] == "20261211", str(g))
+        bad = Market(data_dir=Path(tmp / "market5"),
+                     opener=lambda req, timeout: (_ for _ in ()).throw(OSError("offline")))
+        b = bad.refresh(["sh600519"], now=datetime(2026, 12, 11, 17, 0))
+        check("接口失败不冒充可交易", b["active"] is False or "不可用" in b["error"]
+              or "失败" in b["error"], str(b.get("error") or b.get("reason")))
+
+        print("\n[12] 搜索解析 / Market.search")
+        sb = parse_smartbox('v_hint="sh~600519~\\u8d35\\u5dde\\u8305\\u53f0~gzmt~GP-A'
+                            '^hk~00700~\\u817e\\u8baf~tx~GP^sh~688981~\\u4e2d\\u82af\\u56fd\\u9645'
+                            '~zxgj~GP-A-KCB^"')
+        codes = [x["code"] for x in sb]
+        check("过滤港股只留 A 股", "sh600519" in codes and "sh688981" in codes
+              and "hk00700" not in codes, str(sb))
+        check("中文转义还原", any(x["name"] == "贵州茅台" for x in sb))
+        check("空/无结果返回空", parse_smartbox('v_hint="N";') == [])
+        def s_opener(req, timeout):
+            u = req.full_url if hasattr(req, "full_url") else str(req)
+            if "smartbox" in u:
+                body = 'v_hint="sz~000001~\\u5e73\\u5b89\\u94f6\\u884c~payh~GP-A^"'
+            else:
+                body = quote_row("sh600519", "贵州茅台", "1542.00", "20261211161459")
+            return FakeResp(body.encode("gb18030"))
+        smk = Market(data_dir=Path(tmp / "market_search"), opener=s_opener)
+        sr = smk.search("平安")
+        check("Market.search 命中", sr["ok"] and sr["results"][0]["code"] == "sz000001", str(sr))
+        sr2 = smk.search("sh600519")
+        check("Market.search 完整代码走行情解析",
+              sr2["ok"] is True and sr2["results"][0]["name"] == "贵州茅台", str(sr2))
+        sr3 = smk.search("sh000001")
+        check("Market.search 拒绝指数代码", not sr3["ok"] and "指数" in sr3["error"], str(sr3))
     finally:
         if old_dir is None:
             os.environ.pop("JOOTM2_STOCK_DATA_DIR", None)

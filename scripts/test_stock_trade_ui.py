@@ -2,8 +2,9 @@
 """股票模拟盘浏览器级 E2E（Playwright，Python 3.9）。
 
 真起 8091+ 本地服务（env 注入固定行情 fixture，不联网），真浏览器打开
-afk.html 股票标签页：来源标注 / 5 只收盘价 / 买入 / T+1 拒绝 / 兑换 1:1 /
-整页截图到 data/shots/stock-trade/，并断言游戏主界面无股票入口。
+afk.html 股票标签页：百万本金 / 自选 5 只 / 搜索加自选任意 A 股 / 买入 /
+T+1 拒绝 / 双向划转（转出、转入）/ 整页截图到 data/shots/stock-trade/，
+并断言游戏主界面无股票入口。
 
     D:/Python39/python.exe scripts/test_stock_trade_ui.py --shots data/shots/stock-trade
 """
@@ -82,7 +83,10 @@ def main():
     fixture.write_text(json.dumps({
         "tradeDate": "20261212",
         "prices": {"sh600519": 1542.00, "sz300750": 206.34, "sz002594": 268.10,
-                   "sh600036": 41.20, "sh601318": 55.30}}), encoding="utf-8")
+                   "sh600036": 41.20, "sh601318": 55.30, "sh601899": 18.20},
+        "names": {"sh600519": "贵州茅台", "sz300750": "宁德时代", "sz002594": "比亚迪",
+                  "sh600036": "招商银行", "sh601318": "中国平安", "sh601899": "紫金矿业"}}),
+        encoding="utf-8")
     env = os.environ.copy()
     env["JOOTM2_STOCK_FIXTURE"] = str(fixture)
     env["JOOTM2_STOCK_DATA_DIR"] = str(tmp / "market")
@@ -130,9 +134,9 @@ def main():
                 timeout=10000)
             check("来源与模拟盘标注", "腾讯免费接口" in page.inner_text("#stockSrcNote")
                   and "模拟盘" in page.inner_text("#stockSrcNote"))
-            check("5 只标的收盘价", page.locator("#stockQuotes tr").count() == 5,
+            check("预置自选 5 只", page.locator("#stockQuotes tr").count() == 5,
                   page.inner_text("#stockQuotes")[:120])
-            check("初始股币 10,000", "10,000" in page.inner_text("#stockSummary"),
+            check("百万本金", "1,000,000" in page.inner_text("#stockSummary"),
                   page.inner_text("#stockSummary"))
             check("周末沿用最后交易日价、窗口开放",
                   "已开放" in page.inner_text("#stockSummary")
@@ -141,7 +145,7 @@ def main():
                   page.inner_text("#stockMsg"))
             shot(page, "01_stock_tab")
 
-            print("\n[2] 买入 / T+1")
+            print("\n[2] 买入茅台 / T+1")
             page.select_option("#stockCode", "sh600519")
             page.fill("#stockQty", "1")
             page.once("dialog", lambda d: d.accept())
@@ -151,32 +155,77 @@ def main():
                 timeout=15000)
             check("买入成交价=收盘价", "1542" in page.inner_text("#stockMsg"),
                   page.inner_text("#stockMsg"))
-            check("股币扣减 8,458", "8,458" in page.inner_text("#stockSummary"),
+            check("股币扣减 998,458", "998,458" in page.inner_text("#stockSummary"),
                   page.inner_text("#stockSummary"))
             check("持仓与流水可见", "贵州茅台" in page.inner_text("#stockPositions")
                   and "买入" in page.inner_text("#stockTrades"))
             shot(page, "02_after_buy")
+
+            print("\n[3] 搜索自选外 A 股 → 加自选 → 买入")
+            page.fill("#stockSearch", "601899")
+            page.click("#stockSearchBtn")
+            page.wait_for_selector("[data-addwatch='sh601899']", timeout=10000)
+            check("搜索结果显示紫金矿业", "紫金矿业" in page.inner_text("#stockSearchResults"),
+                  page.inner_text("#stockSearchResults"))
+            page.once("dialog", lambda d: d.accept())
+            page.click("[data-addwatch='sh601899']")
+            page.wait_for_function(
+                "() => document.querySelector('#stockMsg').textContent.includes('自选')",
+                timeout=15000)
+            check("加自选成功", "已加入自选" in page.inner_text("#stockMsg"),
+                  page.inner_text("#stockMsg"))
+            check("自选表出现 6 行", page.locator("#stockQuotes tr").count() == 6,
+                  page.inner_text("#stockQuotes")[:200])
+            page.select_option("#stockCode", "sh601899")
+            page.fill("#stockQty", "100")
+            page.once("dialog", lambda d: d.accept())
+            page.click("#stockBuy")
+            page.wait_for_function(
+                "() => document.querySelector('#stockMsg').textContent.includes('紫金矿业')",
+                timeout=15000)
+            check("自选外股票买入成交", "18.2" in page.inner_text("#stockMsg"),
+                  page.inner_text("#stockMsg"))
+            shot(page, "03_any_stock_buy")
             page.once("dialog", lambda d: d.accept())
             page.click("#stockSell")
             page.wait_for_function(
                 "() => document.querySelector('#stockMsg').textContent.includes('T+1')",
                 timeout=15000)
             check("当日卖出被 T+1 拒绝", "T+1" in page.inner_text("#stockMsg"))
-            shot(page, "03_t1_reject")
+            shot(page, "04_t1_reject")
 
-            print("\n[3] 股币→游戏币 1:1")
+            print("\n[4] 双向划转：转出 / 转入")
             page.fill("#stockAmt", "100")
             page.once("dialog", lambda d: d.accept())
             page.click("#stockExchange")
             page.wait_for_function(
                 "() => document.querySelector('#stockMsg').textContent.includes('兑为')",
                 timeout=15000)
-            check("兑换提示 1:1", "100 股币兑为 100 游戏币" in page.inner_text("#stockMsg"),
+            check("转出提示 1:1", "100 股币兑为 100 游戏币" in page.inner_text("#stockMsg"),
                   page.inner_text("#stockMsg"))
-            check("今日已兑 100", "100" in page.inner_text("#stockSummary"))
-            shot(page, "04_after_exchange")
+            check("今日转出 100 / 100,000", "100 / 100,000" in page.inner_text("#stockSummary"),
+                  page.inner_text("#stockSummary"))
+            page.fill("#stockDepositAmt", "50")
+            page.once("dialog", lambda d: d.accept())
+            page.click("#stockDeposit")
+            page.wait_for_function(
+                "() => document.querySelector('#stockMsg').textContent.includes('游戏币兑为')",
+                timeout=15000)
+            check("转入提示 1:1", "50 游戏币兑为 50 股币" in page.inner_text("#stockMsg"),
+                  page.inner_text("#stockMsg"))
+            check("划转流水含转入/转出", "转入" in page.inner_text("#stockExchanges")
+                  and "转出" in page.inner_text("#stockExchanges"),
+                  page.inner_text("#stockExchanges"))
+            shot(page, "05_transfers")
 
-            print("\n[4] 切回与边界")
+            print("\n[5] 移除自选 / 切回与边界")
+            page.click("[data-unwatch='sh601899']")
+            page.wait_for_function(
+                "() => document.querySelector('#stockMsg').textContent.includes('移除')",
+                timeout=15000)
+            check("移除自选成功且持仓保留", "已从自选移除" in page.inner_text("#stockMsg")
+                  and "紫金矿业" in page.inner_text("#stockPositions"),
+                  page.inner_text("#stockPositions"))
             page.click("#tabAfk")
             page.wait_for_selector("#playerView:not(.hidden)", timeout=10000)
             check("切回离线修炼页", page.is_visible("#playerView")

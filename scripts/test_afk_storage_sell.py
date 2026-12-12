@@ -173,6 +173,61 @@ def main() -> int:
                 sells.append(d)
     check("item_sell 日志有记录", len(sells) >= 2, sells)
 
+    print("=== 5. 存入仓库（背包→仓库，需求 2026-12-13）===")
+    # 重新登录塞 3 件背包物（含 1 件已装备，应被剔除），再完全离线
+    sess4 = FakeSession()
+    for msg in ({"type": "login", "username": "seller", "password": "test12345"},
+                {"type": "enterGame", "name": "仓管家"},
+                {"type": "noticeOk", "name": "仓管家"}):
+        srv.on_message(sess4, json.dumps(msg, ensure_ascii=False))
+    p4 = srv.find_by_session(sess4)
+    assert p4 is not None, "重登失败"
+    it_bag5 = make_item(w2, "金创药(小量)", 900005)
+    it_bag6 = make_item(w2, "金创药(小量)", 900006)
+    it_equip = make_item(w2, "木剑", 900007)   # 武器 stdMode 匹配 U_WEAPON 槽
+    p4.bag.extend([it_bag5, it_bag6])
+    p4.equipment[1] = it_equip   # 真正走装备槽（persist 后 items 带 slot=1）
+    srv.persist(p4)
+    srv.on_disconnect(sess4)
+    # 在线拒绝
+    sess5 = FakeSession()
+    for msg in ({"type": "login", "username": "seller", "password": "test12345"},
+                {"type": "enterGame", "name": "仓管家"},
+                {"type": "noticeOk", "name": "仓管家"}):
+        srv.on_message(sess5, json.dumps(msg, ensure_ascii=False))
+    r = dash.storage_put(acct, cid, [{"source": "bag", "makeIndex": 900005}])
+    check("在线时拒绝存入", r.get("ok") is False and "在线" in str(r.get("error", "")), r)
+    srv.on_disconnect(sess5)
+    # 完全离线执行存入：混入仓库来源与非法项，应只处理背包件
+    r = dash.storage_put(acct, cid, [
+        {"source": "bag", "makeIndex": 900005},
+        {"source": "bag", "makeIndex": 900006},
+        {"source": "bag", "makeIndex": 900007},   # 已装备 → 剔除
+        {"source": "storage", "makeIndex": 900002},  # 非背包来源 → 剔除
+    ])
+    check("存入执行成功", r.get("ok") is True, r)
+    check("两件存入", r.get("stored") == 2, r)
+    check("已装备件未存入", all(x.get("makeIndex") != 900007
+                          for x in (r.get("results") or [])), r)
+    rec3 = next(c for c in db.list_characters(acct.id) if c["id"] == cid)
+    store_mis = [int(x.get("makeIndex", 0)) for x in rec3["storage"]]
+    check("仓库新增两件", 900005 in store_mis and 900006 in store_mis, store_mis)
+    check("背包件已移除", all(x.get("makeIndex") not in (900005, 900006)
+                         for x in rec3["items"] if int(x.get("slot", -1)) < 0),
+          [x.get("makeIndex") for x in rec3["items"]])
+    check("未勾选仓库件仍在", 900002 in store_mis, store_mis)
+    check("存后角色已退场", srv.world.player("仓管家") is None)
+    puts = []
+    for lf in (logdir.glob("*仓管家*.jsonl") if logdir.exists() else []):
+        for line in lf.read_text(encoding="utf-8").splitlines():
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if d.get("kind") == "storage_put":
+                puts.append(d)
+    check("storage_put 日志有记录", len(puts) >= 2, puts)
+
     print(f"\n结果: PASS {PASS} / FAIL {FAIL}")
     return 1 if FAIL else 0
 
