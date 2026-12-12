@@ -518,6 +518,7 @@ export class PlayScene extends Scene {
         // 重进游戏会重建 HUD：先收掉上一轮的活动横幅/倒计时定时器。
         clearTimeout(this._eventBannerTimer);
         clearInterval(this._eventCountdownTimer);
+        clearTimeout(this._eventChoiceTimer);
 
         const HUD_Y = 600 - 251;   // 349
 
@@ -640,6 +641,29 @@ export class PlayScene extends Scene {
         this._eventStatus = null;          // 当前展示的快照 {id,title,phase,...}
         this._eventStatusTimer = 0;        // MM:SS 本地自走
         this._eventStatusPanelOpen = false;
+
+        // 通用活动「二选一」弹窗 + 常驻「加入」小按钮（服务端 eventChoice）。
+        // 与 eventStatus 一样是纯 DOM 覆盖层；弹窗必须可点击（pointer-events:auto），
+        // 但不进 canvas 渲染热路径。文案/选项全部由服务端下发，前端不判断活动名：
+        // 回传用的消息类型也取自消息里的 replyType（服务端指定）。
+        this.eventChoiceEl = document.createElement('div');
+        this.eventChoiceEl.style.cssText = 'position:absolute;left:50%;top:210px;'
+            + 'transform:translateX(-50%);display:none;pointer-events:auto;z-index:33;'
+            + 'font-family:SimSun,serif;min-width:320px;max-width:460px;text-align:center;'
+            + 'padding:12px 16px;background:rgba(20,10,6,.94);'
+            + 'border:2px solid #b8862f;border-radius:4px;'
+            + 'box-shadow:0 0 0 2px #000,0 6px 22px rgba(0,0,0,.75);';
+        root.appendChild(this.eventChoiceEl);
+        this.eventJoinEl = document.createElement('div');
+        this.eventJoinEl.style.cssText = 'position:absolute;right:8px;top:130px;'
+            + 'display:none;pointer-events:auto;cursor:pointer;z-index:32;'
+            + 'font-family:SimSun,serif;font-size:13px;color:#ffd76a;'
+            + 'text-shadow:1px 1px 0 #000;padding:4px 10px;'
+            + 'background:rgba(20,10,6,.9);border:1px solid #b8862f;'
+            + 'border-radius:3px;white-space:nowrap;';
+        root.appendChild(this.eventJoinEl);
+        this._eventChoice = null;          // {id, choiceId, replyType, options}
+        this._eventChoiceTimer = 0;        // 弹窗自动收起（服务端 seconds）
 
         // 昼夜时段图标（原版 FState.pas:3236-3245 —— Prguse[15]早/[12]白/[13]傍/[14]晚 @ (748, Top+79)）
         // 注意：本服不需要蜡烛照明，因此只画图标，不做任何黑暗/视野渲染
@@ -3269,6 +3293,15 @@ export class PlayScene extends Scene {
                 // 重连由此恢复显示（BGM 恢复在 SoundManager 的同名 case）。
                 this._onEventStatus(msg);
                 break;
+            case 'eventChoice':
+                // 通用活动选择（参加 / 不参与）：文案、选项、回传消息类型全由
+                // 服务端下发，前端不含任何活动名判断。
+                this._onEventChoice(msg);
+                break;
+            case 'eventChoiceResult':
+                // 选择回执：只做聊天板留痕（服务端已把权威结果写进 text）。
+                if (msg.text) this._log(String(msg.text), msg.ok ? '#9fd66a' : '#c04040');
+                break;
             case 'dayChanging':
                 // 原版 SM_DAYCHANGING（ObjBase.pas:5726）连 DarkLevel 一起下发，
                 // 不只是换图标：地下地图由 _underground 覆盖成恒暗。
@@ -4787,15 +4820,89 @@ export class PlayScene extends Scene {
             if (name) this._gmSay('刷怪 ' + name + ' ' + q);
         });
 
+        // 救援（service.py:1129-1184：解卡 角色名 / 解卡 all / 卡死扫描）
+        section('救援 @解卡 角色名 | @解卡 all | @卡死扫描');
+        const rescueRow = fieldRow();
+        const rescueIn = input('角色名', 'width:140px;flex:none;');
+        rescueRow.appendChild(rescueIn);
+        const rescueBtn = btn('解卡', '', rescueRow);
+        rescueBtn.addEventListener('click', () => {
+            const n = rescueIn.value.trim();
+            if (!n) { this._log('[GM] 请填写要解卡的角色名。', '#c04040'); return; }
+            this._gmSay('解卡 ' + n);
+        });
+        const rescueAllRow = newRow();
+        btn('批量解卡', '解卡 all', rescueAllRow);
+        btn('卡死扫描', '卡死扫描', rescueAllRow);
+
+        // 离线修炼代理（service.py:1079-1124）
+        section('离线 @离线 grant 角色名 分钟 | @离线 watch [角色名]');
+        const grantRow = fieldRow();
+        const grantNameIn = input('角色名', 'width:120px;flex:none;');
+        const grantMinIn = input('分钟', 'width:64px;flex:none;');
+        grantMinIn.value = '60';
+        grantRow.append(grantNameIn, grantMinIn);
+        const grantBtn = btn('加时长', '', grantRow);
+        grantBtn.addEventListener('click', () => {
+            const n = grantNameIn.value.trim();
+            const m = parseInt(grantMinIn.value.replace(/[^0-9]/g, ''), 10);
+            if (!n || !(m > 0)) {
+                this._log('[GM] 请填写角色名与正数分钟。', '#c04040');
+                return;
+            }
+            this._gmSay('离线 grant ' + n + ' ' + m);
+        });
+        const watchRow = fieldRow();
+        const watchIn = input('角色名(空=停止跟踪)', 'width:150px;flex:none;');
+        watchRow.appendChild(watchIn);
+        const watchBtn = btn('跟踪观战', '', watchRow);
+        watchBtn.addEventListener('click', () => {
+            const n = watchIn.value.trim();
+            this._gmSay('离线 watch' + (n ? ' ' + n : ''));   // 空参数=停止观战
+        });
+        const afkRow = newRow();
+        btn('代理列表', '离线 list', afkRow);
+
+        // AI Bot（service.py:1185-1206）
+        section('机器人 @机器人 list | reload | 名字 台词');
+        const botRow = newRow();
+        btn('列表', '机器人 list', botRow);
+        btn('重建', '机器人 reload', botRow);
+        const botSayRow = fieldRow();
+        const botNameIn = input('Bot 名', 'width:110px;flex:none;');
+        const botLineIn = input('台词');
+        botSayRow.append(botNameIn, botLineIn);
+        const botSayBtn = btn('发言', '', botSayRow);
+        botSayBtn.addEventListener('click', () => {
+            const n = botNameIn.value.trim();
+            const t = botLineIn.value.trim();
+            if (!n || !t) {
+                this._log('[GM] 请填写 Bot 名与台词。', '#c04040');
+                return;
+            }
+            this._gmSay('机器人 ' + n + ' ' + t);
+        });
+
+        // 活动（mod 指令固定列出，经 mod_logic.on_gm 转发 service.py:1210）
+        section('活动 @攻城 start | stop | status | reload');
+        const siegeRow = newRow();
+        btn('攻城·开始', '攻城 start', siegeRow);
+        btn('攻城·结束', '攻城 stop', siegeRow);
+        btn('攻城·状态', '攻城 status', siegeRow);
+        btn('攻城·重载', '攻城 reload', siegeRow);
+        section('活动 @入侵 start | stop | status | reload');
+        const invRow = newRow();
+        btn('入侵·开始', '入侵 start', invRow);
+        btn('入侵·结束', '入侵 stop', invRow);
+        btn('入侵·状态', '入侵 status', invRow);
+        btn('入侵·重载', '入侵 reload', invRow);
+
         // 系统
         section('系统');
         const sysRow = newRow();
         btn('托管开关', '托管', sysRow);
         btn('托管·安全', '托管 安全', sysRow);
         btn('托管·效率', '托管 效率', sysRow);
-        btn('机器人列表', '机器人 list', sysRow);
-        btn('重建机器人', '机器人 reload', sysRow);
-        btn('离线代理列表', '离线 list', sysRow);
         btn('GM 帮助', '帮助', sysRow);
 
         const tip = document.createElement('div');
@@ -5010,6 +5117,92 @@ export class PlayScene extends Scene {
             el.appendChild(hint);
         }
         el.style.display = 'block';
+    }
+
+    /**
+     * 通用活动选择（eventChoice 消息）。两种形态，全由服务端 mode 决定：
+     *   mode="prompt"（默认）：居中二选一/多选一弹窗，seconds 秒后自动收起
+     *     （未作答 = 服务端默认策略，前端不做任何猜测）；
+     *   mode="join"：右下角常驻小按钮，只有一个「加入」选项，点了就发；
+     * cancel:true → 弹窗与常驻按钮一起收掉（活动结束 / 新一轮询问）。
+     * 回传用消息里 replyType 指定的类型（缺省 eventChoiceReply），前端不硬编码
+     * 任何活动名或指令名——与 eventNotice / eventCountdown 同一套「零活动代码」约定。
+     */
+    _onEventChoice(msg) {
+        const popup = this.eventChoiceEl;
+        const badge = this.eventJoinEl;
+        clearTimeout(this._eventChoiceTimer);
+        this._eventChoiceTimer = 0;
+        if (msg.cancel) {
+            this._eventChoice = null;
+            if (popup) { popup.style.display = 'none'; popup.replaceChildren(); }
+            if (badge) badge.style.display = 'none';
+            return;
+        }
+        const opts = Array.isArray(msg.options) ? msg.options : [];
+        const state = {
+            id: String(msg.id || ''),
+            choiceId: String(msg.choiceId || ''),
+            replyType: String(msg.replyType || 'eventChoiceReply'),
+            options: opts,
+        };
+        const send = (oid, label) => {
+            this.conn.send(state.replyType, {
+                id: state.id, choiceId: state.choiceId, option: String(oid),
+            });
+            this._log(`[${String(msg.title || '活动')}] 已选择：${label}`, '#ffd76a');
+        };
+        const mkBtn = (o) => {
+            const label = String(o.label || o.id || '确定');
+            const b = document.createElement('button');
+            b.textContent = label;
+            b.style.cssText = 'margin:8px 6px 0;padding:4px 14px;cursor:pointer;'
+                + 'font-family:SimSun,serif;font-size:14px;color:#f2e4c0;'
+                + 'background:#3a2416;border:1px solid #b8862f;border-radius:3px;'
+                + 'text-shadow:1px 1px 0 #000;';
+            b.addEventListener('click', () => {
+                if (popup) popup.style.display = 'none';
+                if (badge) badge.style.display = 'none';
+                send(o.id, label);
+            });
+            return b;
+        };
+        if (String(msg.mode || 'prompt') === 'join') {
+            // 常驻小按钮：活动期间「本场不参与者」的中途加入入口
+            if (!badge) return;
+            this._eventChoice = state;
+            const label = opts.length ? String(opts[0].label || '参加') : '参加';
+            badge.textContent = `${String(msg.title || '活动')} · ${label}`;
+            badge.title = String(msg.text || '');
+            badge.onclick = () => {
+                badge.style.display = 'none';
+                send(opts.length ? opts[0].id : 'join', label);
+            };
+            badge.style.display = 'block';
+            return;
+        }
+        if (!popup) return;
+        this._eventChoice = state;
+        popup.replaceChildren();
+        const title = document.createElement('div');
+        title.textContent = String(msg.title || '活动');
+        title.style.cssText = 'font-size:17px;color:#ffd76a;letter-spacing:2px;'
+            + 'margin-bottom:6px;text-shadow:1px 1px 0 #000;';
+        const text = document.createElement('div');
+        text.textContent = String(msg.text || '');
+        text.style.cssText = 'font-size:13px;color:#f2e4c0;line-height:19px;'
+            + 'white-space:pre-wrap;text-shadow:1px 1px 0 #000;';
+        const row = document.createElement('div');
+        row.style.cssText = 'display:flex;justify-content:center;flex-wrap:wrap;';
+        for (const o of opts) row.appendChild(mkBtn(o));
+        popup.replaceChildren(title, text, row);
+        popup.style.display = 'block';
+        const secs = Math.max(0, Number(msg.seconds) || 0);
+        if (secs > 0) {
+            this._eventChoiceTimer = setTimeout(() => {
+                if (popup.isConnected) popup.style.display = 'none';
+            }, secs * 1000);
+        }
     }
 
     _renderSysMsgs() {
@@ -7683,6 +7876,7 @@ export class PlayScene extends Scene {
         clearTimeout(this._eventBannerTimer);
         clearInterval(this._eventCountdownTimer);
         clearInterval(this._eventStatusTimer);
+        clearTimeout(this._eventChoiceTimer);
         if (this.touch) { this._destroyTouchControls(); }
         if (this.statusBars) { this.statusBars.destroy(); this.statusBars = null; }
         if (this.edgeGesture) { this.edgeGesture.destroy(); this.edgeGesture = null; }

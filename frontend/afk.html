@@ -720,12 +720,12 @@ async function stockRefresh() {
         if (!d.ok) { msg($('stockMsg'), d.error, 'err'); return; }
         msg($('stockMsg'), d.market.reason, d.market.active ? 'ok' : 'err');
         $('stockSrcNote').textContent = d.market.sourceNote +
-            (d.market.tradeDate ? ` 当前交易日 ${d.market.tradeDate}。` : '');
+            (d.market.tradeDate ? ` 收盘价交易日 ${d.market.tradeDate}。` : '');
         $('stockSummary').innerHTML = kv([
             ['股币余额', fmtNum(d.cash)],
             ['游戏金币', fmtNum(d.gameGold)],
             ['今日已兑', `${fmtNum(d.exchangeToday)} / ${fmtNum(d.exchangeLimit)} 股币`],
-            ['交易窗口', d.market.active ? '已开放（当日新收盘价）' : '未开放'],
+            ['交易窗口', d.market.active ? '已开放' : '未开放（交易日 16:00 后）'],
         ]);
         const sel = $('stockCode');
         sel.innerHTML = d.symbols.map(s =>
