@@ -235,18 +235,33 @@
                         </div>
                         <hr style="border:none;border-top:1px solid var(--line);margin:14px 0">
                         <div class="row">
-                            <div><label>离线仓库管理（角色不在线、且不在离线修炼时可卖出）</label></div>
+                            <div><label>离线仓库管理（角色不在线、且不在离线修炼时可卖出/存入）</label></div>
                             <div style="flex:0 0 auto;align-self:flex-end"><button id="invRefresh">刷新物品</button></div>
                         </div>
                         <div class="inv-tabs" id="invTabs">
                             <button data-src="storage" class="sel">仓库</button>
                             <button data-src="bag">背包</button>
                             <button data-src="equipment">已装备（只读）</button>
+                            <div style="flex:1"></div>
+                            <div style="align-self:center;display:flex;gap:6px;align-items:center">
+                                <label for="invSort" style="margin:0">排序</label>
+                                <select id="invSort" style="width:auto">
+                                    <option value="default">默认（槽位）</option>
+                                    <option value="price_desc">估价 高→低</option>
+                                    <option value="price_asc">估价 低→高</option>
+                                    <option value="name">名称</option>
+                                    <option value="dura_asc">耐久 低→高</option>
+                                    <option value="dura_desc">耐久 高→低</option>
+                                </select>
+                            </div>
                         </div>
                         <div class="inv-list" id="invList"><div class="inv-empty">点「刷新物品」加载</div></div>
                         <div class="row" style="margin-top:8px;align-items:center">
                             <div class="subnote" id="invPicked">已勾选 0 件</div>
-                            <div style="flex:0 0 auto"><button class="danger" id="invSell">卖出勾选</button></div>
+                            <div style="flex:0 0 auto;display:flex;gap:8px">
+                                <button id="invPut" class="hidden">存入仓库</button>
+                                <button class="danger" id="invSell">卖出勾选</button>
+                            </div>
                         </div>
                         <div class="subnote" id="invMsg"></div>
                         <hr style="border:none;border-top:1px solid var(--line);margin:14px 0">
@@ -269,8 +284,14 @@
                 <div class="grid" id="stockSummary"></div>
             </div>
             <div class="card">
-                <h2>收盘价 · 固定 5 只标的</h2>
-                <div id="stockTableWrap"><table><thead><tr><th>标的</th><th>代码</th><th>收盘价</th></tr></thead>
+                <h2>收盘价 · 自选标的（全市场 A 股可搜）</h2>
+                <div class="row" style="margin-bottom:10px">
+                    <div style="flex:1"><label>搜索股票（名称 / 拼音 / 6 位代码）</label>
+                        <input id="stockSearch" type="text" placeholder="如：中国平安、maotai、688981" style="width:100%"></div>
+                    <div style="flex:0 0 auto;align-self:flex-end"><button id="stockSearchBtn">搜索</button></div>
+                </div>
+                <div class="sub" id="stockSearchResults" style="margin-bottom:8px"></div>
+                <div id="stockTableWrap"><table><thead><tr><th>标的</th><th>代码</th><th>收盘价</th><th>交易日</th><th>自选</th></tr></thead>
                     <tbody id="stockQuotes"></tbody></table></div>
                 <div class="row" style="margin-top:12px">
                     <div><label>标的</label><select id="stockCode"></select></div>
@@ -278,15 +299,17 @@
                     <div style="flex:0 0 auto"><button id="stockBuy">买入</button></div>
                     <div style="flex:0 0 auto"><button id="stockSell" class="danger">卖出</button></div>
                 </div>
-                <div class="sub" style="margin-top:8px">只在交易日 16:00 后按当日收盘价成交；手续费 0，T+1（当日买入次日才可卖）。</div>
+                <div class="sub" style="margin-top:8px">不限标的：自选之外任意沪深京 A 股搜到加自选即可买卖；只在交易日 16:00 后按当日收盘价成交（周末/节假日沿用最后交易日收盘价）；手续费 0，T+1（当日买入次日才可卖）；停牌股沿用其自身最后收盘价（见交易日列）。</div>
             </div>
             <div class="card">
                 <h2>持仓 / 成交流水</h2>
                 <div id="stockPositions" class="sub"></div>
                 <div id="stockTrades" style="margin-top:10px"></div>
                 <div class="row" style="margin-top:12px">
-                    <div><label>兑为游戏币（股币，1:1 单向，每日上限 1000）</label><input id="stockAmt" type="number" min="1" value="100"></div>
-                    <div style="flex:0 0 auto"><button id="stockExchange" class="gold">兑换</button></div>
+                    <div><label>转出：股币 → 游戏币（1:1，每日上限 100,000）</label><input id="stockAmt" type="number" min="1" value="1000"></div>
+                    <div style="flex:0 0 auto"><button id="stockExchange" class="gold">转出</button></div>
+                    <div><label>转入：游戏币 → 股币（1:1，每日上限 100,000）</label><input id="stockDepositAmt" type="number" min="1" value="1000"></div>
+                    <div style="flex:0 0 auto"><button id="stockDeposit">转入</button></div>
                 </div>
                 <div id="stockExchanges" class="sub" style="margin-top:8px"></div>
             </div>
@@ -580,8 +603,27 @@ const EVENT_LABEL = {
 let INV_TAB = 'storage';
 let INV_DATA = null;                    // 最近一次 view 返回
 let INV_PICKS = new Set();              // key = source + ':' + makeIndex（临时内存态）
+let INV_SORT = 'default';               // 列表排序（2026-12-13 需求：仓库可排序）
 
 function invKey(src, mi) { return src + ':' + mi; }
+
+function invSortedRows(rows) {
+    if (INV_SORT === 'default') return rows;
+    // 空槽（装备页签的 null 行）排到末尾，比较器只处理有效行
+    const live = rows.filter(Boolean);
+    const dead = rows.length - live.length;
+    const cmp = {
+        price_desc: (a, b) => (b.sellPrice || 0) - (a.sellPrice || 0),
+        price_asc: (a, b) => (a.sellPrice || 0) - (b.sellPrice || 0),
+        name: (a, b) => String(a.name || '').localeCompare(String(b.name || ''), 'zh'),
+        dura_asc: (a, b) => (a.dura || 0) - (b.dura || 0),
+        dura_desc: (a, b) => (b.dura || 0) - (a.dura || 0),
+    }[INV_SORT];
+    if (!cmp) return rows;
+    const out = live.slice().sort(cmp);
+    for (let i = 0; i < dead; i++) out.push(null);
+    return out;
+}
 
 function invRender() {
     const box = $('invList');
@@ -589,7 +631,7 @@ function invRender() {
         box.innerHTML = '<div class="inv-empty">' + esc((INV_DATA && INV_DATA.error) || '加载失败') + '</div>';
         return;
     }
-    const rows = INV_DATA[INV_TAB] || [];
+    const rows = invSortedRows(INV_DATA[INV_TAB] || []);
     if (!rows.length) {
         box.innerHTML = '<div class="inv-empty">（空）</div>';
     } else {
@@ -621,6 +663,8 @@ function invRender() {
     }
     document.querySelectorAll('#invTabs button').forEach(b =>
         b.classList.toggle('sel', b.dataset.src === INV_TAB));
+    // 「存入仓库」只在背包页签出现（本需求：背包件可后台存仓）
+    $('invPut').classList.toggle('hidden', INV_TAB !== 'bag');
     invUpdateCount();
 }
 
@@ -646,6 +690,32 @@ $('invRefresh').onclick = invRefresh;
 document.querySelectorAll('#invTabs button').forEach(b => {
     b.onclick = () => { INV_TAB = b.dataset.src; invRender(); };
 });
+$('invSort').onchange = () => { INV_SORT = $('invSort').value; invRender(); };
+
+$('invPut').onclick = async () => {
+    const cid = $('charSel').value;
+    if (!cid || INV_PICKS.size === 0) { msg($('invMsg'), '请先在背包页签勾选要存入的物品', 'err'); return; }
+    const picks = [];
+    let bad = 0;
+    INV_PICKS.forEach(key => {
+        const i = key.indexOf(':');
+        const src = key.slice(0, i);
+        if (src !== 'bag') { bad++; return; }
+        picks.push({ source: 'bag', makeIndex: Number(key.slice(i + 1)) });
+    });
+    if (!picks.length) { msg($('invMsg'), '只能存入背包里的物品（切换到背包页签再勾选）', 'err'); return; }
+    const skipNote = bad ? `（已忽略 ${bad} 件非背包勾选）` : '';
+    if (!confirm(`将让角色真实走到仓库NPC，把勾选的 ${picks.length} 件背包物品存入仓库。${skipNote}`)) return;
+    msg($('invMsg'), '执行中，请稍候…');
+    try {
+        const d = await api('/api/dash/storage/put', jsonOpts({ charId: Number(cid), picks }));
+        if (d.ok === false) { msg($('invMsg'), '✗ ' + (d.error || '存入失败'), 'err'); return; }
+        const lines = (d.results || []).map(r =>
+            (r.ok ? '✓ ' + r.name : '✗ ' + (r.name || '?') + ' ' + (r.reason || '')));
+        msg($('invMsg'), `存入 ${d.stored} / 失败 ${d.failed} · 仓库 ${d.storageCount || '-'}/39 格｜` + lines.join('；'), 'ok');
+        await invRefresh();
+    } catch (e) { msg($('invMsg'), '请求失败：' + e.message, 'err'); }
+};
 
 $('invSell').onclick = async () => {
     const cid = $('charSel').value;
@@ -724,15 +794,26 @@ async function stockRefresh() {
         $('stockSummary').innerHTML = kv([
             ['股币余额', fmtNum(d.cash)],
             ['游戏金币', fmtNum(d.gameGold)],
-            ['今日已兑', `${fmtNum(d.exchangeToday)} / ${fmtNum(d.exchangeLimit)} 股币`],
+            ['今日转出', `${fmtNum(d.withdrawToday)} / ${fmtNum(d.withdrawLimit)} 股币`],
+            ['今日转入', `${fmtNum(d.depositToday)} / ${fmtNum(d.depositLimit)} 股币`],
             ['交易窗口', d.market.active ? '已开放' : '未开放（交易日 16:00 后）'],
         ]);
         const sel = $('stockCode');
+        const keep = sel.value;
         sel.innerHTML = d.symbols.map(s =>
-            `<option value="${esc(s.code)}">${esc(s.name)}（${esc(s.code)}）</option>`).join('');
+            `<option value="${esc(s.code)}">${esc(s.name)}（${esc(s.code)}）${s.watch ? '' : ' *持仓'}</option>`).join('');
+        if (keep && d.symbols.some(s => s.code === keep)) sel.value = keep;
         $('stockQuotes').innerHTML = d.symbols.map(s =>
             `<tr><td>${esc(s.name)}</td><td>${esc(s.code)}</td><td>${esc(
-              d.market.prices[s.code] != null ? d.market.prices[s.code].toFixed(2) : '-')}</td></tr>`).join('');
+              d.market.prices[s.code] != null ? d.market.prices[s.code].toFixed(2) : '-')}</td>` +
+            `<td>${esc(d.market.dates && d.market.dates[s.code] || d.market.tradeDate || '-')}</td>` +
+            `<td>${s.watch
+              ? `<button class="danger" data-unwatch="${esc(s.code)}">移除</button>`
+              : `<button data-watch="${esc(s.code)}">加自选</button>`}</td></tr>`).join('');
+        document.querySelectorAll('[data-unwatch]').forEach(b =>
+            b.onclick = () => stockAction('del_watch', { code: b.dataset.unwatch }));
+        document.querySelectorAll('[data-watch]').forEach(b =>
+            b.onclick = () => stockAction('add_watch', { code: b.dataset.watch }));
         const stockNames = Object.fromEntries(d.symbols.map(s => [s.code, s.name]));
         $('stockPositions').textContent = d.positions.length
             ? '持仓：' + d.positions.map(p =>
@@ -745,24 +826,50 @@ async function stockRefresh() {
                   + `<td>${t.cash_delta}</td><td>${t.pnl}</td></tr>`).join('') + '</tbody></table>'
             : '<div class="sub">暂无成交流水。</div>';
         $('stockExchanges').textContent = d.exchanges.length
-            ? '兑换流水：' + d.exchanges.map(e => `${fmtTime(e.ts)} ${e.amount} 股币 → ${e.gold} 游戏币`).join('；')
-            : '兑换流水：空';
+            ? '划转流水：' + d.exchanges.map(e => `${fmtTime(e.ts)} ${e.direction === 'in'
+                ? `${e.amount} 游戏币 → ${e.gold} 股币（转入）`
+                : `${e.amount} 股币 → ${e.gold} 游戏币（转出）`}`).join('；')
+            : '划转流水：空';
         STOCK_LOADED = true;
     } catch (e) { msg($('stockMsg'), '刷新失败：' + e.message, 'err'); }
 }
-async function stockAction(action) {
+async function stockSearch() {
+    const q = $('stockSearch').value.trim();
+    if (!q) return;
+    $('stockSearchResults').textContent = '搜索中…';
+    try {
+        const d = await api(`/api/stock/search?token=${encodeURIComponent(TOKEN)}&q=${encodeURIComponent(q)}`);
+        if (!d.ok) { $('stockSearchResults').textContent = d.error || '未找到结果。'; return; }
+        const cid = $('charSel').value;
+        $('stockSearchResults').innerHTML = (d.results || []).map(s =>
+            `<button data-addwatch="${esc(s.code)}" data-cid="${esc(cid)}">${esc(s.name)} ${esc(s.code)}</button>`).join(' ')
+            || '无匹配结果';
+        document.querySelectorAll('[data-addwatch]').forEach(b => b.onclick = () =>
+            stockAction('add_watch', { code: b.dataset.addwatch }));
+    } catch (e) { $('stockSearchResults').textContent = '搜索失败：' + e.message; }
+}
+async function stockAction(action, extra) {
     const cid = $('charSel').value;
     if (!cid) return;
     const body = { token: TOKEN, charId: Number(cid), action };
+    if (extra && extra.code) body.code = extra.code;
     if (action === 'buy' || action === 'sell') {
         body.code = $('stockCode').value;
         body.qty = Number($('stockQty').value);
-    } else {
+    } else if (action === 'exchange') {
         body.amount = Number($('stockAmt').value);
+    } else if (action === 'deposit') {
+        body.amount = Number($('stockDepositAmt').value);
     }
-    if (!confirm(action === 'exchange'
-        ? `确认把 ${body.amount} 股币按 1:1 兑为游戏币？（每日上限 1000，不可反向兑换）`
-        : `确认按当日收盘价${action === 'buy' ? '买入' : '卖出'} ${body.qty} 股？（无手续费，T+1）`)) return;
+    const tips = {
+        exchange: `确认把 ${body.amount} 股币按 1:1 转为游戏币？（每日转出上限 100,000）`,
+        deposit: `确认把 ${body.amount} 游戏币按 1:1 转为股币？（每日转入上限 100,000）`,
+        buy: `确认按当日收盘价买入 ${body.qty} 股？（无手续费，T+1）`,
+        sell: `确认按当日收盘价卖出 ${body.qty} 股？（无手续费，T+1）`,
+        add_watch: `确认把 ${body.code} 加入自选？`,
+        del_watch: `确认从自选移除 ${body.code}？（持仓与交易不受影响）`,
+    };
+    if (!confirm(tips[action] || '确认执行？')) return;
     msg($('stockMsg'), '操作中…');
     try {
         const d = await api('/api/stock/action', jsonOpts(body));
@@ -775,6 +882,9 @@ async function stockAction(action) {
 $('stockBuy').onclick = () => stockAction('buy');
 $('stockSell').onclick = () => stockAction('sell');
 $('stockExchange').onclick = () => stockAction('exchange');
+$('stockDeposit').onclick = () => stockAction('deposit');
+$('stockSearchBtn').onclick = () => stockSearch();
+$('stockSearch').addEventListener('keydown', e => { if (e.key === 'Enter') stockSearch(); });
 
 $('gmBtn').onclick = async () => {
     try {
