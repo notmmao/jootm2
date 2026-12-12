@@ -439,3 +439,44 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **前端** `frontend/afk.html`：高级面板加「离线仓库管理」区——仓库/背包/已装备（只读）三 tab、逐件勾选（内存态 Set、刷新即清）、估价/保护类显示、卖出确认（保护类单独提示）、逐件结果与余额反馈；沿用现有 `.card/.row/button` 风格；新增 `.inv-*` 样式纳入 `@media(max-width:520px)` 竖屏适配（tab 均分换行、清单横滚、卖出按钮整行）。
 - **回归**：新增 `scripts/test_afk_storage_sell.py` 17/0（查看/门禁在线+修炼拒绝/保护类提醒确认/真实取物卖出+item_sell 日志/逐件隔离/退场）、`scripts/test_afk_storage_ui.py` 9/0（Playwright：三 tab、只读装备、竖屏 375×812 无横溢、无 pageerror）；截图 `data/shots/afk-storage-ui/` 3 张。既有 `test_pyserver` 152/0、`test_afk_supply` 113/0、`test_afk_fix296` 54/0、`test_afk_offline` 57/0、`test_afk_log` 50/0、`test_afk_maintain` 53/0 全绿；py_compile 全通过。
 - **状态**：改动留工作区，未提交、未部署，等用户明说。
+
+## §300 GM 大地图看人 + 在线列表传送（2026-12-12，拍板方案 GM-MAP-TELEPORT-PLAN-20261212）
+- **边界**：只改游戏客户端（PlayScene / TradePartyUI）与 pyserver；**未改 `frontend/afk.html`**。不碰 GM 既有「点击大地图传送」与系统菜单 `@移动`，新入口并存。方案见 `docs/GM-MAP-TELEPORT-PLAN-20261212.md`，无未决项。
+- **服务端**：`pyserver/handlers_social.py:27` 把 `gmMapPlayers` / `gmTeleportTo` 纳入 `SOCIAL_TYPES`；`:669` `_gm_landing_near` 按切比雪夫环优先 3→4→5 格选可走/未占/非闭门格（全占才 1/2/6 兜底并在提示注明）；`:689` `_gm_reject` 统一记 `gm_denied` + 系统提示；`:701` `_gm_map_players` 只回 GM 当前图其他玩家 `name/x/y` 一次性快照；`:729` `_gm_teleport_to` 服务端算落点后调用既有 `_gm_command('移动 …')`，同图/跨图能力、`SpaceMove` 特效、`changeMap` 快照与既有 `gm` 审计全部复用，另记 `gm_teleport_to`（含目标名/落点/距离）。`pyserver/service.py:214` 注册两条 handler，`MIGRATED_TYPES` 自动同步。
+- **客户端**：`frontend/scene/PlayScene.mjs:309` 加 GM 玩家快照状态；`:3728` 打开大地图时仅 GM 发一次 `gmMapPlayers`（关图/换图/收到传送回执即清空，不轮询）；`:3972` 在同图大地图上画紫色环点 + 名字（普通账号整段无数据）；`:3218` 消费快照与传送回执，成功即 `_cancelNav`。`frontend/ui/TradePartyUI.mjs:619` 只在 `self.gm` 且他人行追加「传送」（自己行/普通账号外观不变），点击先取消导航再发 `gmTeleportTo`，邀请组队按钮与「队伍中」态保留。
+- **验证（新增）**：`D:/Python310/python.exe scripts/test_gm_map_teleport.py` **28/0**（快照范围/最小字段、非 GM 两类负例拒绝、3~5 格可通行不重叠、跨图沿用 @移动、目标自己拒绝、gm/gm_teleport_to/gm_denied 审计）；`D:/Python39/python.exe scripts/test_gm_map_teleport_ui.py --shots data/shots/gm-map-teleport` **25/0**（GM/普通按钮态、开图只发一次请求、紫色标注像素、点击取消导航、落点 dist=3、无 pageerror）。`node --check` 两个 `.mjs` OK；`py_compile` 两个 `.py` OK。
+- **验证（回归）**：`test_trade_party.py` 62/0、`test_trade_party_ui.py` 24/24、`test_bigmap_nav.py` 19/19；`test_all_messages.py` 补入两条新消息后回到已知 4 类消息清单缺口（afk/onlineList/queryUserState/tokenLogin），其余 120/3、Bot 9/1、魔法 PvP 39/1 与 修炼点 trio 均为改动前既有 FAIL；`test_multiplayer_features.py` 42/1（队员断线保队）、`test_multiplayer_ui.py` 19~20/22（13 槽 tooltip / Ctrl+右键）亦为既有失败，未因本需求新增。
+- **证据**：整页截图 `data/shots/gm-map-teleport/`（01 GM 列表邀请+传送、02 大地图紫色玩家标注、03 传送后落点 (286,615) 距目标 3 格、04 普通列表无传送、05 普通大地图无标注）。
+- **状态**：改动留工作区，未 git commit、未部署、未上线；仓库既有文件为 LF（core.autocrlf=false），保持原换行避免整文件 diff。
+
+## §301 afk.html 去掉「本次修炼（进行中）」块（2026-12-12，拍板方案 AFK-STATUS-BLOCK-PLAN-20261212）
+- **需求**：角色已离线，afk 页面下方仍显示「本次修炼（进行中）」块——内容不对且无有效信息，去掉即可。方案见 `docs/AFK-STATUS-BLOCK-PLAN-20261212.md`，无未决项。与 §300 同轮并行完成；§300 的「未改 afk.html」指 GM 传送需求本身边界，本需求是另一独立改动。
+- **前端改动（纯展示层）**：`frontend/afk.html` 删除整个「本次修炼（进行中）」卡片（含 `afkRunning` 数据网格、块内按钮与说明）；「中止修炼 / 取消计划」能力保留——按钮移到顶部操作行 `#cancelPlanBtn`（`hidden` 类随 `run || d.plan` 切换），`$('cancelPlanBtn').onclick = stopAfk` 复用原 `stopAfk`，高级区 `#advStop` 入口不动。横幅无计划文案由「可点下方按钮取消」改为「可点上方「中止修炼 / 取消计划」取消」。数据接口零改动。
+- **验证（新增）**：`scripts/test_afk_status_block_ui.py`（由临时探针 `data/tmp/_tmp_afk_status_probe.py` 转正，修正 ROOT 基准与临时库路径、清调试输出）Playwright 3.9 **27 PASS / 0 FAIL**：离线无计划 / 在线未修炼 / 有待生效计划 / 取消计划 / 离线修炼中 / 中止修炼 / GM 总览七态均无该块与 `afkRunning` 容器；横幅按态正确显示；中止能力（新入口 + 高级区 `advStop`）两路可用；上次报告 / 修炼时长 / 高级功能 / 离线仓库管理 / GM 视图照常显示；全程无 JS 异常。`py_compile` OK。
+- **证据**：整页截图 `data/shots/afk-status-block/` 7 张（01 离线无计划 / 02 在线 / 03 有计划 / 04 advStop 取消后 / 05 修炼中 / 06 中止后 / 07 GM 总览），基线对照 `data/shots/afk-status-block-baseline/01_00_baseline_offline_no_plan.png`（改前有该块）。
+- **状态**：改动留工作区，未提交、未部署。
+
+## §302 U4 刷怪数值：P0 修复后加速长跑 A/B 复核完成（2026-12-12 23:37）
+
+- **背景**：`docs/U4-SPAWN-TUNING-ADVICE-20261212.md` 原标注「缺修复后长跑数据」，本轮补齐。中断任务实为 `scripts/sim_afk_accel_longrun.py`（虚拟时钟+100ms 节拍，压缩墙钟不改游戏内 4h 窗口）——上一会话启动的 legacy 模式长跑进程（PID 9512）在后台持续运行至 23:37 自然完成，并非真正中断；核查中一度误判为「跑到 2/3 卡住」，经 PowerShell 查进程命令行确认后在原进程上等其收尾，未重启（脚本每次运行会清空日志目录，重启将丢失已完成的 8 游戏小时数据）。
+- **A/B 口径**：legacy=monkeypatch 回退 63fc230 前尸体重生行为，fixed=修复版；三角色（燕赤霞道士 D601 / 叶奈法法师 D001 / 测试1战士 D601）× 4 游戏小时，seed=42，档位/落点/装备/补药全同口径。结果 `data/tmp/u4/{legacy,fixed}/result.json`（gitignored）。
+- **结果**：经验/时 legacy→fixed 燕 39028→45959、叶 42435→84216、测 67203→70248（三角色全升）；零经验% 燕 62.9→59.2、叶 47.8→15.0、测 56.2→56.2。判定（AFK-LOG-OPTIMIZE-PLAN 规则6/4.5）：①**P0 修复有效**，D001 法师零经验降至 15%（优于历史基线27%）、击杀翻倍；②D601 道士/战士零经验仍高但修复前后几乎无差，属另有成因（补给占时 63~73%），不属重复开药方。
+- **结论**：seed=42 单点样本，按规则7「小样本不外推」——**刷怪数值（E603/D405）维持不建议立即改**，是否做偏离原版的配置层实验仍待用户拍板。本轮未改业务代码/数值、未新增回归（夹具只读不改 pyserver），未提交、未部署。
+- **文档**：`docs/U4-SPAWN-TUNING-ADVICE-20261212.md` 新增第六节「加速长跑 A/B 复核结果」+ 更新结论先行第2/3条 + 第七节不确定项修正；CRLF 保持一致。
+
+## §303 股票模拟盘（2026-12-12，方案 STOCK-TRADE-PLAN-20261212）
+- **边界**：只在 afk.html 新增「股票 · 模拟盘」标签页，游戏主界面 `index.html` 无任何股票入口；不接真实券商/资金流。规则按方案 4.1 推荐默认：初始股币 10000（一次性）、手续费 0、T+1、固定 5 只 A 股、16:00 后按收盘价成交、股币→游戏币单向 1:1 每日上限 1000。合规口径：标注腾讯免费接口来源 + 「本服模拟盘」、日拉一次、不转售、商用前咨询律师；用户已拍板接受灰区自用。
+- **行情**：`pyserver/stock.py` 新增 `Market`——腾讯 `qt.gtimg.cn/q=` 单请求批量取 5 只，GB18030 解码，字段 3=收盘价、字段 30 前 8 位=`trade_date`（实测茅台 1542.00 / 20261211）；按 `trade_date` 唯一键去重，同日复用缓存，周末快照不再开放新结算日；接口失败/未到 16:00 明确提示且绝不拿旧价冒充当日收盘价。测试缝：`JOOTM2_STOCK_FIXTURE` / `JOOTM2_STOCK_DATA_DIR` 仅测试进程注入，生产只读真实接口。
+- **账本**：`pyserver/db.py` 新增 `stock_accounts / stock_positions（按买入日分批，支撑 T+1）/ stock_trades / stock_exchanges` 四表，不动 `characters` 原结构；`pyserver/stock.py::StockService` 用同一 `db.conn` 事务完成买卖/持仓/股币/金币与流水，在线角色金币同步刷新。成交按 `round(price*qty)` 整股币，盈亏 = 卖出收入−分批成本。`pyserver/service.py` 挂 `self.stock` 并注册 `GET /api/stock/state`、`POST /api/stock/action`（复用 token 门禁与角色归属校验），前端不直连外部接口。
+- **前端** `frontend/afk.html`：标签切换 + 来源/模拟盘标注 + 5 只收盘价表 + 买入/卖出/兑换 + 持仓/20 条流水/兑换流水；竖屏沿用现有 `.card/.row` 与横滚表格；操作回执在 refresh 后写回，避免被状态提示覆盖。
+- **验证（新增）**：`D:/Python310/python.exe scripts/test_stock_trade.py` **26 PASS / 0 FAIL**（字段解析、trade_date 去重、取数失败兜底、盘中拒单、收盘价买卖/手续费 0/T+1/持仓与股币不足、盈亏与三账自洽、1:1 兑换与日限）；`D:/Python39/python.exe scripts/test_stock_trade_ui.py --shots data/shots/stock-trade` **13 PASS / 0 FAIL**（真起 8091+ 本地服 + fixture，标签页/来源标注/5 价/买入/T+1 拒绝/兑换/切回/主界面无入口/无 pageerror）。整页截图 4 张：`data/shots/stock-trade/`。
+- **验证（回归）**：`test_pyserver` 152/0；`test_all_messages` 120/3 + Bot 9/1 + 魔法 PvP 39/1，均为方案未涉及的预存失败；`test_afk_status_block_ui` 27/0（§301 改动未被本轮破坏）；内联 JS `node --check` OK。
+- **状态/遗留**：未提交、未部署。真实接口仅做一次只读取数确认字段（本服自用），未做跨自然日长跑；跨日开闭窗口依赖服务端本地 16:00 与接口 `trade_date`，节假日以接口快照为准。仓库 `core.eol=lf`，本次沿用 LF 避免整文件 diff。
+
+## §304 离线修炼·挖矿模式（2026-12-12，方案 AFK-MINING-PLAN-20261212）
+- **需求**：离线修炼新增与打怪并列的「挖矿」模式，以恢复经济为目标；只清挡路/贴身怪，不追远处怪。场所比奇矿区（D401~D406/D411~D416），普通矿石卖铁匠/武器店变现，黑铁矿只存仓不卖；沿用既有准入、时长、补给、修理与报告链路。原版只有手动挖矿，离线自动挖矿及清怪判据是本服定制，已登记 `wiki/data/differences.py`。
+- **服务端**：`pyserver/afk.py` 增加 `mine` / `mine:<档位>` preset 模式编码（旧 preset 零影响），`OfflinePilot.mode` 与会话表 `preset` 前缀持久化，重启续挂/报告通知均保留模式。`tick` 在挖矿模式下用 `_tick_mining`：装备维护、喝药、生存与道士辅助沿用托管内核，不跑打怪选怪/追击；`_do_dig` 复用手动挖矿 handler `_pile_stones`，按八向轮换矿点，原版矿点存量、回填、命中率、矿石分档/纯度、武器耐久规则不变。`_mine_defend` 只处理贴身/挡路/已锁定我的近距怪，远程职业可清 2 格，近战只清 1 格；单次窗口 8 秒、最多清 3 只，清不动转 30 秒冷却后继续挖，清完立刻回挖矿。
+- **产出处置**：`_mine_bag_counts` 统计矿石；背包矿石 ≥8 件或黑铁矿 ≥3 件触发既有补给闭环。黑铁矿复用仓库链路（`_supply_store`）并在卖货循环显式跳过，仓满/无仓则原样保留；普通矿石走 `_supply_sell_npc`，只被收购 StdMode 43 的铁匠/武器店买走，金币走既有账本，不凭空造币。补给期间照旧修装备、补药、回锚点。
+- **前端**：游戏内离线修炼面板新增「修炼模式：打怪修炼 / 挖矿（比奇矿区）」，随 `afk start` 以 `preset=mine` 下发；afk.html 高级功能免登录启动新增 `#advModeSel`，请求带 `mode`，回执标注「挖矿模式」。`pyserver/service.py` 的 `remoteStart` 透传并记录 mode；非矿区图由服务端拒绝。
+- **验证（新增）**：`D:/Python310/python.exe scripts/test_afk_mining.py` **21 PASS / 0 FAIL**（模式编码/场所门禁、promote 会话前缀、矿点挥锄与矿石入账、矿石触发补给、黑铁只存不卖判据、无贴身怪不打断）；`D:/Python39/python.exe scripts/test_afk_mining_ui.py --shots data/shots/afk-mining` **5 PASS / 0 FAIL**（模式下拉、请求 payload `mode=mine`、回执、确认文案、无 JS 异常），整页截图 3 张：`data/shots/afk-mining/`。`py_compile` 与 `node --check frontend/scene/PlayScene.mjs` 通过。
+- **验证（回归）**：`test_afk_offline` 57/0、`test_afk_supply` 113/0、`test_afk_maintain` 53/0、`test_afk_log` 50/0、`test_pyserver` 57/0 全绿；`test_all_messages` 的 4 类覆盖缺口与技能/Bot/魔法 PvP 既有 FAIL 与本轮无关。
