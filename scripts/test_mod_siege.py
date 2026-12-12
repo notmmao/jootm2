@@ -640,16 +640,23 @@ try:
 
     hero = login(svc3, RealSession(), "SiegeHero")
     idle = login(svc3, RealSession(), "SiegeIdle")
+    pilot_p = login(svc3, RealSession(), "SiegePilot")
+    opted = login(svc3, RealSession(), "SiegeOptOut")
     gm3 = w3.get_or_load_map("0")
-    hero.x, hero.y = 330, 270          # 离落点足够远，便于断言发生了传送
+    hero.x, hero.y = 500, 500          # 离落点足够远，便于断言发生了传送
     idle.x, idle.y = 400, 400
     idle.alive = False                 # 死亡玩家不得被传送
+    pilot_p.x, pilot_p.y = 450, 450    # 托管角色：不弹窗也不传送（需求 #13）
+    opted.x, opted.y = 420, 420        # 选了不参与：本场不传送
     x0, y0 = idle.x, idle.y
-    # 托管旧路径：换图后必须清空，否则照旧图坐标空转
+    px0, py0 = pilot_p.x, pilot_p.y
+    ox0, oy0 = opted.x, opted.y
+    # 在线托管代理（autopilot.get 按 p.id 取）：需求 #13 起托管角色一律不传送，
+    # 因此「换图后清旧路径」在本场景不再触发（保留 _reset_pilot_path 作兜底）。
     from types import SimpleNamespace
     pilot_stub = SimpleNamespace(path=[1, 2, 3], path_key=("old",),
                                  target_id=99, last_progress_at=0)
-    svc3.autopilot._pilots[hero.id] = pilot_stub
+    svc3.autopilot._pilots[pilot_p.id] = pilot_stub
 
     def step(dt: datetime, at: int) -> None:
         FakeDatetime._fixed = dt
@@ -675,6 +682,42 @@ try:
           cds[0].get("bgmUrl") == "/resources/mods/monster-siege/assets/siege_test.mp3",
           str(cds[0]))
 
+    # ---- 需求 #13：倒计时阶段的「参加 / 不参与」选择框 ---------------------
+    def chooser(p, mode: str | None = None) -> list[dict]:
+        return [m for m in p.session.messages
+                if m.get("type") == "eventChoice"
+                and (mode is None or m.get("mode") == mode)]
+
+    eq_hero = chooser(hero, "prompt")
+    check("倒计时向在线未托管玩家弹选择框（含回传类型/选项/截止秒数）",
+          len(eq_hero) == 1
+          and eq_hero[0].get("replyType") == "siegeChoice"
+          and [o["id"] for o in eq_hero[0].get("options", [])] == ["join", "skip"]
+          and int(eq_hero[0].get("seconds") or 0) > 0,
+          str(eq_hero[:1]))
+    check("倒计时说明补充「可选择不参与，托管角色不参与」",
+          "可选择不参与" in str(cds[0].get("hint", ""))
+          and "托管" in str(cds[0].get("hint", "")), str(cds[0].get("hint")))
+    check("托管角色不弹选择框", chooser(pilot_p) == [], str(chooser(pilot_p)))
+    check("死亡角色不弹选择框", chooser(idle) == [], str(chooser(idle)))
+
+    # 选「不参与」：走真实 WS 入口（核心 on_message → mod 自己挂上的 handler），
+    # 顺带验证 handler 已在首拍挂上核心分派表。
+    check("mod 自有选择消息已挂到核心分派表",
+          svc3._handlers.get("siegeChoice") is not None)
+    svc3.on_message(opted.session, json.dumps(
+        {"type": "siegeChoice", "id": "monster-siege",
+         "choiceId": eq_hero[0].get("choiceId"), "option": "skip"},
+        ensure_ascii=False))
+    check("选不参与记入本场选择", siege3.choice.get(opted.id) is False,
+          str(siege3.choice))
+    ack = [m for m in opted.session.messages if m.get("type") == "eventChoiceResult"]
+    check("选不参与有回执文案",
+          bool(ack) and ack[-1].get("ok") is True
+          and "不参与" in str(ack[-1].get("text", "")), str(ack[-1:]))
+    check("选不参与后挂「参加攻城」中途加入按钮",
+          len(chooser(opted, "join")) == 1, str(chooser(opted, "join")))
+
     step(datetime(2026, 12, 5, 14, 0, 5), now_ms())
     bgms = [m for m in events if m.get("type") == "eventBgm"]
     check("到点转 running 并切 BGM", siege3.phase == "running"
@@ -690,15 +733,39 @@ try:
           "334,266" in str(cd_stage.get("hint", "")), str(cd_stage.get("hint")))
     check("死亡玩家不被传送", (idle.x, idle.y) == (x0, y0)
           and not idle.alive, f"({idle.x},{idle.y})")
-    check("托管旧路径已清空", pilot_stub.path == []
-          and pilot_stub.target_id == 0 and pilot_stub.path_key == ())
+    check("托管角色不被传送（需求 #13）",
+          (pilot_p.x, pilot_p.y) == (px0, py0) and pilot_stub.path == [1, 2, 3]
+          and pilot_stub.target_id == 99, f"({pilot_p.x},{pilot_p.y})")
+    check("选择不参与者不被传送（需求 #13）",
+          (opted.x, opted.y) == (ox0, oy0) and opted.id not in siege3._joined,
+          f"({opted.x},{opted.y})")
     # 活动期临时复活点：只给被传送的活人登记，死亡玩家不登记。
     check("传送玩家登记活动复活点（默认比奇南门 289,618）",
           w3.event_revive_point(hero.name) == ("0", 289, 618)
           and w3.event_revive_point(idle.name) is None,
           str(w3.event_revive_point(hero.name)))
+    check("不参与者/托管角色不登记活动复活点",
+          w3.event_revive_point(opted.name) is None
+          and w3.event_revive_point(pilot_p.name) is None,
+          f"{w3.event_revive_point(opted.name)}/{w3.event_revive_point(pilot_p.name)}")
     check("活动开始有横幅", any(m.get("type") == "eventNotice"
                             and m.get("title") == "怪物攻城" for m in events))
+
+    # ---- 需求 #13：running 阶段中途加入 ------------------------------------
+    svc3.on_message(opted.session, json.dumps(
+        {"type": "siegeChoice", "id": "monster-siege", "option": "join"},
+        ensure_ascii=False))
+    check("中途加入被传送到落点 ±8",
+          abs(opted.x - 334) <= 8 and abs(opted.y - 266) <= 8,
+          f"({opted.x},{opted.y})")
+    check("中途加入计入参与者并登记活动复活点",
+          opted.id in siege3.stats["participants"]
+          and w3.event_revive_point(opted.name) == ("0", 289, 618),
+          f"{opted.id in siege3.stats['participants']}/"
+          f"{w3.event_revive_point(opted.name)}")
+    ack2 = [m for m in opted.session.messages if m.get("type") == "eventChoiceResult"]
+    check("中途加入有成功回执", bool(ack2) and ack2[-1].get("ok") is True,
+          str(ack2[-1:]))
 
     victim = w3.actor(next(iter(siege3.spawned_ids)))
     victim.last_hiter_id = hero.id
@@ -726,6 +793,13 @@ try:
     check("结算后 BGM 回落 play",
           bgms_after[-1].get("key") is None and len(bgms_after) == 2,
           str(bgms_after))
+    # ---- 需求 #13：本场选择一次性，活动结束即清 ---------------------------
+    check("活动结束清空本场选择（下一场默认参与）",
+          not siege3.choice and not siege3._joined and not siege3._asked,
+          f"{siege3.choice}/{siege3._joined}/{siege3._asked}")
+    check("活动结束收掉选择弹窗与「参加攻城」按钮",
+          any(m.get("type") == "eventChoice" and m.get("cancel") for m in events),
+          str([m for m in events if m.get("type") == "eventChoice"]))
 
     siege3.log.close()
     w3.broadcast_all = orig_broadcast
@@ -735,8 +809,21 @@ try:
     kinds = {r["kind"] for r in lines}
     check("mod 日志覆盖全事件",
           {"config_load", "notice", "countdown_start", "teleport",
-           "wave_spawn", "kill", "player_death", "settle", "stop"} <= kinds,
+           "wave_spawn", "kill", "player_death", "settle", "stop",
+           "opt_out", "opt_in", "opt_skip"} <= kinds,
           str(sorted(kinds)))
+    opt_events = [r for r in lines if r["kind"] in ("opt_out", "opt_in")]
+    check("opt_out / opt_in 事件带玩家与阶段",
+          any(r["kind"] == "opt_out" and r.get("player") == "SiegeOptOut"
+              and r.get("phase") == "countdown" for r in opt_events)
+          and any(r["kind"] == "opt_in" and r.get("player") == "SiegeOptOut"
+                  and r.get("live") is True for r in opt_events),
+          str(opt_events))
+    tele = [r for r in lines if r["kind"] == "teleport"]
+    check("teleport 日志记录跳过人数（托管/不参与）",
+          bool(tele) and tele[-1].get("count") == 1
+          and tele[-1].get("skipped_pilot") == 1
+          and tele[-1].get("opted_out") == 1, str(tele[-1:]))
     broken = s.SiegeLog(tmp / "good.py" / "nested")  # 父路径是文件 → 必失败
     broken.event("gm")
     check("日志 IO 失败静默降级", not broken.enabled and bool(broken.error))

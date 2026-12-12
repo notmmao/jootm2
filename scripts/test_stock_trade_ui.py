@@ -134,6 +134,11 @@ def main():
                   page.inner_text("#stockQuotes")[:120])
             check("初始股币 10,000", "10,000" in page.inner_text("#stockSummary"),
                   page.inner_text("#stockSummary"))
+            check("周末沿用最后交易日价、窗口开放",
+                  "已开放" in page.inner_text("#stockSummary")
+                  and "20261212" in page.inner_text("#stockSrcNote")
+                  and "沿用最后交易日" in page.inner_text("#stockMsg"),
+                  page.inner_text("#stockMsg"))
             shot(page, "01_stock_tab")
 
             print("\n[2] 买入 / T+1")
