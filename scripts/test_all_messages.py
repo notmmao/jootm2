@@ -193,6 +193,9 @@ def messages_for(p, mate, monster, npc, equip_mi, consumable_mi) -> dict[str, di
         "tradeConfirm": {"type": "tradeConfirm"},
         "tradeCancel": {"type": "tradeCancel"},
         "butch": {"type": "butch", "actorId": -1, "x": p.x, "y": p.y, "dir": 0},
+        # GM 大地图看人 / 在线列表传送（p 非 GM 时服务端按负例拒绝，不抛异常）
+        "gmMapPlayers": {"type": "gmMapPlayers"},
+        "gmTeleportTo": {"type": "gmTeleportTo", "name": mate.name},
         "autopilot": {"type": "autopilot", "action": "status"},
         "backToSelect": {"type": "backToSelect"},
         "logout": {"type": "logout"},
