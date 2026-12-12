@@ -885,7 +885,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                 "@托管 [安全|均衡|效率]  "
                 "@离线 grant 角色名 分钟 | @离线 watch [角色名] | @离线 list  "
                 "@解卡 角色名 | @卡死扫描 | @解卡 all  "
-                "@机器人 list|reload|名字 台词  @帮助")
+                "@机器人 list | reload | 名字 台词  "
+                "@攻城 start|stop|status|reload  @入侵 start|stop|status|reload  "
+                "@帮助")
 
     def _gm_command(self, p, line: str, session: Any = None) -> None:
         """GM 命令统一入口：执行前后快照 + 结果文本写运维日志（§6/ops）。

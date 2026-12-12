@@ -1,9 +1,10 @@
 """股票模拟盘：行情适配层 + 股币账本（docs/STOCK-TRADE-PLAN-20261212.md）。
 
 边界：只在 afk.html 网页侧使用；不接真实证券账户、不产生真实资金流。
-行情来源腾讯免费接口，按 trade_date 去重、每交易日最多拉一次；前端不直连。
-股市规则（用户拍板）：收盘后按当日收盘价成交、手续费 0、T+1、
-股币→游戏币单向 1:1（每日上限 1000），初始股币 10000（一次性）。
+行情来源腾讯免费接口，按 trade_date 去重、每日最多拉一次；前端不直连。
+股市规则（用户拍板）：交易日 16:00 后按当日收盘价成交；周末/节假日全天
+沿用最后交易日收盘价；手续费 0；T+1 按自然日次日；股币→游戏币单向 1:1
+（每日上限 1000），初始股币 10000（一次性）。
 """
 from __future__ import annotations
 
@@ -31,12 +32,23 @@ SOURCE_NOTE = ("行情来源：腾讯免费接口（qt.gtimg.cn）；仅作本�
                "不转售、不对外提供，商业上线前须咨询法律意见。")
 
 
+def _now() -> datetime:
+    """可注入时钟：回归测试 patch 它模拟跨自然日，生产就是 datetime.now()。"""
+    return datetime.now()
+
+
 def _today(now: datetime | None = None) -> str:
-    return (now or datetime.now()).strftime("%Y-%m-%d")
+    return (now or _now()).strftime("%Y-%m-%d")
 
 
 class Market:
-    """按交易日去重的行情缓存；失败沿用旧快照但绝不冒充当日结算价。"""
+    """按交易日去重的行情缓存；周末/节假日沿用最后交易日收盘价。
+
+    窗口判据（用户 2026-12-13 拍板）：交易日 16:00 后按当日收盘价成交；
+    周末全天、节假日全天按缓存的最后交易日收盘价成交；交易日盘中不取数
+    也不开放。缓存里的 ``holiday_date`` 记录已确认休市的自然日，供同日
+    16:00 前复用（工作日节假日 16:00 前首次访问仍按盘中处理，见方案文档）。
+    """
 
     def __init__(self, data_dir: Path | None = None,
                  opener: Callable | None = None):
@@ -59,21 +71,41 @@ class Market:
                              encoding="utf-8")
 
     def refresh(self, now: datetime | None = None) -> dict[str, Any]:
-        """每次状态读取调用；当日已拉过直接复用，不产生第二次网络请求。"""
-        now = now or datetime.now()
+        """每次状态读取调用；当日已结算过直接复用，不产生重复网络请求。
+
+        交易日 16:00 前是「盘中探测」：可拉一次接口判断今天是否交易日，
+        但若接口返回当天 trade_date（盘中价）绝不入库，只记 ``probed_on``
+        防止同日重复探测；确认休市（trade_date < 今天）则按最后交易日价
+        入库并全天开放。交易日 16:00 后拉到当日收盘价入库。周末全天直接
+        沿用缓存快照（周六拉一次后周日复用）。
+        """
+        now = now or _now()
         day = _today(now)
-        if self.cache.get("fetched_on") == day:
+        compact = now.strftime("%Y%m%d")
+        c = self.cache
+        has_price = bool(c.get("trade_date") and c.get("prices"))
+        weekend = now.weekday() >= 5
+        # 周末/节假日有快照就沿用，不联网（日拉一次只针对交易日）
+        if weekend and has_price:
+            return self.status(now)
+        if c.get("fetched_on") == day:
             return self.status(now)
         fixture = os.environ.get("JOOTM2_STOCK_FIXTURE")
         if fixture:
             try:
                 obj = json.loads(Path(fixture).read_text(encoding="utf-8"))
-                self._ingest(str(obj["tradeDate"]), obj["prices"], day)
+                ftd = str(obj["tradeDate"])
+                fp = obj["prices"]
             except (OSError, ValueError, KeyError, TypeError):
                 pass  # fixture 坏掉 → 走真实取数/失败兜底
             else:
+                if now.hour < FETCH_HOUR and ftd == compact:
+                    self._mark_probe(day)   # 盘中价不入库
+                else:
+                    self._ingest(ftd, fp, day)
                 return self.status(now)
-        if now.hour < FETCH_HOUR:
+        preclose = now.hour < FETCH_HOUR
+        if preclose and c.get("probed_on") == day:
             return self.status(now)
         try:
             req = urllib.request.Request(QUOTE_URL,
@@ -99,11 +131,23 @@ class Market:
                 except (ValueError, IndexError):
                     continue
             if not trade_date or len(prices) != len(SYMBOLS):
+                if preclose:
+                    self._mark_probe(day)
                 return self.status(now, error="行情返回不完整，今日未结算")
+            if preclose and trade_date == compact:
+                # 交易日盘中：接口给的是实时价，绝不当收盘价入库
+                self._mark_probe(day)
+                return self.status(now)
             self._ingest(trade_date, prices, day)
         except Exception as exc:
+            if preclose:
+                self._mark_probe(day)
             return self.status(now, error=f"行情接口不可用：{type(exc).__name__}")
         return self.status(now)
+
+    def _mark_probe(self, day: str) -> None:
+        self.cache["probed_on"] = day
+        self._save()
 
     def _ingest(self, trade_date: str, prices: dict[str, float], day: str) -> None:
         old = str(self.cache.get("trade_date") or "")
@@ -112,26 +156,45 @@ class Market:
             "last_trade_date": trade_date,
             "trade_date": trade_date,
             "prices": {k: float(v) for k, v in prices.items()},
-            # 同一 trade_date 重复拉取不算新结算日（周末/节假日关键）
+            # 仅作展示：同 trade_date 复用不是「新结算日」
             "is_new": trade_date != old,
         }
         self._save()
 
     def status(self, now: datetime | None = None, error: str = "") -> dict[str, Any]:
         c = self.cache
+        now = now or _now()
         day = _today(now)
-        fresh = bool(c.get("is_new") and c.get("fetched_on") == day)
+        td = str(c.get("trade_date") or "")
+        prices = dict(c.get("prices") or {})
+        has_price = bool(td and prices)
+        weekend = now.weekday() >= 5
+        settled_today = c.get("fetched_on") == day
+        closed_day = settled_today and bool(td) and td < now.strftime("%Y%m%d")
+        # 窗口开放：周末全天 / 已确认今日休市 / 交易日当日收盘价已入库
+        active = has_price and (
+            weekend or closed_day or (settled_today and not error))
+        if error and not has_price:
+            active = False
+        if active:
+            if weekend or closed_day:
+                reason = f"周末/节假日沿用最后交易日 {td} 收盘价，可交易"
+            else:
+                reason = f"交易日收盘价已更新（{td}），可交易"
+            if error:
+                reason += f"（行情刷新失败：{error}，沿用缓存快照）"
+        else:
+            reason = error or ("交易日 16:00 收盘后开放，盘中暂不可交易"
+                               if has_price else "尚无可用收盘价，暂不可交易")
         return {
             "ok": not error,
             "error": error,
             "sourceNote": SOURCE_NOTE,
-            "tradeDate": c.get("trade_date") or "",
-            "prices": dict(c.get("prices") or {}),
-            "active": fresh,           # 只有新 trade_date 的当日才开放交易
+            "tradeDate": td,
+            "prices": prices,
+            "active": active,
             "fetchedOn": c.get("fetched_on") or "",
-            "reason": (error or ("交易日收盘价已更新，可交易"
-                                 if fresh else
-                                 "尚无当日新收盘价（未到 16:00 / 非交易日 / 取数失败），暂不可交易")),
+            "reason": reason,
         }
 
 
@@ -220,8 +283,10 @@ class StockService:
             qty = int(qty)
         except (TypeError, ValueError):
             qty = 0
-        ts = int(datetime.now().timestamp() * 1000)
-        td = m["tradeDate"]
+        now = _now()
+        ts = int(now.timestamp() * 1000)
+        td = m["tradeDate"]                     # 行情收盘价所属交易日（展示/流水用）
+        buy_day = now.strftime("%Y%m%d")        # T+1 按自然日：买入日分批
         conn = self.db.conn
         try:
             with conn:
@@ -239,11 +304,13 @@ class StockService:
                         "INSERT INTO stock_positions(character_id,code,buy_trade_date,qty,price) "
                         "VALUES(?,?,?,?,?) ON CONFLICT(character_id,code,buy_trade_date) "
                         "DO UPDATE SET qty=qty+excluded.qty, price=excluded.price",
-                        (rec["id"], code, td, qty, float(price)))
+                        (rec["id"], code, buy_day, qty, float(price)))
                     self._log(conn, rec["id"], td, ts, code, names[code], "buy",
                               qty, float(price), -cost, 0)
                     cash -= cost
-                    reason = f"已按 {td} 收盘价 {price} 买入 {names[code]} {qty} 股，花费 {cost} 股币（无手续费）"
+                    day_note = f"（按最后交易日 {td} 收盘价）" if td < buy_day else ""
+                    reason = (f"已按 {td} 收盘价 {price} 买入 {names[code]} {qty} 股，"
+                              f"花费 {cost} 股币（无手续费）{day_note}")
                 elif act == "sell":
                     if qty <= 0:
                         return {"ok": False, "error": "卖出数量必须为正整数。"}
@@ -251,14 +318,14 @@ class StockService:
                         "SELECT rowid,buy_trade_date,qty,price FROM stock_positions "
                         "WHERE character_id=? AND code=? AND qty>0 "
                         "AND buy_trade_date<? ORDER BY buy_trade_date,rowid",
-                        (rec["id"], code, td)).fetchall()
+                        (rec["id"], code, buy_day)).fetchall()
                     available = sum(int(r["qty"]) for r in lots)
                     if qty > available:
                         total = conn.execute(
                             "SELECT COALESCE(SUM(qty),0) FROM stock_positions "
                             "WHERE character_id=? AND code=? AND qty>0",
                             (rec["id"], code)).fetchone()[0]
-                        why = ("T+1：当日买入次日及以后才可卖"
+                        why = ("T+1：按自然日，当日买入次日起才可卖"
                                if total > available else "持仓不足")
                         return {"ok": False, "error": f"{why}：可卖 {available} 股，持有 {total} 股。"}
                     proceeds = int(round(float(price) * qty))

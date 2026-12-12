@@ -790,8 +790,9 @@ class MaintenanceFlow:
                 if ((t.stdMode == 4 and may_sell_book(w, p, t))
                         or (t.stdMode not in (0, 3, 25, 4, 41)
                             and t.price <= SUPPLY_SELL_MAX_PRICE)):
-                    # 技能书(4)：仅陈家铺子老板货架书、背包多于 1 本才卖
-                    # （用户 2026-12-08）；其余技能书与命运之书(41) 绝不自动卖
+                    # 技能书(4)：2026-12-09 三档——一档(陈家铺子)全清、
+                    # 二档(流浪学者独有)留一(仓库有同名则全清)、三档全留；
+                    # 命运之书(41) 绝不自动卖
                     cand, cand_t, reason = it, t, getattr(t, "name", t.stdMode)
                     break
         if cand is not None:

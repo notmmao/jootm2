@@ -23,7 +23,9 @@ import math
 import random
 import time
 from collections import deque
+from pathlib import Path
 from dataclasses import dataclass, field
+from types import SimpleNamespace
 from typing import Any
 
 from .afk_log import AfkSessionLog
@@ -156,43 +158,128 @@ def encode_afk_preset(mode: str, preset: str) -> str:
     return f"{AFK_MODE_MINE}:{preset}" if mode == AFK_MODE_MINE else preset
 
 
-# ---- 技能书清包（用户 2026-12-08 定稿口径） --------------------------------
-# 只认比奇城技能书店「陈家铺子老板」（脚本 5Bbo-陈家铺子老板，地图 0104）
-# 货架上的 7 本基础书（火球术/治愈术/基本剑术/精神力战法/大火球/攻杀剑术/
-# 施毒术）。探针核实（2026-12-08）：全服仅这 5 家书店既「玩家走得到」又
-# 「卖得回」，其余挂技能书的商店全部不可用——静寂之城 28 与其书店
-# 8014/8015 的 .map 缺失、恶魔学者 b343 在 MapInfo 无定义无门无传送、
-# `5Bichon_bookstore1-0.txt` 无 NPC 引用不加载、月崕岛流浪学者只有老渔翁
-# 传送且用户明确不计。背包每种保留 1 本，多出来的才卖；其余技能书（含
-# 命运之书 41）一律不卖不丢。
+# ---- 技能书清包（用户 2026-12-09 拍板三档，docs/BAG-CLEAN-BOOK-PLAN.md）---
+# 一档=陈家铺子老板（5Bbo，地图 0104）货架上的 7 本基础书：全清，连最后
+# 一本都卖（用户 2026-12-13 缺陷 #11：旧口径「留 1 本」没落地新规则）。
+# 二档=流浪学者（5Ybo）货架独有书（减去陈家铺子货架）：背包留 1 本，多余
+# 清理；仓库已有同名书则背包全清。三档=不在任一货架：全留（含 StdMode 41
+# 命运之书/血剑碎块）。判据始终用货架 goods 的 index，不用 _sell_price>0
+# ——书店按 +4 收购一切书，稀有书会被半价误收。
 BOOK_STORE_SCRIPT = "5Bbo-陈家铺子老板"
-BOOK_KEEP_PER_NAME = 1
+SCHOLAR_BOOK_SCRIPT = "5Ybo-流浪学者"
+BOOK_KEEP_PER_NAME = 1          # 只用于二档；一档全清、三档全留
+# config/content_policy.json 的 "*战甲*" 会把 StdItems.csv:95 神圣战甲术
+# 从运行时模板里剥离，5Ybo 货架该行经 world.goods() 解析时会静默丢失。
+# 拍板分档明确它属二档，这里按 CSV 的 index 补回（旧存档若还有这本书也能
+# 按规则处理）；内容策略放开后 goods() 自己会给出同一 index，重复无副作用。
+SCHOLAR_BOOK_POLICY_FILTERED_IDX = frozenset({95})
+
+
+def _shelf_idx_by_script(w, script_name: str) -> set:
+    """指定脚本名的 NPC 货架 goods index 集合（只走 goods，不看收购价）。"""
+    idx: set = set()
+    for npc in getattr(w, "npcs", {}).values():
+        if str(getattr(npc, "script_name", "")) == script_name:
+            try:
+                for row in w.goods(npc):
+                    idx.add(int(row.get("index", 0)))
+            except Exception:
+                continue
+    return idx
 
 
 def book_store_idx(w) -> set:
     """陈家铺子老板货架的物品 index 集合（按 world 实例缓存）。"""
     idx = getattr(w, "_book_store_idx", None)
     if idx is None:
-        idx = set()
-        for npc in getattr(w, "npcs", {}).values():
-            if str(getattr(npc, "script_name", "")) == BOOK_STORE_SCRIPT:
-                for row in w.goods(npc):
-                    idx.add(int(row.get("index", 0)))
+        idx = _shelf_idx_by_script(w, BOOK_STORE_SCRIPT)
         w._book_store_idx = idx
     return idx
 
 
-def may_sell_book(w, p, t) -> bool:
-    """该技能书能否自动出售：在陈家铺子货架上，且背包里多出保留数。
+def book_scholar_idx(w) -> set:
+    """流浪学者货架的物品 index 集合（按 world 实例缓存）。
 
-    判据必须用货架 goods，不能用 ``_sell_price>0``——书店脚本按 +4 分类
-    **收购**一切技能书（原版 GetItemPrice 第二层，探针实测），爆出的稀有书
-    会被半价收走，超出授权范围。
+    ``5Ybo-流浪学者`` 登记在 ``gamedata/Mir200/EnvirExcluded``（月崕岛，用户
+    明确角色去不了），所以在线 ``w.npcs`` 里没有它——直接从同一份被排除的
+    Market_Def 脚本读 [goods]，仍走 ``world.goods()`` 解析出 index，判据
+    维度不变。宁可留空也不能用「_sell_price>0」兜底。
     """
-    if int(t.index) not in book_store_idx(w):
+    idx = getattr(w, "_book_scholar_idx", None)
+    if idx is None:
+        idx = _shelf_idx_by_script(w, SCHOLAR_BOOK_SCRIPT)
+        if not idx:
+            envir = getattr(getattr(w, "config", None), "envir_dir", None)
+            if envir is not None:
+                try:
+                    from .npc_script import load_script
+                    d = Path(envir).parent / "EnvirExcluded" / "Market_Def"
+                    script = load_script(d, SCHOLAR_BOOK_SCRIPT, "5")
+                    if script is not None:
+                        for row in w.goods(SimpleNamespace(script=script)):
+                            idx.add(int(row.get("index", 0)))
+                except Exception:
+                    pass          # 取不到货架就当没有二档：宁可不卖也不误卖
+            idx.update(SCHOLAR_BOOK_POLICY_FILTERED_IDX)
+        w._book_scholar_idx = idx
+    return idx
+
+
+def book_scholar_only_idx(w) -> set:
+    """流浪学者货架独有书 index（流浪学者 − 陈家铺子）。"""
+    return book_scholar_idx(w) - book_store_idx(w)
+
+
+def book_tier(w, t) -> int:
+    """技能书分档：1=陈家铺子货架全清，2=流浪学者独有留一，3=其余全留。"""
+    if int(getattr(t, "stdMode", 4) or 0) == 41:
+        return 3                  # 命运之书/血剑碎块永不卖、永不丢
+    idx = int(getattr(t, "index", 0) or 0)
+    if idx in book_store_idx(w):
+        return 1
+    if idx in book_scholar_only_idx(w):
+        return 2
+    return 3
+
+
+def book_in_storage(w, p, t) -> bool:
+    """仓库是否已有与 ``t`` 同名的书（二档「仓库有则背包全清」的判据）。
+
+    接口来源：``Player.storage``（pyserver/world.py:540，人物行 storage JSON，
+    db.py:452/468 落库；离线代理 promote 时同样从该字段加载）。条目和背包
+    一样是 ``{"index": int, ...}``，名字统一按 ``w.item_templates`` 解析，
+    兼容测试桩里直接写 name 的条目。
+    """
+    name = str(getattr(t, "name", "") or "")
+    if not name:
         return False
-    have = sum(1 for x in p.bag if int(x.get("index", 0)) == int(t.index))
-    return have > BOOK_KEEP_PER_NAME
+    for it in getattr(p, "storage", ()) or ():
+        idx = int(it.get("index", 0) if isinstance(it, dict)
+                  else getattr(it, "index", 0) or 0)
+        tpl = w.item_templates.get(idx)
+        if tpl is not None and str(getattr(tpl, "name", "") or "") == name:
+            return True
+        if isinstance(it, dict) and str(it.get("name", "") or "") == name:
+            return True
+    return False
+
+
+def may_sell_book(w, p, t) -> bool:
+    """该技能书本件能否自动出售（一档全清 / 二档留一 / 三档全留）。
+
+    判据必须用货架 goods 的 index，不能用 ``_sell_price>0``——书店脚本按 +4
+    分类**收购**一切技能书（原版 GetItemPrice 第二层，探针实测），爆出的
+    稀有书会被半价收走，超出授权范围。
+    """
+    tier = book_tier(w, t)
+    if tier == 1:
+        return True
+    if tier == 2:
+        if book_in_storage(w, p, t):
+            return True
+        have = sum(1 for x in p.bag if int(x.get("index", 0)) == int(t.index))
+        return have > BOOK_KEEP_PER_NAME
+    return False
 
 
 # ---- 高价值装备保货（§296 用户 2026-12-10：测试1「重盔甲+4475 吓人」）----
@@ -2485,9 +2572,9 @@ class OfflinePilot(AutoPilot):
                 # 旧名单漏了 31，「专程进城全清」把刚买的魔法药(大)包当杂物
                 # 卖掉——每包 3608 买入 1804 卖出，12 轮补给白扔 2.1 万金。
                 # 过剩药只走 excess_potion_cands（散药口径），药包永不进池。
-                # 技能书(4)：用户 2026-12-08 定稿——只有陈家铺子老板货架上的
-                # 7 本基础书、且背包里多于 1 本才卖；其余技能书与命运之书(41)
-                # 绝不自动卖（用户 2026-11-29/12-08），留在包里不卖不丢。
+                # 技能书(4)：2026-12-09 三档口径——一档(陈家铺子 7 本)全清、
+                # 二档(流浪学者独有 15 本)留一(仓库有同名则全清)、三档全留；
+                # 命运之书(41) 走下面的 stdMode 排除，永不卖。
                 cand, cand_t = it, t
                 break
         if cand is None and SUPPLY_SELL_FOR_ROOM \
@@ -2506,7 +2593,7 @@ class OfflinePilot(AutoPilot):
                 if is_black_iron(t):
                     continue          # 黑铁矿只存仓，不为腾格子卖掉
                 if t.stdMode == 4 and not may_sell_book(w, p, t):
-                    continue          # 技能书：仅货架书且有富余才卖（2026-12-08）
+                    continue          # 技能书三档：一档全清/二档留一/三档全留
                 mi = int(it.get("makeIndex", 0))
                 if mi in self.supply_unsellable:
                     continue
@@ -2978,8 +3065,8 @@ class OfflinePilot(AutoPilot):
                 if mi0 in self.supply_repaired or mi0 in self.supply_unsellable:
                     continue
                 t0 = w.item_templates.get(int(it.get("index", 0)))
-                if t0 is None or t0.stdMode in (0, 31):
-                    continue
+                if t0 is None or t0.stdMode in (0, 31, 4, 41):
+                    continue          # 技能书不进修理扫描（消除假修理日志）
                 dura0 = int(it.get("durability", 0) or 0)
                 dmax0 = int(it.get("durabilityMax", 0) or 0)
                 if dmax0 <= 0 or dura0 * 100 >= dmax0 * SUPPLY_REPAIR_DURA_PCT:
