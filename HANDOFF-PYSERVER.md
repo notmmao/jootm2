@@ -480,3 +480,33 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **前端**：游戏内离线修炼面板新增「修炼模式：打怪修炼 / 挖矿（比奇矿区）」，随 `afk start` 以 `preset=mine` 下发；afk.html 高级功能免登录启动新增 `#advModeSel`，请求带 `mode`，回执标注「挖矿模式」。`pyserver/service.py` 的 `remoteStart` 透传并记录 mode；非矿区图由服务端拒绝。
 - **验证（新增）**：`D:/Python310/python.exe scripts/test_afk_mining.py` **21 PASS / 0 FAIL**（模式编码/场所门禁、promote 会话前缀、矿点挥锄与矿石入账、矿石触发补给、黑铁只存不卖判据、无贴身怪不打断）；`D:/Python39/python.exe scripts/test_afk_mining_ui.py --shots data/shots/afk-mining` **5 PASS / 0 FAIL**（模式下拉、请求 payload `mode=mine`、回执、确认文案、无 JS 异常），整页截图 3 张：`data/shots/afk-mining/`。`py_compile` 与 `node --check frontend/scene/PlayScene.mjs` 通过。
 - **验证（回归）**：`test_afk_offline` 57/0、`test_afk_supply` 113/0、`test_afk_maintain` 53/0、`test_afk_log` 50/0、`test_pyserver` 57/0 全绿；`test_all_messages` 的 4 类覆盖缺口与技能/Bot/魔法 PvP 既有 FAIL 与本轮无关。
+
+## §305 股票模拟盘·交易窗口与 T+1 口径修订（2026-12-13 用户拍板，覆盖 §303 对应条款）
+- **需求**：用户反馈周末打开股票页提示「尚无当日新收盘价，暂不可交易」，明确周末/节假日应按最后交易日收盘价继续交易。判据确认后选「周末全天 + 交易日 16:00 后」「T+1 按自然日次日」两项推荐默认，规则见 `docs/STOCK-TRADE-PLAN-20261212.md` 第六节。
+- **行情窗口**：`pyserver/stock.py::Market` 不再以「新 `trade_date`」作窗口开关。周末（weekday≥5）与已确认休市日全天开放、沿用缓存最后交易日价且不重复联网；交易日 16:00 后拉到当日收盘价入库才开放；交易日盘中最多拉一次判定是否交易日，返回当日价（盘中实时价）不入库，仅记 `probed_on` 防重复探测。接口失败且无缓存价才关闭；有缓存价时周末/休市日保留开放并提示沿用缓存。`readme` 中「同一 trade_date 只结算一次」的定位调整为价格归属/快照复用，不再是窗口开关。
+- **T+1 自然日**：`StockService.action` 持仓分批键由行情 `td` 改为买入自然日 `buy_day`，卖出筛 `buy_trade_date < buy_day`；流水 `trade_date` 仍记收盘价所属交易日（仅价格归属）。周末两日买入自然分批、互不串批；错误文案改「T+1：按自然日，当日买入次日起才可卖」。`_now()` 可注入时钟供回归模拟跨日，生产仍 `datetime.now()`。
+- **前端** `frontend/afk.html`：收盘价来源文案改「收盘价交易日 YYYYMMDD」；交易窗口文案改「已开放 / 未开放（交易日 16:00 后）」，不再宣称「当日新收盘价」。
+- **验证（新增）**：`scripts/test_stock_trade.py` 重写为注入时钟版 **31 PASS / 0 FAIL**（周五收盘买入、同日 T+1 拒、周末开放沿用旧价、周日卖周六批成功、周日新买当日拒、工作日快照开放、盘中探测一次且实时价不入库、收盘后当日价开放、字段解析/失败兜底、兑换日限）；`scripts/test_stock_trade_ui.py` **14 PASS / 0 FAIL**（真实周日断言周末窗口开放 + 沿用最后交易日 + 同日 T+1 拒），整页截图 4 张 `data/shots/stock-trade/`。`py_compile` 与 `node --check` 通过。
+- **状态/遗留**：未提交、未部署（§303 的部署已于 2026-12-13 00:02 完成至 `5e67b3b`，本轮修订尚未上线）。§303「未提交、未部署」描述与其后部署事实不符，待统一订正时可一并处理；本次沿用 LF 保持文件风格。
+
+## §306 技能书清包按三档口径落地（2026-12-13，缺陷 #11，方案 BAG-CLEAN-BOOK-PLAN）
+- **需求**：用户反馈身上多本火球书，点「清理背包」后仍留 1 本；按 2026-12-09 拍板应全清。根因是方案拍板后代码未跟进，仍跑 2026-12-08「陈家铺子 7 本每种留 1」旧口径，二档/三档从未实现。
+- **判据**（`pyserver/afk.py`）：新增 `book_tier()` 三档——`1` 陈家铺子（5Bbo）货架全清、`2` 流浪学者（5Ybo）独有书留一、`3` 其余全留；`book_scholar_idx()` 取流浪学者货架 index，`book_scholar_only_idx()` 为「流浪学者 − 陈家铺子」。判据一律用货架 goods index，不用 `_sell_price>0`（书店 +4 收购一切书，稀有书会被半价误收）。`SCHOLAR_BOOK_POLICY_FILTERED_IDX={95}` 补回被 `*战甲*` 内容策略从运行时模板剥离的神圣战甲术（拍板属二档）。
+- **三档行为**：`may_sell_book()` 改按档判定——一档恒可卖（连最后一本）；二档仓库已有同名书（`book_in_storage()`，读 `Player.storage` JSON）则背包全清，否则留 1、多余卖；三档（含 StdMode 41 命运之书/血剑碎块）恒不卖。三处调用点（在线清包 `autopilot.py:790`、离线卖货 `afk.py:2579`、满包腾格 `afk.py:2600`）共用同一判据。技能书（stdMode 4/41）加入修理扫描排除，消除假修理日志。
+- **验证**：新增 `scripts/test_afk_book_clean.py` **24 PASS / 0 FAIL**（真实陈家铺子 7 本全清、真实流浪学者独有 15 本留一、火球术一档全清、二档仓库同名全清、三档/StdMode41 不动）。回归 `test_afk_supply` 113/0、`test_pyserver` 152/0、`test_afk_offline` 57/0、`test_afk_maintain` 53/0 全绿；`py_compile` 与 `git diff --check` 通过。
+- **状态/遗留**：未提交、未部署，改动停工作区。`CLAUDE.md` 旧「已知边界」整节（含 12-08 技能书旧口径）已于同轮删除，不再作为口径源。
+
+## §307 GM 快捷菜单补全（2026-12-13，需求 #12，方案 GM-QUICK-MENU-PLAN-20261213）
+- **需求**：GM 辅助菜单落后于服务端实际指令集，补齐核心指令与 mod 自带指令入口；用户 2026-12-13 派发，判据定为「固定列出当前已装 mod 指令」。
+- **前端** `frontend/scene/PlayScene.mjs::_ensureGmPanel`：新增「救援」（解卡 / 批量解卡 / 卡死扫描）、「离线」（加时长 grant / 跟踪观战 watch / 代理列表）、「机器人」（列表 / 重建 / 发言）、「活动」（攻城 start|stop|status|reload、入侵 start|stop|status|reload）四个分区；原「系统」分区中机器人/离线三项迁出，保留托管三项与 GM 帮助。带参数按钮沿用 `input()+fieldRow()` 模式，空参数不发命令并给 `[GM]` 提示。
+- **服务端** `pyserver/service.py::_GM_HELP`：补 `@攻城`、`@入侵`，`@机器人` 改 `list | reload | 名字 台词`（`@解卡/@卡死扫描/@离线` 此前已在）。
+- **验证**：真服 + 真浏览器 E2E **42 PASS / 0 FAIL**（按钮齐全、命令串逐字核对、空参数提示、服务端回执、面板高 536≤540 可滚动、无横向溢出、无 JS 异常），截图 3 张 `data/shots/gm-menu/`；回归 `test_pyserver` 152/0、`test_gm_rescue` 26/0、`test_gm_map_teleport_ui` 25/0；`node --check`、`py_compile`、`git diff --check` 通过。
+- **状态/遗留**：未提交、未部署。mod 指令为固定列出，增减 mod 需手工补按钮（方案已接受）。
+
+## §308 怪物攻城「不参与」选项（2026-12-13，需求 #13，方案 SIEGE-OPT-OUT-PLAN-20261213）
+- **需求**：攻城 mod 倒计时归零会强制传送所有在线存活玩家（含手动在线者），无法拒绝；用户 2026-12-13 拍板：倒计时弹「参加/不参与」、本场一次性、可中途加入、托管/离线挂机一律跳过。
+- **mod** `mods/monster-siege/logic/siege.py`：新增本场选择态 `choice{player_id: bool}`（`_begin_countdown`/`_stop` 清空），倒计时阶段经通用消息 `eventChoice`（`replyType=siegeChoice`）向在线未托管玩家弹二选一；`_teleport_all` 拆 `_teleport_one`，跳过托管与选择不参与者；running 阶段挂「参加攻城」常驻按钮，加入即单传落点并登记临时复活点；未作答默认参与。`@攻城 status` 增「选择=参加X/不参与Y 到场=N」；日志记 `opt_out`/`opt_in`。
+- **服务端零改动**：mod 首拍把 `"siegeChoice"` 消息挂到 `svc._handlers`，`shutdown` 摘除；选择态不落库、不跨场，重登回默认参与。
+- **前端** `frontend/scene/PlayScene.mjs`：新增 `eventChoice`/`eventChoiceResult` 消息分支与居中弹窗、右侧「参加攻城」常驻按钮，选项与回传类型全取自消息（前端不含活动名）。
+- **验证**：`test_mod_siege` **156 PASS / 0 FAIL**（选择框、托管不弹窗、不参与不传送/不登记复活点、中途加入、结束清空、opt_* 日志、teleport 跳过计数）；真服+真浏览器 E2E **24 PASS / 0 FAIL**（弹窗按钮、点不参与后倒计时归零原地不动、托管 470 帧零弹窗零换图、status 选择计数、加入后落点 ±8、stop 后清空），截图 5 张 `data/shots/siege-choice/`。回归 `test_pyserver` 152/0、`test_mod_invasion` 61/0；`node --check`、`py_compile`、`git diff --check` 通过。
+- **状态/遗留**：未提交、未部署。（1）托管判定含 `active`：已暂停（手动接管）的 pilot 视为在线手动玩家，可参与选择；（2）running 阶段显式点参加但仍在托管者，提示「请先关闭托管」，不代暂停；（3）AI Bot（NullSession）仍会被传送并计入统计，未擅自排除；（4）未作答的托管角色仍按老口径计入参与者，仅排除「明确选不参与且从未到场」者——以上如需改口径需再拍板。
