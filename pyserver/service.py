@@ -1607,6 +1607,23 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             self.gm_log.event("afk_storage_sell", account=account.username,
                               charId=cid, picks=len(picks) if isinstance(picks, list) else 0)
             return encode(self.afk_dash.storage_sell(account, cid, picks, confirm))
+        if path == "/api/dash/storage/put" and method.upper() == "POST":
+            # 离线背包→仓库存入：与卖出同门禁（不在线且不在离线修炼）。
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return encode({"ok": False, "error": "请求格式错误。"})
+            try:
+                cid = int(data.get("charId", 0))
+            except (TypeError, ValueError):
+                cid = 0
+            picks = data.get("picks") or []
+            self.gm_log.event("afk_storage_put", account=account.username,
+                              charId=cid, picks=len(picks) if isinstance(picks, list) else 0)
+            return encode(self.afk_dash.storage_put(account, cid, picks))
         if path == "/api/dash/adv/mapshape":
             # 地图可通行轮廓（降采样+压缩，前端按图缓存，切换地图才请求一次）
             account, err = self._dash_account(query, body)
@@ -1747,6 +1764,11 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             if account is None:
                 return encode({"ok": False, "error": err})
             return encode(self.stock.state(account, query.get("charId", 0)))
+        if path == "/api/stock/search":
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            return encode(self.stock.search(str(query.get("q") or "")))
         if path == "/api/stock/action" and method.upper() == "POST":
             account, err = self._dash_account(query, body)
             if account is None:

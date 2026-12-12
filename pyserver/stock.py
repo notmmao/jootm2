@@ -1,15 +1,19 @@
 """股票模拟盘：行情适配层 + 股币账本（docs/STOCK-TRADE-PLAN-20261212.md）。
 
 边界：只在 afk.html 网页侧使用；不接真实证券账户、不产生真实资金流。
-行情来源腾讯免费接口，按 trade_date 去重、每日最多拉一次；前端不直连。
-股市规则（用户拍板）：交易日 16:00 后按当日收盘价成交；周末/节假日全天
-沿用最后交易日收盘价；手续费 0；T+1 按自然日次日；股币→游戏币单向 1:1
-（每日上限 1000），初始股币 10000（一次性）。
+行情来源腾讯免费接口（qt.gtimg.cn 行情 / smartbox 搜索），按交易日去重、
+日历哨兵每日核对一次；前端不直连。
+股市规则（用户 2026-12-13 拍板）：全市场 A 股可交易，自选列表管理标的；
+交易日 16:00 后按当日收盘价成交，周末/节假日全天沿用最后交易日收盘价；
+手续费 0；T+1 按自然日次日；初始股币 1,000,000（一次性）；股币↔游戏金币
+双向划转 1:1，每日转入、转出各上限 100,000。
 """
 from __future__ import annotations
 
 import json
 import os
+import re
+import urllib.parse
 import urllib.request
 from datetime import datetime
 from pathlib import Path
@@ -17,17 +21,25 @@ from typing import Any, Callable
 
 from .config import PROJECT_ROOT
 
-SYMBOLS: tuple[tuple[str, str], ...] = (
+# 新用户首次进入股票页签时预置的自选标的；不是可交易白名单——
+# 自选之外任意 A 股代码（sh/sz/bj+6 位）加自选后即可买卖。
+DEFAULT_SYMBOLS: tuple[tuple[str, str], ...] = (
     ("sh600519", "贵州茅台"),
     ("sz300750", "宁德时代"),
     ("sz002594", "比亚迪"),
     ("sh600036", "招商银行"),
     ("sh601318", "中国平安"),
 )
-QUOTE_URL = "http://qt.gtimg.cn/q=" + ",".join(code for code, _ in SYMBOLS)
-INITIAL_CASH = 10000
-DAILY_EXCHANGE_LIMIT = 1000
+INITIAL_CASH = 1_000_000
+DAILY_WITHDRAW_LIMIT = 100_000          # 股币→游戏币 每日上限
+DAILY_DEPOSIT_LIMIT = 100_000           # 游戏币→股币 每日上限
 FETCH_HOUR = 16
+INDEX_CODE = "sh000001"                 # 上证指数：行情带的日期即最后结算交易日
+QUOTE_BASE = "http://qt.gtimg.cn/q="
+SMARTBOX_BASE = "https://smartbox.gtimg.cn/s3/?v=2&t=all&q="
+CODE_RE = re.compile(r"^(sh|sz|bj)\d{6}$")
+INDEX_PREFIX_RE = re.compile(r"^(sh000|sz399|bj899)")   # 指数段，不可交易
+STOCK_TYPES = {"GP-A", "GP-A-KCB"}      # smartbox 第 5 段的 A 股类型（主板/科创板）
 SOURCE_NOTE = ("行情来源：腾讯免费接口（qt.gtimg.cn）；仅作本服模拟盘展示，"
                "不转售、不对外提供，商业上线前须咨询法律意见。")
 
@@ -41,13 +53,38 @@ def _today(now: datetime | None = None) -> str:
     return (now or _now()).strftime("%Y-%m-%d")
 
 
+def parse_smartbox(text: str) -> list[dict]:
+    """解析 smartbox 搜索回报：`v_hint="sh~600519~\\u8d35...~gzmt~GP-A^..."`。
+
+    只保留沪深京 A 股（GP-A / GP-A-KCB）；港股/美股/基金/债券等一律过滤。
+    """
+    m = re.search(r'v_hint="([^"]*)"', text or "")
+    if not m or m.group(1) in ("N", ""):
+        return []
+    out: list[dict] = []
+    for entry in m.group(1).split("^"):
+        p = entry.split("~")
+        if len(p) < 5 or p[0] not in ("sh", "sz", "bj") or not p[1].isdigit():
+            continue
+        if p[4] not in STOCK_TYPES:
+            continue
+        name = p[2]
+        try:
+            name = name.encode("ascii", "backslashreplace").decode("unicode_escape")
+        except ValueError:
+            pass
+        out.append({"code": p[0] + p[1], "name": name})
+    return out
+
+
 class Market:
-    """按交易日去重的行情缓存；周末/节假日沿用最后交易日收盘价。
+    """按交易日缓存的行情层：日历哨兵 + 每只标的各自的收盘价。
 
     窗口判据（用户 2026-12-13 拍板）：交易日 16:00 后按当日收盘价成交；
-    周末全天、节假日全天按缓存的最后交易日收盘价成交；交易日盘中不取数
-    也不开放。缓存里的 ``holiday_date`` 记录已确认休市的自然日，供同日
-    16:00 前复用（工作日节假日 16:00 前首次访问仍按盘中处理，见方案文档）。
+    周末/节假日全天沿用最后交易日收盘价；交易日盘中不取数、不开放。
+    日历由 ``INDEX_CODE`` 行情自带的交易日字段判定（每日核对一次，收盘后
+    再核对一次）；每只标的的收盘价独立入库（``quotes[code]``），停牌股沿用
+    其自身最后收盘价并按 ``trade_date`` 标注。
     """
 
     def __init__(self, data_dir: Path | None = None,
@@ -70,136 +107,243 @@ class Market:
         self.path.write_text(json.dumps(self.cache, ensure_ascii=False),
                              encoding="utf-8")
 
-    def refresh(self, now: datetime | None = None) -> dict[str, Any]:
-        """每次状态读取调用；当日已结算过直接复用，不产生重复网络请求。
+    def _fetch(self, codes: list[str]) -> dict[str, tuple[str, float, str]]:
+        """批量取行情：{code: (名称, 收盘价/最新价, 行情日期YYYYMMDD)}。网络失败抛异常。
 
-        交易日 16:00 前是「盘中探测」：可拉一次接口判断今天是否交易日，
-        但若接口返回当天 trade_date（盘中价）绝不入库，只记 ``probed_on``
-        防止同日重复探测；确认休市（trade_date < 今天）则按最后交易日价
-        入库并全天开放。交易日 16:00 后拉到当日收盘价入库。周末全天直接
-        沿用缓存快照（周六拉一次后周日复用）。
+        盘中/收盘价区分由调用方按日历哨兵判断；这里只负责解析。
         """
-        now = now or _now()
-        day = _today(now)
-        compact = now.strftime("%Y%m%d")
-        c = self.cache
-        has_price = bool(c.get("trade_date") and c.get("prices"))
-        weekend = now.weekday() >= 5
-        # 周末/节假日有快照就沿用，不联网（日拉一次只针对交易日）
-        if weekend and has_price:
-            return self.status(now)
-        if c.get("fetched_on") == day:
-            return self.status(now)
-        fixture = os.environ.get("JOOTM2_STOCK_FIXTURE")
-        if fixture:
-            try:
-                obj = json.loads(Path(fixture).read_text(encoding="utf-8"))
-                ftd = str(obj["tradeDate"])
-                fp = obj["prices"]
-            except (OSError, ValueError, KeyError, TypeError):
-                pass  # fixture 坏掉 → 走真实取数/失败兜底
-            else:
-                if now.hour < FETCH_HOUR and ftd == compact:
-                    self._mark_probe(day)   # 盘中价不入库
-                else:
-                    self._ingest(ftd, fp, day)
-                return self.status(now)
-        preclose = now.hour < FETCH_HOUR
-        if preclose and c.get("probed_on") == day:
-            return self.status(now)
-        try:
-            req = urllib.request.Request(QUOTE_URL,
+        out: dict[str, tuple[str, float, str]] = {}
+        for i in range(0, len(codes), 60):
+            batch = codes[i:i + 60]
+            req = urllib.request.Request(QUOTE_BASE + ",".join(batch),
                                          headers={"Referer": "https://gu.qq.com/"})
             opener = self.opener or urllib.request.urlopen
             with opener(req, timeout=8) as resp:
                 raw = resp.read().decode("gb18030", "replace")
-            prices: dict[str, float] = {}
-            trade_date = ""
+            want = set(batch)
             for line in raw.split(";"):
                 if '="' not in line:
                     continue
                 head, body = line.split('="', 1)
                 code = head.strip().replace("v_", "")
-                if code not in {c for c, _ in SYMBOLS}:
+                if code not in want:
                     continue
                 f = body.split("~")
-                if len(f) < 31:
+                if len(f) < 31 or not f[30][:8].isdigit():
                     continue
                 try:
-                    prices[code] = round(float(f[3]), 2)
-                    trade_date = f[30][:8]       # 腾讯字段30：YYYYMMDDHHMMSS
-                except (ValueError, IndexError):
+                    price = round(float(f[3]), 2)
+                except ValueError:
                     continue
-            if not trade_date or len(prices) != len(SYMBOLS):
-                if preclose:
-                    self._mark_probe(day)
-                return self.status(now, error="行情返回不完整，今日未结算")
-            if preclose and trade_date == compact:
-                # 交易日盘中：接口给的是实时价，绝不当收盘价入库
-                self._mark_probe(day)
-                return self.status(now)
-            self._ingest(trade_date, prices, day)
-        except Exception as exc:
-            if preclose:
-                self._mark_probe(day)
-            return self.status(now, error=f"行情接口不可用：{type(exc).__name__}")
-        return self.status(now)
+                out[code] = (f[1].strip(), price, f[30][:8])
+        return out
 
-    def _mark_probe(self, day: str) -> None:
-        self.cache["probed_on"] = day
-        self._save()
+    def refresh(self, codes: list[str] | None = None,
+                now: datetime | None = None) -> dict[str, Any]:
+        """状态读取入口：先核日历（每日至多两次），再补自选列表里过期的收盘价。
 
-    def _ingest(self, trade_date: str, prices: dict[str, float], day: str) -> None:
-        old = str(self.cache.get("trade_date") or "")
-        self.cache = {
-            "fetched_on": day,
-            "last_trade_date": trade_date,
-            "trade_date": trade_date,
-            "prices": {k: float(v) for k, v in prices.items()},
-            # 仅作展示：同 trade_date 复用不是「新结算日」
-            "is_new": trade_date != old,
-        }
-        self._save()
+        fixture（``JOOTM2_STOCK_FIXTURE``）优先：格式
+        ``{"tradeDate": "YYYYMMDD", "prices": {code: price}}``；16:00 前给出
+        当日行情即视为盘中，不入库。
+        """
+        now = now or _now()
+        day = _today(now)
+        compact = now.strftime("%Y%m%d")
+        c = self.cache
+        want = [cd for cd in (codes or [])
+                if CODE_RE.match(cd) and not INDEX_PREFIX_RE.match(cd)]
+        cal = dict(c.get("cal") or {})
+        # 每日核一次日历；若上次核到「盘中」，16:00 后要再核一次
+        need_cal = (cal.get("checked_on") != day
+                    or (cal.get("intraday") and now.hour >= FETCH_HOUR))
+        error = ""
+        fixture = os.environ.get("JOOTM2_STOCK_FIXTURE")
+        if need_cal:
+            if fixture:
+                try:
+                    obj = json.loads(Path(fixture).read_text(encoding="utf-8"))
+                    ftd = str(obj["tradeDate"])
+                except (OSError, ValueError, KeyError, TypeError):
+                    ftd = ""
+                    error = "fixture 行情不可用"
+                if ftd:
+                    if now.hour < FETCH_HOUR and ftd == compact:
+                        cal = {"checked_on": day, "intraday": True,
+                               "settled": str(cal.get("settled") or "")}
+                    else:
+                        cal = {"checked_on": day, "intraday": False,
+                               "settled": ftd}
+                    c["cal"] = cal
+                    c["fetched_on"] = day
+                    self._save()
+            else:
+                try:
+                    idx = self._fetch([INDEX_CODE])
+                except Exception as exc:
+                    error = f"日历探测失败：{type(exc).__name__}"
+                else:
+                    if INDEX_CODE not in idx:
+                        error = "日历探测返回不完整"
+                    else:
+                        ftd = idx[INDEX_CODE][2]
+                        intraday = ftd == compact and now.hour < FETCH_HOUR
+                        cal = {"checked_on": day, "intraday": intraday,
+                               "settled": ftd}
+                        c["cal"] = cal
+                        c["fetched_on"] = day
+                        self._save()
+        if cal.get("intraday") and cal.get("checked_on") == day:
+            return self.status(now, error=error)
+        if not cal.get("settled"):
+            return self.status(now, error=error)
+        settled = str(cal["settled"])
+        quotes = dict(c.get("quotes") or {})
+        stale = [cd for cd in want
+                 if (quotes.get(cd) or {}).get("trade_date") != settled
+                 and (quotes.get(cd) or {}).get("checked_on") != day]
+        if stale:
+            if fixture:
+                try:
+                    fobj = json.loads(Path(fixture).read_text(encoding="utf-8"))
+                    fp = fobj["prices"]
+                    fn = fobj.get("names") or {}
+                except (OSError, ValueError, KeyError, TypeError):
+                    fp = {}
+                    fn = {}
+                for cd in stale:
+                    if cd in fp:
+                        old = quotes.get(cd) or {}
+                        quotes[cd] = {"name": str(fn.get(cd) or old.get("name") or cd),
+                                      "price": round(float(fp[cd]), 2),
+                                      "trade_date": settled, "checked_on": day}
+                c["quotes"] = quotes
+                c["fetched_on"] = day
+                self._save()
+            else:
+                try:
+                    got = self._fetch(stale)
+                except Exception as exc:
+                    error = f"行情接口不可用：{type(exc).__name__}"
+                else:
+                    for cd in stale:
+                        if cd in got:
+                            name, price, ftd = got[cd]
+                            quotes[cd] = {"name": name, "price": price,
+                                          "trade_date": ftd, "checked_on": day}
+                        else:
+                            q = dict(quotes.get(cd) or {})
+                            q["checked_on"] = day      # 查无此码：当日不再重复请求
+                            quotes[cd] = q
+                    c["quotes"] = quotes
+                    c["fetched_on"] = day
+                    self._save()
+        return self.status(now, error=error)
 
     def status(self, now: datetime | None = None, error: str = "") -> dict[str, Any]:
         c = self.cache
         now = now or _now()
-        day = _today(now)
-        td = str(c.get("trade_date") or "")
-        prices = dict(c.get("prices") or {})
-        has_price = bool(td and prices)
+        cal = dict(c.get("cal") or {})
+        quotes = dict(c.get("quotes") or {})
+        td = str(cal.get("settled") or "")
+        compact = now.strftime("%Y%m%d")
         weekend = now.weekday() >= 5
-        settled_today = c.get("fetched_on") == day
-        closed_day = settled_today and bool(td) and td < now.strftime("%Y%m%d")
-        # 窗口开放：周末全天 / 已确认今日休市 / 交易日当日收盘价已入库
-        active = has_price and (
-            weekend or closed_day or (settled_today and not error))
-        if error and not has_price:
-            active = False
+        prices = {k: float(v["price"]) for k, v in quotes.items()
+                  if v.get("price") is not None}
+        dates = {k: str(v.get("trade_date") or "") for k, v in quotes.items()
+                 if v.get("price") is not None}
+        names = {k: str(v.get("name") or k) for k, v in quotes.items() if v}
+        # 窗口开放 = 已知最后结算交易日 且 当前不是交易日盘中
+        intraday = bool(cal.get("intraday")) and cal.get("checked_on") == _today(now)
+        active = bool(td) and not intraday
         if active:
-            if weekend or closed_day:
+            if weekend or td < compact:
                 reason = f"周末/节假日沿用最后交易日 {td} 收盘价，可交易"
             else:
                 reason = f"交易日收盘价已更新（{td}），可交易"
             if error:
                 reason += f"（行情刷新失败：{error}，沿用缓存快照）"
         else:
-            reason = error or ("交易日 16:00 收盘后开放，盘中暂不可交易"
-                               if has_price else "尚无可用收盘价，暂不可交易")
+            reason = error or ("交易日盘中暂不可交易，16:00 收盘后开放"
+                               if intraday
+                               else "尚无可用收盘价，暂不可交易")
         return {
             "ok": not error,
             "error": error,
             "sourceNote": SOURCE_NOTE,
             "tradeDate": td,
             "prices": prices,
+            "dates": dates,
+            "names": names,
             "active": active,
             "fetchedOn": c.get("fetched_on") or "",
             "reason": reason,
         }
 
+    def search(self, q: str, limit: int = 20) -> dict[str, Any]:
+        """按名称/拼音/代码搜 A 股；只返回可交易的沪深京个股。"""
+        q = (q or "").strip().lower()
+        if not q:
+            return {"ok": False, "error": "请输入股票名称或代码。"}
+        fixture = os.environ.get("JOOTM2_STOCK_FIXTURE")
+        if fixture:
+            try:
+                obj = json.loads(Path(fixture).read_text(encoding="utf-8"))
+                fp = obj["prices"]
+                fn = obj.get("names") or {}
+            except (OSError, ValueError, KeyError, TypeError):
+                fn = {}
+            else:
+                if CODE_RE.match(q):
+                    if q in fn or q in fp:
+                        return {"ok": True, "results": [{"code": q,
+                                                         "name": str(fn.get(q) or q)}]}
+                    return {"ok": False, "error": "fixture 行情无此代码。"}
+                if re.fullmatch(r"\d{6}", q):
+                    hits = [{"code": cd, "name": str(fn.get(cd) or cd)}
+                            for cd in (f"sh{q}", f"sz{q}", f"bj{q}") if cd in fp]
+                    return {"ok": bool(hits), "results": hits[:limit],
+                            **({} if hits else {"error": "未找到该 6 位代码对应的 A 股。"})}
+                hits = [{"code": cd, "name": str(fn.get(cd) or cd)}
+                        for cd in fp if fn.get(cd) and q in str(fn[cd])]
+                return {"ok": bool(hits), "results": hits[:limit],
+                        **({} if hits else {"error": "fixture 模式按名称精确匹配。"})}
+        if CODE_RE.match(q):
+            if INDEX_PREFIX_RE.match(q):
+                return {"ok": False, "error": "指数/板块代码不可交易，请输入个股。"}
+            try:
+                got = self._fetch([q])
+            except Exception as exc:
+                return {"ok": False, "error": f"搜索接口不可用：{type(exc).__name__}"}
+            if q in got and got[q][0]:
+                return {"ok": True, "results": [{"code": q, "name": got[q][0]}]}
+            return {"ok": False, "error": "腾讯行情无此代码（仅支持沪深京 A 股）。"}
+        candidates = None
+        if re.fullmatch(r"\d{6}", q):
+            try:
+                got = self._fetch([p + q for p in ("sh", "sz", "bj")])
+            except Exception as exc:
+                return {"ok": False, "error": f"搜索接口不可用：{type(exc).__name__}"}
+            candidates = [{"code": cd, "name": v[0]} for cd, v in got.items() if v[0]]
+            return {"ok": bool(candidates), "results": candidates[:limit],
+                    **({} if candidates else
+                       {"error": "未找到该 6 位代码对应的沪深京 A 股。"})}
+        try:
+            req = urllib.request.Request(SMARTBOX_BASE + urllib.parse.quote(q),
+                                         headers={"Referer": "https://gu.qq.com/",
+                                                  "User-Agent": "Mozilla/5.0"})
+            opener = self.opener or urllib.request.urlopen
+            with opener(req, timeout=8) as resp:
+                text = resp.read().decode("gb18030", "replace")
+        except Exception as exc:
+            return {"ok": False, "error": f"搜索接口不可用：{type(exc).__name__}"}
+        results = parse_smartbox(text)[:limit]
+        if not results:
+            return {"ok": False, "error": "未找到匹配的 A 股（支持名称/拼音，或 6 位代码）。"}
+        return {"ok": True, "results": results}
+
 
 class StockService:
-    """股币账本与游戏金币兑换；与 db.conn 同事务，避免单边落账。"""
+    """股币账本、自选与游戏金币双向划转；与 db.conn 同事务，避免单边落账。"""
 
     def __init__(self, service: Any):
         self.service = service
@@ -216,6 +360,11 @@ class StockService:
                      if c["id"] == cid), None)
 
     def _ensure(self, cid: int) -> dict:
+        """开股本账户（百万本金）并预置自选名单；幂等。
+
+        老玩家改版前已开户（自选表为空）时也回填一次预置 5 只，保持
+        与旧「固定名单」体验连续。
+        """
         conn = self.db.conn
         row = conn.execute("SELECT * FROM stock_accounts WHERE character_id=?",
                            (cid,)).fetchone()
@@ -224,17 +373,32 @@ class StockService:
                 conn.execute(
                     "INSERT OR IGNORE INTO stock_accounts(character_id,cash) VALUES(?,?)",
                     (cid, INITIAL_CASH))
+        if not self._watch(cid):
+            with conn:
+                ts = int(_now().timestamp() * 1000)
+                for i, (code, name) in enumerate(DEFAULT_SYMBOLS):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO stock_watchlist(character_id,code,name,"
+                        "added_at) VALUES(?,?,?,?)", (cid, code, name, ts + i))
+            row = conn.execute("SELECT * FROM stock_accounts WHERE character_id=?",
+                               (cid,)).fetchone()
+        if row is None:
             row = conn.execute("SELECT * FROM stock_accounts WHERE character_id=?",
                                (cid,)).fetchone()
         return dict(row)
+
+    def _watch(self, cid: int) -> list[dict]:
+        return [dict(r) for r in self.db.conn.execute(
+            "SELECT code,name FROM stock_watchlist WHERE character_id=?"
+            " ORDER BY added_at,code", (cid,)).fetchall()]
 
     def state(self, account: Any, cid: int) -> dict[str, Any]:
         rec = self._char(account, cid)
         if rec is None:
             return {"ok": False, "error": "角色不存在或不属于该账号。"}
-        m = self.market.refresh()
         with self.db.conn:
             acc = self._ensure(rec["id"])
+            watch = self._watch(rec["id"])
             lots = [dict(r) for r in self.db.conn.execute(
                 "SELECT code,buy_trade_date,qty,price FROM stock_positions "
                 "WHERE character_id=? AND qty>0 ORDER BY buy_trade_date,code",
@@ -244,18 +408,32 @@ class StockService:
                 "FROM stock_trades WHERE character_id=? ORDER BY id DESC LIMIT 20",
                 (rec["id"],)).fetchall()]
             exchanges = [dict(r) for r in self.db.conn.execute(
-                "SELECT ts,amount,gold FROM stock_exchanges WHERE character_id=? "
-                "ORDER BY id DESC LIMIT 10", (rec["id"],)).fetchall()]
+                "SELECT ts,amount,gold,direction FROM stock_exchanges "
+                "WHERE character_id=? ORDER BY id DESC LIMIT 20",
+                (rec["id"],)).fetchall()]
+        codes = [w["code"] for w in watch]
+        codes += [l["code"] for l in lots if l["code"] not in codes]
+        m = self.market.refresh(codes)
+        names = dict(m.get("names") or {})
+        symbols = [{"code": w["code"], "name": names.get(w["code"]) or w["name"],
+                    "watch": True} for w in watch]
+        for l in lots:
+            if l["code"] not in {s["code"] for s in symbols}:
+                symbols.append({"code": l["code"], "name": names.get(l["code"]) or l["code"],
+                                "watch": False})
         today = _today()
-        exchanged = sum(int(e["amount"]) for e in exchanges
-                        if datetime.fromtimestamp(e["ts"] / 1000).strftime("%Y-%m-%d") == today)
+        same_day = lambda e: datetime.fromtimestamp(e["ts"] / 1000).strftime("%Y-%m-%d") == today
+        out_today = sum(int(e["amount"]) for e in exchanges
+                        if e.get("direction", "out") == "out" and same_day(e))
+        in_today = sum(int(e["amount"]) for e in exchanges
+                       if e.get("direction") == "in" and same_day(e))
         return {
             "ok": True, "charId": rec["id"], "charName": rec["name"],
             "market": m,
-            "symbols": [{"code": c, "name": n} for c, n in SYMBOLS],
+            "symbols": symbols,
             "cash": acc["cash"],
-            "exchangeToday": exchanged,
-            "exchangeLimit": DAILY_EXCHANGE_LIMIT,
+            "withdrawToday": out_today, "withdrawLimit": DAILY_WITHDRAW_LIMIT,
+            "depositToday": in_today, "depositLimit": DAILY_DEPOSIT_LIMIT,
             "gameGold": int(rec["gold"]),
             "positions": lots, "trades": trades, "exchanges": exchanges,
         }
@@ -266,18 +444,27 @@ class StockService:
         if rec is None:
             return {"ok": False, "error": "角色不存在或不属于该账号。"}
         act = str(data.get("action") or "")
-        m = self.market.refresh()
+        code = str(data.get("code") or "").strip().lower()
+        conn = self.db.conn
+        # 自选维护不依赖行情窗口，全天可用
+        if act in ("add_watch", "del_watch"):
+            return self._watch_action(rec["id"], act, code)
+        if act in ("buy", "sell") and (not CODE_RE.match(code)
+                                       or INDEX_PREFIX_RE.match(code)):
+            return {"ok": False,
+                    "error": "股票代码无效：仅支持沪深京 A 股（sh/sz/bj+6 位数字）。"}
+        m = self.market.refresh([code])
         if not m["active"]:
             return {"ok": False, "error": m["reason"]}
-        code = str(data.get("code") or "")
-        names = dict(SYMBOLS)
         price = None
         if act in ("buy", "sell"):
-            if code not in names:
-                return {"ok": False, "error": "标的不在固定名单内。"}
             price = m["prices"].get(code)
             if price is None:
-                return {"ok": False, "error": "该标的今日无收盘价。"}
+                return {"ok": False, "error": "该标的暂无可用收盘价（代码有误或行情未覆盖）。"}
+        names = dict(m.get("names") or {})
+        with conn:
+            watch_names = {w["code"]: w["name"] for w in self._watch(rec["id"])}
+        name = watch_names.get(code) or names.get(code) or code
         qty = data.get("qty", 0)
         try:
             qty = int(qty)
@@ -285,9 +472,8 @@ class StockService:
             qty = 0
         now = _now()
         ts = int(now.timestamp() * 1000)
-        td = m["tradeDate"]                     # 行情收盘价所属交易日（展示/流水用）
+        td = m["tradeDate"]                     # 日历哨兵的结算交易日（展示/流水用）
         buy_day = now.strftime("%Y%m%d")        # T+1 按自然日：买入日分批
-        conn = self.db.conn
         try:
             with conn:
                 acc = self._ensure(rec["id"])
@@ -305,11 +491,11 @@ class StockService:
                         "VALUES(?,?,?,?,?) ON CONFLICT(character_id,code,buy_trade_date) "
                         "DO UPDATE SET qty=qty+excluded.qty, price=excluded.price",
                         (rec["id"], code, buy_day, qty, float(price)))
-                    self._log(conn, rec["id"], td, ts, code, names[code], "buy",
+                    self._log(conn, rec["id"], td, ts, code, name, "buy",
                               qty, float(price), -cost, 0)
                     cash -= cost
                     day_note = f"（按最后交易日 {td} 收盘价）" if td < buy_day else ""
-                    reason = (f"已按 {td} 收盘价 {price} 买入 {names[code]} {qty} 股，"
+                    reason = (f"已按 {td} 收盘价 {price} 买入 {name} {qty} 股，"
                               f"花费 {cost} 股币（无手续费）{day_note}")
                 elif act == "sell":
                     if qty <= 0:
@@ -345,28 +531,22 @@ class StockService:
                     pnl = int(round(proceeds - cost_basis))
                     conn.execute("UPDATE stock_accounts SET cash=cash+? WHERE character_id=?",
                                  (proceeds, rec["id"]))
-                    self._log(conn, rec["id"], td, ts, code, names[code], "sell",
+                    self._log(conn, rec["id"], td, ts, code, name, "sell",
                               qty, float(price), proceeds, pnl)
                     cash += proceeds
-                    reason = (f"已按 {td} 收盘价 {price} 卖出 {names[code]} {qty} 股，"
+                    reason = (f"已按 {td} 收盘价 {price} 卖出 {name} {qty} 股，"
                               f"得 {proceeds} 股币，盈亏 {pnl:+d}（无手续费）")
-                elif act == "exchange":
-                    amount = data.get("amount", 0)
-                    try:
-                        amount = int(amount)
-                    except (TypeError, ValueError):
-                        amount = 0
+                elif act in ("exchange", "withdraw"):
+                    amount = self._amount(data)
                     if amount <= 0:
-                        return {"ok": False, "error": "兑换股币数必须为正整数。"}
-                    today = _today()
+                        return {"ok": False, "error": "转出股币数必须为正整数。"}
                     used = conn.execute(
                         "SELECT COALESCE(SUM(amount),0) FROM stock_exchanges "
-                        "WHERE character_id=? AND ts>=?",
-                        (rec["id"], int(datetime.strptime(today, "%Y-%m-%d").timestamp() * 1000))
-                    ).fetchone()[0]
-                    if used + amount > DAILY_EXCHANGE_LIMIT:
+                        "WHERE character_id=? AND direction='out' AND ts>=?",
+                        (rec["id"], self._day_start_ms(now))).fetchone()[0]
+                    if used + amount > DAILY_WITHDRAW_LIMIT:
                         return {"ok": False,
-                                "error": f"每日兑换上限 {DAILY_EXCHANGE_LIMIT} 股币，今日已兑 {used}。"}
+                                "error": f"每日转出上限 {DAILY_WITHDRAW_LIMIT} 股币，今日已转 {used}。"}
                     if cash < amount:
                         return {"ok": False, "error": f"股币不足：需 {amount}，仅有 {cash}。"}
                     conn.execute("UPDATE stock_accounts SET cash=cash-? WHERE character_id=?",
@@ -374,8 +554,9 @@ class StockService:
                     conn.execute("UPDATE characters SET gold=gold+? WHERE id=?",
                                  (amount, rec["id"]))
                     conn.execute(
-                        "INSERT INTO stock_exchanges(character_id,ts,amount,gold,trade_date) "
-                        "VALUES(?,?,?,?,?)", (rec["id"], ts, amount, amount, td))
+                        "INSERT INTO stock_exchanges(character_id,ts,amount,gold,trade_date,"
+                        "direction) VALUES(?,?,?,?,?,?)",
+                        (rec["id"], ts, amount, amount, td, "out"))
                     cash -= amount
                     new_gold = int(conn.execute(
                         "SELECT gold FROM characters WHERE id=?", (rec["id"],)).fetchone()[0])
@@ -383,13 +564,96 @@ class StockService:
                               if q.character_id == rec["id"]), None)
                     if p is not None:
                         p.gold = new_gold
-                    reason = f"已按 1:1 将 {amount} 股币兑为 {amount} 游戏币（今日累计 {used + amount}/{DAILY_EXCHANGE_LIMIT}）"
+                    reason = (f"已按 1:1 将 {amount} 股币兑为 {amount} 游戏币"
+                              f"（今日已转 {used + amount}/{DAILY_WITHDRAW_LIMIT}）")
+                elif act == "deposit":
+                    amount = self._amount(data)
+                    if amount <= 0:
+                        return {"ok": False, "error": "转入股币数必须为正整数。"}
+                    used = conn.execute(
+                        "SELECT COALESCE(SUM(amount),0) FROM stock_exchanges "
+                        "WHERE character_id=? AND direction='in' AND ts>=?",
+                        (rec["id"], self._day_start_ms(now))).fetchone()[0]
+                    if used + amount > DAILY_DEPOSIT_LIMIT:
+                        return {"ok": False,
+                                "error": f"每日转入上限 {DAILY_DEPOSIT_LIMIT} 股币，今日已转 {used}。"}
+                    gold = int(conn.execute(
+                        "SELECT gold FROM characters WHERE id=?", (rec["id"],)).fetchone()[0])
+                    if gold < amount:
+                        return {"ok": False, "error": f"游戏币不足：需 {amount}，仅有 {gold}。"}
+                    conn.execute("UPDATE characters SET gold=gold-? WHERE id=? AND gold>=?",
+                                 (amount, rec["id"], amount))
+                    conn.execute("UPDATE stock_accounts SET cash=cash+? WHERE character_id=?",
+                                 (amount, rec["id"]))
+                    conn.execute(
+                        "INSERT INTO stock_exchanges(character_id,ts,amount,gold,trade_date,"
+                        "direction) VALUES(?,?,?,?,?,?)",
+                        (rec["id"], ts, amount, amount, td, "in"))
+                    cash += amount
+                    new_gold = gold - amount
+                    p = next((q for q in self.service.world.players()
+                              if q.character_id == rec["id"]), None)
+                    if p is not None:
+                        p.gold = new_gold
+                    reason = (f"已按 1:1 将 {amount} 游戏币兑为 {amount} 股币"
+                              f"（今日已转 {used + amount}/{DAILY_DEPOSIT_LIMIT}）")
                 else:
                     return {"ok": False, "error": f"未知操作：{act}"}
         except Exception as exc:
             return {"ok": False, "error": f"交易失败：{type(exc).__name__}: {exc}"}
         return {"ok": True, "reason": reason, "cash": cash,
                 "tradeDate": td, "price": price}
+
+    # ---- 自选 ------------------------------------------------------------
+    def _watch_action(self, cid: int, act: str, code: str) -> dict[str, Any]:
+        conn = self.db.conn
+        with conn:
+            self._ensure(cid)
+            if act == "del_watch":
+                n = conn.execute(
+                    "DELETE FROM stock_watchlist WHERE character_id=? AND code=?",
+                    (cid, code)).rowcount
+                return ({"ok": True, "reason": f"已从自选移除 {code}（持仓与交易不受影响）。"}
+                        if n else {"ok": False, "error": "该标的不在自选列表内。"})
+            if not CODE_RE.match(code) or INDEX_PREFIX_RE.match(code):
+                return {"ok": False,
+                        "error": "股票代码无效：仅支持沪深京 A 股（sh/sz/bj+6 位数字）。"}
+            hit = conn.execute(
+                "SELECT 1 FROM stock_watchlist WHERE character_id=? AND code=?",
+                (cid, code)).fetchone()
+            if hit:
+                return {"ok": False, "error": "该标的已在自选列表内。"}
+            # 名称优先取行情缓存，其次单次联网解析；失败不阻塞加自选
+            name = ""
+            m = self.market.refresh([code])
+            name = str((m.get("names") or {}).get(code) or "")
+            if not name:
+                try:
+                    got = self.market._fetch([code])
+                    name = got[code][0] if code in got else ""
+                except Exception:
+                    name = ""
+            if not name and not m["active"]:
+                return {"ok": False, "error": f"无法识别代码 {code}（腾讯行情无此标的）。"}
+            conn.execute(
+                "INSERT INTO stock_watchlist(character_id,code,name,added_at) VALUES(?,?,?,?)",
+                (cid, code, name or code, int(_now().timestamp() * 1000)))
+            return {"ok": True, "reason": f"已加入自选：{name or code}（{code}）。"}
+
+    def search(self, q: str) -> dict[str, Any]:
+        return self.market.search(q)
+
+    @staticmethod
+    def _amount(data: dict[str, Any]) -> int:
+        try:
+            return int(data.get("amount", 0))
+        except (TypeError, ValueError):
+            return 0
+
+    @staticmethod
+    def _day_start_ms(now: datetime) -> int:
+        return int(now.replace(hour=0, minute=0, second=0, microsecond=0)
+                   .timestamp() * 1000)
 
     @staticmethod
     def _log(conn: Any, cid: int, td: str, ts: int, code: str, name: str,

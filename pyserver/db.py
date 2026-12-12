@@ -156,7 +156,12 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS stock_exchanges ("
     "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
     "ts INTEGER NOT NULL, amount INTEGER NOT NULL, gold INTEGER NOT NULL, "
-    "trade_date TEXT NOT NULL)",
+    "trade_date TEXT NOT NULL, direction TEXT NOT NULL DEFAULT 'out')",
+    # 自选列表（2026-12-13 全市场改版）：不再是固定 5 只白名单，
+    # 自选之外任意沪深京 A 股代码加自选后即可买卖。
+    "CREATE TABLE IF NOT EXISTS stock_watchlist ("
+    "character_id INTEGER NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL, "
+    "added_at INTEGER NOT NULL, PRIMARY KEY(character_id, code))",
 )
 
 
@@ -207,6 +212,40 @@ class Database:
                 "gold_claim_date TEXT NOT NULL DEFAULT ''")
         except sqlite3.OperationalError:
             pass
+        # stock_exchanges.direction：股币↔游戏币双向划转记账列（2026-12-13 新增）
+        try:
+            self.conn.execute(
+                "ALTER TABLE stock_exchanges ADD COLUMN "
+                "direction TEXT NOT NULL DEFAULT 'out'")
+        except sqlite3.OperationalError:
+            pass
+        # 存量股票账户本金一次性补足：旧初始 10000 → 新初始 1000000
+        self._migrate_stock_capital()
+
+    _STOCK_CAPITAL_KEY = "stock_capital_1000000_2026_12_13"
+    _STOCK_OLD_INITIAL = 10000
+    _STOCK_NEW_INITIAL = 1000000
+
+    def _migrate_stock_capital(self) -> None:
+        """把改版前已开户的股票账户本金从 1 万补到 100 万（一次性、幂等）。
+
+        新账户由 ``StockService._ensure`` 直接按新本金开户，不走这里；这里只
+        处理「改版前就存在」的行，统一补 (新-旧) 的差额，保持所有老玩家相对
+        增量一致。meta 表做版本标记，重复启动不再叠加。
+        """
+        if self.scalar("SELECT COUNT(*) FROM meta WHERE key=?", (self._STOCK_CAPITAL_KEY,)):
+            return
+        delta = self._STOCK_NEW_INITIAL - self._STOCK_OLD_INITIAL
+        n = self.scalar("SELECT COUNT(*) FROM stock_accounts")
+        # 无条件打标记：否则新库首迁时 0 行未标记，改版后新开的账户会在
+        # 下次重启被误补差额。
+        with self.conn:
+            if n:
+                self.conn.execute("UPDATE stock_accounts SET cash = cash + ?", (delta,))
+                print(f"[db] stock capital migration: topped {n} accounts by {delta}")
+            self.conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)",
+                (self._STOCK_CAPITAL_KEY, str(delta)))
 
     def close(self) -> None:
         self.conn.close()

@@ -166,6 +166,93 @@ class StoreSellExecutor:
                 "name": item_name, "npc": npc.name, "price": price,
                 "income": income}
 
+    # ---- 存入仓库入口（需求 2026-12-13：后台把背包件存入仓库）----------
+    def run_put(self, rec: dict, make_indexes: list[int]) -> dict:
+        """执行背包→仓库存入。门禁口径与 run 一致：角色必须完全离线。
+
+        ``make_indexes`` 为背包物品实例号；逐件走仓库 NPC 后调用现有
+        ``_storage_store`` 协议（含原版容量 39、NPC 同图 15 格校验），
+        全程走游戏内链路而非账目增减。
+        """
+        srv = self.service
+        w = srv.world
+        name = rec["name"]
+        if w.player(name) is not None:
+            return {"ok": False, "error": "角色当前在线或正在离线修炼，请先停止再操作。"}
+        picked = [int(mi) for mi in make_indexes if int(mi or 0) > 0]
+        if not picked:
+            return {"ok": False, "error": "没有勾选要存入的物品。"}
+
+        ns = self._session(rec)
+        try:
+            srv._do_enter(ns, name, deliver_afk_reports=False)
+        except Exception as e:
+            return {"ok": False, "error": f"载入角色失败：{type(e).__name__}: {e}"}
+        p = w.player(name)
+        if p is None:
+            return {"ok": False, "error": "载入角色失败（世界中找不到角色）。"}
+
+        log = None
+        results: list[dict] = []
+        started = now_ms()
+        try:
+            log = self._open_log(p)
+            for mi in picked:
+                if now_ms() - started > _BATCH_MS:
+                    results.append(self._fail({"makeIndex": mi},
+                                              "批量执行超时，剩余物品未处理"))
+                    break
+                results.append(self._put_one(w, p, mi, log))
+            return {"ok": True, "results": results,
+                    "stored": sum(1 for r in results if r.get("ok")),
+                    "failed": sum(1 for r in results if not r.get("ok")),
+                    "storageCount": len(p.storage)}
+        finally:
+            # 与卖出同理：无论成败都落库退场，存仓的背包/仓库变化必须保存。
+            if log is not None:
+                try:
+                    log.close()
+                except Exception:
+                    pass
+            try:
+                srv.persist(p)
+            finally:
+                w.remove_player(p)
+
+    def _put_one(self, w, p, mi: int, log) -> dict:
+        it = p.bag_item(mi)
+        if it is None:
+            return self._fail({"makeIndex": mi}, "背包中已无此物品")
+        if int(it.get("slot", -1)) >= 0:
+            return self._fail({"makeIndex": mi}, "已装备的物品不能直接存入，请先卸下",
+                              name=self._tpl_name(w, it))
+        if len(p.storage) >= 39:
+            return self._fail({"makeIndex": mi}, "仓库已满（39 格）",
+                              name=self._tpl_name(w, it))
+        storage_npc = self._find_storage_npc(w, p)
+        if storage_npc is None:
+            return self._fail({"makeIndex": mi}, "本图没有可使用的仓库 NPC",
+                              name=self._tpl_name(w, it))
+        if not self._walk_to(w, p, storage_npc.x, storage_npc.y):
+            return self._fail({"makeIndex": mi}, "无法走到仓库 NPC",
+                              name=self._tpl_name(w, it))
+        item_name = self._tpl_name(w, it)
+        before = len(p.storage)
+        self.service._storage_store(p.session, {
+            "type": "storageStore", "npcId": storage_npc.id, "makeIndex": mi})
+        if len(p.storage) <= before:
+            return self._fail({"makeIndex": mi}, "存入失败（仓库可能已满）",
+                              name=item_name)
+        self._log(log, p, "storage_put", item=item_name, makeIndex=mi,
+                  npc=storage_npc.name)
+        return {"ok": True, "source": "bag", "makeIndex": mi,
+                "name": item_name, "npc": storage_npc.name}
+
+    @staticmethod
+    def _tpl_name(w, it: dict) -> str:
+        t = w.item_templates.get(int(it.get("index", 0)))
+        return str(getattr(t, "name", "?"))
+
     @staticmethod
     def _fail(pick: dict, reason: str, name: str = "?") -> dict:
         return {"ok": False, "source": pick.get("source", ""),

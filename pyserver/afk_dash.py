@@ -247,6 +247,45 @@ class AfkDash:
         from .afk_store_sell import StoreSellExecutor
         return StoreSellExecutor(self.service).run(rec, clean)
 
+    def storage_put(self, account, cid: int, picks: list) -> dict:
+        """离线把勾选的背包件存入仓库（需求 2026-12-13）。
+
+        门禁与 ``storage_sell`` 同口径：高级功能门禁 + 硬门禁（不在线且不在
+        离线修炼）；``picks`` 只接受 ``{"source": "bag", "makeIndex": int}``，
+        逐件校验存在于背包存档且未装备，已装备件静默剔除（须先卸下）。
+        """
+        db, world = self.service.db, self.service.world
+        rec = next((c for c in db.list_characters(account.id)
+                    if c["id"] == cid), None)
+        if rec is None:
+            return {"ok": False, "error": "角色不存在或不属于该账号。"}
+        ok, why = self.gate(account, rec)
+        if not ok:
+            return {"ok": False, "error": why}
+        if world.player(rec["name"]) is not None:
+            return {"ok": False, "error": "角色当前在线或正在离线修炼，不能执行离线存物。"}
+        clean: list[int] = []
+        for raw in (picks or []):
+            if not isinstance(raw, dict):
+                continue
+            if str(raw.get("source") or "") != "bag":
+                continue
+            try:
+                mi = int(raw.get("makeIndex", 0))
+            except (TypeError, ValueError):
+                continue
+            if mi <= 0 or mi in clean:
+                continue
+            it = next((x for x in (rec.get("items") or [])
+                       if int(x.get("makeIndex", 0)) == mi), None)
+            if it is None or int(it.get("slot", -1)) >= 0:
+                continue
+            clean.append(mi)
+        if not clean:
+            return {"ok": False, "error": "没有有效的待存入物品。"}
+        from .afk_store_sell import StoreSellExecutor
+        return StoreSellExecutor(self.service).run_put(rec, clean)
+
     def _char_brief(self, rec: dict, p) -> dict:
         """角色状态：在线/有代理时读世界对象（实时），否则读存档（离线）。"""
         if p is not None:
