@@ -496,6 +496,19 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **验证**：新增 `scripts/test_afk_book_clean.py` **24 PASS / 0 FAIL**（真实陈家铺子 7 本全清、真实流浪学者独有 15 本留一、火球术一档全清、二档仓库同名全清、三档/StdMode41 不动）。回归 `test_afk_supply` 113/0、`test_pyserver` 152/0、`test_afk_offline` 57/0、`test_afk_maintain` 53/0 全绿；`py_compile` 与 `git diff --check` 通过。
 - **状态/遗留**：未提交、未部署，改动停工作区。`CLAUDE.md` 旧「已知边界」整节（含 12-08 技能书旧口径）已于同轮删除，不再作为口径源。
 
+## §309（2026-12-13）afk.html 仓库管理增强：列表排序 + 背包存入仓库
+
+- **需求**：用户 2026-12-13 提出「afk.html 中的仓库可以排序，然后可以把背包里面的东西放入仓库」。
+- **后端**（走游戏内既有链路，非账目增减，口径同 §299 离线卖出）：
+  - `afk_store_sell.py` 新增 `StoreSellExecutor.run_put()` / `_put_one()`：临时 NullSession 载入完全离线角色 → A* 走到本图仓库 NPC → 复用 `_storage_store` 协议（含原版容量 39、NPC 同图 15 格校验）→ `storage_put` 日志 → persist 退场。
+  - `afk_dash.py` 新增 `storage_put()`：高级功能门禁 + 硬门禁（在线/修炼中拒绝）；picks 只接受 `{source:"bag", makeIndex}`，逐件校验背包存档存在且未装备（已装备/非法来源静默剔除）。
+  - `service.py` 注册 `POST /api/dash/storage/put`，`gm_log` 记 `afk_storage_put`。
+- **前端**（afk.html）：
+  - 仓库/背包/装备列表新增排序下拉（默认槽序、估价高→低/低→高、名称 zh 排序、耐久低→高/高→低），纯前端 `invSortedRows()`，空槽排末尾；
+  - 背包页签新增「存入仓库」按钮（其他页签隐藏），勾选背包件 → confirm → 调 put 接口 → 结果行显示「存入 N / 失败 M · 仓库 X/39 格」并自动刷新。
+- **验证**：`test_afk_storage_sell.py` 扩至 **26 PASS / 0 FAIL**（新增：在线拒绝、真实 2 件存入、已装备件（slot=1 木剑）剔除、仓库来源剔除、storage_put 日志）；`test_afk_storage_ui.py` 扩至 **18 PASS / 0 FAIL**（排序有序断言、按钮显隐、拦截 api 响应断言 stored=2/failed=0、刷新后仓库 0→2），真服+真浏览器实测存入成功，截图 `data/shots/afk-storage-ui/`。
+- **状态/遗留**：改动停工作区（提交与部署按用户指示）。注意 E2E 需把角色挪近仓库 NPC（比奇 301,257），出生点 (289,618) 跨大半个图寻路会失败——真实玩家操作同理：离线存仓要求角色**当前地图**有可达的仓库 NPC，与卖出一致。
+
 ## §307 GM 快捷菜单补全（2026-12-13，需求 #12，方案 GM-QUICK-MENU-PLAN-20261213）
 - **需求**：GM 辅助菜单落后于服务端实际指令集，补齐核心指令与 mod 自带指令入口；用户 2026-12-13 派发，判据定为「固定列出当前已装 mod 指令」。
 - **前端** `frontend/scene/PlayScene.mjs::_ensureGmPanel`：新增「救援」（解卡 / 批量解卡 / 卡死扫描）、「离线」（加时长 grant / 跟踪观战 watch / 代理列表）、「机器人」（列表 / 重建 / 发言）、「活动」（攻城 start|stop|status|reload、入侵 start|stop|status|reload）四个分区；原「系统」分区中机器人/离线三项迁出，保留托管三项与 GM 帮助。带参数按钮沿用 `input()+fieldRow()` 模式，空参数不发命令并给 `[GM]` 提示。
@@ -510,3 +523,17 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **前端** `frontend/scene/PlayScene.mjs`：新增 `eventChoice`/`eventChoiceResult` 消息分支与居中弹窗、右侧「参加攻城」常驻按钮，选项与回传类型全取自消息（前端不含活动名）。
 - **验证**：`test_mod_siege` **156 PASS / 0 FAIL**（选择框、托管不弹窗、不参与不传送/不登记复活点、中途加入、结束清空、opt_* 日志、teleport 跳过计数）；真服+真浏览器 E2E **24 PASS / 0 FAIL**（弹窗按钮、点不参与后倒计时归零原地不动、托管 470 帧零弹窗零换图、status 选择计数、加入后落点 ±8、stop 后清空），截图 5 张 `data/shots/siege-choice/`。回归 `test_pyserver` 152/0、`test_mod_invasion` 61/0；`node --check`、`py_compile`、`git diff --check` 通过。
 - **状态/遗留**：未提交、未部署。（1）托管判定含 `active`：已暂停（手动接管）的 pilot 视为在线手动玩家，可参与选择；（2）running 阶段显式点参加但仍在托管者，提示「请先关闭托管」，不代暂停；（3）AI Bot（NullSession）仍会被传送并计入统计，未擅自排除；（4）未作答的托管角色仍按老口径计入参与者，仅排除「明确选不参与且从未到场」者——以上如需改口径需再拍板。
+
+## §310 股票模拟盘·全市场改版（2026-12-13 用户拍板，需求 #15，方案 STOCK-TRADE-PLAN §八）
+
+- **需求**：用户 2026-12-13「起始资金改为 100 万，每日可以转入转出 10 万，所有股票都可以买卖，不要限制那 5 只」。
+- **后端** `pyserver/stock.py` 重写行情层与账本：
+  - `INITIAL_CASH=1_000_000`；标的白名单 `SYMBOLS` 取消，改每角色 `stock_watchlist` 自选表（新表，`(character_id,code)` 主键）；新用户/空自选回填 `DEFAULT_SYMBOLS` 5 只作起点。加自选/移除（`add_watch`/`del_watch`）不依赖行情窗口；代码校验 `CODE_RE=^(sh|sz|bj)\d{6}$` 并排除指数段 `sh000|sz399|bj899`。
+  - 行情缓存改 per-code：`market.json = {cal:{settled,intraday,checked_on}, quotes:{code:{name,price,trade_date,checked_on}}}`；日历用上证指数 `sh000001` 行情自带 trade_date 做哨兵（每日至多核两次），每标的独立缓存各自收盘价并记所属交易日（停牌沿用己价，`dates` 字段下发前端「交易日」列）。窗口判据不变（§305）：结算日已知且非交易日盘中。
+  - `Market.search()`：`smartbox.gtimg.cn` 名称/拼音搜索（`parse_smartbox` 只留 GP-A/GP-A-KCB，过滤港股基金），6 位数字码试探 sh/sz/bj 三前缀，完整码走行情解析；fixture 模式支持 `names` 字段离线搜索。
+  - 划转双向：`stock_exchanges.direction`（新列，默认 'out'）；`withdraw`/`exchange`=股币→游戏币、`deposit`=游戏币→股币，各 1:1 无手续费、每日各上限 100,000，跨自然日重置；在线玩家 gold 同步。
+- **迁移** `pyserver/db.py`：`_migrate_stock_capital()` 一次性把存量账户 cash 补差 +990,000（meta 标记 `stock_capital_1000000_2026_12_13` 幂等，0 行也打标记防新账户误补）；`stock_exchanges ADD COLUMN direction` 尝试式补列。
+- **路由** `pyserver/service.py`：新增 `GET /api/stock/search`；`/api/stock/action` 原样透传新 action。
+- **前端** `frontend/afk.html`：搜索框（回车/按钮触发，结果一键加自选）；收盘价表加「交易日」「自选」两列（移除/加自选按钮）；持仓标的自动并入下拉与表格（标注 `*持仓`，不在自选也可买卖）；划转区拆「转出/转入」双输入双按钮；汇总卡显示今日转出/转入 x/100,000；confirm 文案更新为百万本金/双向划转口径。
+- **验证**：`test_stock_trade.py` 重写 **59 PASS / 0 FAIL**（本金/补差幂等/全市场买入/自选增删/非法码与指数拒绝/T+1/双向划转日限与跨日重置/日历哨兵盘中收盘/字段解析/失败兜底/搜索解析）；`test_stock_trade_ui.py` 扩至 **21 PASS / 0 FAIL**（真浏览器：百万本金、搜索 601899→加自选→买入紫金矿业、T+1、转出+转入流水、移除自选持仓保留、无 JS 异常），截图 5 张 `data/shots/stock-trade/`；真实网络冒烟 smartbox 命中「中芯国际/紫金矿业」；`py_compile`、`git diff --check` 通过。
+- **状态/遗留**：改动停工作区（提交与部署按用户指示）。线上已有股票账户重启后自动补差到百万本金；停牌股沿用己价属近似口径（方案 §九）；smartbox 不覆盖北交所名称搜索（6 位码可搜）。
