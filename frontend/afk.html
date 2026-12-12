@@ -39,6 +39,11 @@
     h2 { font-size:15px; color:var(--gold); margin:2px 0 10px; border-bottom:1px solid var(--line);
          padding-bottom:6px; }
     .hidden { display:none; }
+    /* ---- 股票模拟盘标签页（docs/STOCK-TRADE-PLAN-20261212.md）---- */
+    .tabs { display:flex; gap:8px; margin-bottom:12px; flex-wrap:wrap; }
+    .tabs button.sel { background:var(--gold); color:#1a140c; border-color:var(--gold); }
+    #stockView table { min-width:420px; }
+    #stockTableWrap { overflow-x:auto; }
     .banner { border:1px solid #3f5a3a; background:#1c2a1d; color:var(--ok);
               border-radius:6px; padding:10px 14px; margin-bottom:14px; font-size:13px; }
     .banner.idle { border-color:var(--line); background:#171410; color:var(--dim); }
@@ -152,22 +157,19 @@
             <div class="row">
                 <div><label>选择角色</label><select id="charSel"></select></div>
                 <div style="flex:0 0 auto"><button id="refreshBtn">刷新状态</button></div>
+                <div style="flex:0 0 auto"><button id="cancelPlanBtn" class="danger hidden">中止修炼 / 取消计划</button></div>
                 <div style="flex:0 0 auto"><button id="gmBtn" class="hidden">GM 全服视图</button></div>
             </div>
             <div class="msg" id="dashMsg"></div>
         </div>
 
+        <div class="tabs" id="viewTabs">
+            <button id="tabAfk" class="sel">离线修炼</button>
+            <button id="tabStock">股票 · 模拟盘</button>
+        </div>
+
         <div id="playerView">
             <div class="banner idle" id="afkBanner">当前未在修炼。</div>
-
-            <div class="card">
-                <h2>本次修炼（进行中）</h2>
-                <div class="grid" id="afkRunning"></div>
-                <div class="row" style="margin-top:12px">
-                    <div style="flex:0 0 auto"><button id="afkStop" class="danger">中止修炼 / 取消计划</button></div>
-                </div>
-                <div class="sub" style="margin:8px 0 0">中止会立即结算：已消耗时长入账、未用完的退回余额，报告下次登录时在游戏内收到。若角色只是配置了计划还没开始，此按钮取消计划。</div>
-            </div>
 
             <div class="card">
                 <h2>上次修炼报告</h2>
@@ -193,6 +195,10 @@
                                 <label>免登录启动挂机（角色此刻无需在线）</label>
                                 <div class="row ctrlrow">
                                     <div style="flex:2"><select id="advMapSel"></select></div>
+                                    <div style="flex:1"><select id="advModeSel" title="挖矿仅在比奇矿区开放">
+                                        <option value="hunt">打怪修炼</option>
+                                        <option value="mine">挖矿（比奇矿区）</option>
+                                    </select></div>
                                     <div style="flex:1"><select id="advMinSel">
                                         <option value="30">30 分钟</option>
                                         <option value="60" selected>1 小时</option>
@@ -251,6 +257,38 @@
                         <div id="advEvents"></div>
                     </div>
                 </div>
+            </div>
+        </div>
+
+        <!-- ---- 股票模拟盘（仅网页侧；数据源与合规标注见方案）---- -->
+        <div id="stockView" class="hidden">
+            <div class="card">
+                <h2>股票 · 本服模拟盘</h2>
+                <div class="sub" id="stockSrcNote"></div>
+                <div class="msg" id="stockMsg"></div>
+                <div class="grid" id="stockSummary"></div>
+            </div>
+            <div class="card">
+                <h2>收盘价 · 固定 5 只标的</h2>
+                <div id="stockTableWrap"><table><thead><tr><th>标的</th><th>代码</th><th>收盘价</th></tr></thead>
+                    <tbody id="stockQuotes"></tbody></table></div>
+                <div class="row" style="margin-top:12px">
+                    <div><label>标的</label><select id="stockCode"></select></div>
+                    <div><label>股数</label><input id="stockQty" type="number" min="1" value="1"></div>
+                    <div style="flex:0 0 auto"><button id="stockBuy">买入</button></div>
+                    <div style="flex:0 0 auto"><button id="stockSell" class="danger">卖出</button></div>
+                </div>
+                <div class="sub" style="margin-top:8px">只在交易日 16:00 后按当日收盘价成交；手续费 0，T+1（当日买入次日才可卖）。</div>
+            </div>
+            <div class="card">
+                <h2>持仓 / 成交流水</h2>
+                <div id="stockPositions" class="sub"></div>
+                <div id="stockTrades" style="margin-top:10px"></div>
+                <div class="row" style="margin-top:12px">
+                    <div><label>兑为游戏币（股币，1:1 单向，每日上限 1000）</label><input id="stockAmt" type="number" min="1" value="100"></div>
+                    <div style="flex:0 0 auto"><button id="stockExchange" class="gold">兑换</button></div>
+                </div>
+                <div id="stockExchanges" class="sub" style="margin-top:8px"></div>
             </div>
         </div>
 
@@ -339,22 +377,8 @@ async function refresh() {
         $('afkBanner').className = 'banner' + (run ? '' : ' idle');
         $('afkBanner').textContent = run
             ? `● ${d.charName}（Lv${run.level}）正在修炼中 · ${run.map} · ${run.status || '进行中'}${d.plan ? '（下次下线还有 ' + d.plan.minutes + ' 分钟计划待生效）' : ''}`
-            : (d.plan ? `○ ${d.charName} 未在修炼，但有 ${d.plan.minutes} 分钟待生效计划（均衡档）——下次下线自动开始，可点下方按钮取消。`
+            : (d.plan ? `○ ${d.charName} 未在修炼，但有 ${d.plan.minutes} 分钟待生效计划（均衡档）——下次下线自动开始，可点上方「中止修炼 / 取消计划」取消。`
                       : `${d.charName} 当前未在修炼，也没有待生效计划。`);
-        if (run) {
-            const presetName = '均衡';   // 2026-12-05 起三档收敛为唯一档
-            $('afkRunning').innerHTML = kv([
-                ['已修炼', fmtMin(run.elapsedMin) || '不足 1 分钟'],
-                ['剩余时长', fmtMin(run.remaining)],
-                ['击杀', fmtNum(run.kills) + ' 只'],
-                ['经验', '+' + fmtNum(run.expGained)],
-                ['金币', (run.goldDelta >= 0 ? '+' : '') + fmtNum(run.goldDelta)],
-                ['死亡', run.deaths + ' 次'],
-                ['策略档位', presetName],
-            ]);
-        } else {
-            $('afkRunning').innerHTML = '<div class="sub">暂无进行中的修炼。开启方式：游戏内登录后点右侧「离线修炼」按钮设定计划，下线即自动开始。</div>';
-        }
         const rep = d.lastReport;
         if (rep && rep.minutes > 0) {
             $('afkLast').innerHTML = kv([
@@ -378,7 +402,7 @@ async function refresh() {
             ['今日已用', `${fmtMin(d.usedToday)} / ${fmtMin(d.dailyLimit)}`],
             ['今日剩余', fmtMin(d.dailyRemaining)],
         ]);
-        $('afkStop').disabled = !(run || d.plan);
+        $('cancelPlanBtn').classList.toggle('hidden', !(run || d.plan));
         msg($('dashMsg'), run ? '修炼中，每 30 秒自动刷新' : '状态已更新', 'ok');
         restartTimer();
         if (ADV) advRefresh();
@@ -410,7 +434,7 @@ async function stopAfk() {
 
 $('refreshBtn').onclick = refresh;
 $('charSel').onchange = refresh;
-$('afkStop').onclick = stopAfk;
+$('cancelPlanBtn').onclick = stopAfk;
 
 // ---- 高级功能（docs/AFK-ADVANCED-PLAN.md，2026-12-10）------------------
 let ADV = false, advTimer = null, ADV_RUNNING = false;
@@ -660,9 +684,11 @@ function advRestartTimer() {
 
 $('advStart').onclick = () => {
     const mapId = $('advMapSel').value;
+    const mode = $('advModeSel').value;
     const minutes = Number($('advMinSel').value);
-    if (!confirm(`在不登录游戏的情况下，于所选地图启动 ${minutes} 分钟离线挂机？`)) return;
-    advAction({ action: 'remoteStart', mapId, minutes });
+    const modeText = mode === 'mine' ? '挖矿' : '打怪';
+    if (!confirm(`在不登录游戏的情况下，于所选地图启动 ${minutes} 分钟离线${modeText}？`)) return;
+    advAction({ action: 'remoteStart', mapId, minutes, mode });
 };
 $('advStop').onclick = () => {
     if (!confirm('中止当前修炼 / 取消计划？已消耗入账、剩余退回余额。')) return;
@@ -670,6 +696,85 @@ $('advStop').onclick = () => {
 };
 $('advClaim').onclick = () => advAction({ action: 'claim' });
 $('advEvRefresh').onclick = advRefresh;
+
+// ---- 股票模拟盘（docs/STOCK-TRADE-PLAN-20261212.md）--------------------
+let STOCK_LOADED = false;
+function showView(which) {
+    const stock = which === 'stock';
+    $('tabAfk').classList.toggle('sel', !stock);
+    $('tabStock').classList.toggle('sel', stock);
+    $('playerView').classList.toggle('hidden', stock);
+    $('stockView').classList.toggle('hidden', !stock);
+    $('gmView').classList.add('hidden');
+    $('viewTabs').classList.remove('hidden');
+    if (stock) stockRefresh();
+}
+$('tabAfk').onclick = () => showView('afk');
+$('tabStock').onclick = () => showView('stock');
+
+async function stockRefresh() {
+    const cid = $('charSel').value;
+    if (!cid) { msg($('stockMsg'), '请先选择角色。', 'err'); return; }
+    try {
+        const d = await api(`/api/stock/state?token=${encodeURIComponent(TOKEN)}&charId=${cid}`);
+        if (!d.ok) { msg($('stockMsg'), d.error, 'err'); return; }
+        msg($('stockMsg'), d.market.reason, d.market.active ? 'ok' : 'err');
+        $('stockSrcNote').textContent = d.market.sourceNote +
+            (d.market.tradeDate ? ` 当前交易日 ${d.market.tradeDate}。` : '');
+        $('stockSummary').innerHTML = kv([
+            ['股币余额', fmtNum(d.cash)],
+            ['游戏金币', fmtNum(d.gameGold)],
+            ['今日已兑', `${fmtNum(d.exchangeToday)} / ${fmtNum(d.exchangeLimit)} 股币`],
+            ['交易窗口', d.market.active ? '已开放（当日新收盘价）' : '未开放'],
+        ]);
+        const sel = $('stockCode');
+        sel.innerHTML = d.symbols.map(s =>
+            `<option value="${esc(s.code)}">${esc(s.name)}（${esc(s.code)}）</option>`).join('');
+        $('stockQuotes').innerHTML = d.symbols.map(s =>
+            `<tr><td>${esc(s.name)}</td><td>${esc(s.code)}</td><td>${esc(
+              d.market.prices[s.code] != null ? d.market.prices[s.code].toFixed(2) : '-')}</td></tr>`).join('');
+        const stockNames = Object.fromEntries(d.symbols.map(s => [s.code, s.name]));
+        $('stockPositions').textContent = d.positions.length
+            ? '持仓：' + d.positions.map(p =>
+                `${stockNames[p.code] || p.code} ${p.code} ${p.qty} 股（${p.buy_trade_date} 买入 @${Number(p.price).toFixed(2)}）`).join('；')
+            : '持仓：空';
+        $('stockTrades').innerHTML = d.trades.length
+            ? '<table><thead><tr><th>交易日</th><th>方向</th><th>标的</th><th>股数</th><th>价</th><th>股币变化</th><th>盈亏</th></tr></thead><tbody>'
+              + d.trades.map(t => `<tr><td>${esc(t.trade_date)}</td><td>${t.side === 'buy' ? '买入' : '卖出'}</td>`
+                  + `<td>${esc(t.name)}</td><td>${t.qty}</td><td>${Number(t.price).toFixed(2)}</td>`
+                  + `<td>${t.cash_delta}</td><td>${t.pnl}</td></tr>`).join('') + '</tbody></table>'
+            : '<div class="sub">暂无成交流水。</div>';
+        $('stockExchanges').textContent = d.exchanges.length
+            ? '兑换流水：' + d.exchanges.map(e => `${fmtTime(e.ts)} ${e.amount} 股币 → ${e.gold} 游戏币`).join('；')
+            : '兑换流水：空';
+        STOCK_LOADED = true;
+    } catch (e) { msg($('stockMsg'), '刷新失败：' + e.message, 'err'); }
+}
+async function stockAction(action) {
+    const cid = $('charSel').value;
+    if (!cid) return;
+    const body = { token: TOKEN, charId: Number(cid), action };
+    if (action === 'buy' || action === 'sell') {
+        body.code = $('stockCode').value;
+        body.qty = Number($('stockQty').value);
+    } else {
+        body.amount = Number($('stockAmt').value);
+    }
+    if (!confirm(action === 'exchange'
+        ? `确认把 ${body.amount} 股币按 1:1 兑为游戏币？（每日上限 1000，不可反向兑换）`
+        : `确认按当日收盘价${action === 'buy' ? '买入' : '卖出'} ${body.qty} 股？（无手续费，T+1）`)) return;
+    msg($('stockMsg'), '操作中…');
+    try {
+        const d = await api('/api/stock/action', jsonOpts(body));
+        const text = (d.ok ? '✓ ' : '✗ ') + (d.reason || d.error || '完成');
+        await stockRefresh();
+        // refresh 会重写状态提示；操作结果最后写回，避免「成功却看不到回执」
+        msg($('stockMsg'), text, d.ok ? 'ok' : 'err');
+    } catch (e) { msg($('stockMsg'), '操作失败：' + e.message, 'err'); }
+}
+$('stockBuy').onclick = () => stockAction('buy');
+$('stockSell').onclick = () => stockAction('sell');
+$('stockExchange').onclick = () => stockAction('exchange');
 
 $('gmBtn').onclick = async () => {
     try {
@@ -683,11 +788,13 @@ $('gmBtn').onclick = async () => {
              a.map ?? '-', a.status ?? '']);
         $('gmTable').innerHTML = rows.map(r => '<tr>' + r.map(c => `<td>${esc(c)}</td>`).join('') + '</tr>').join('')
             || '<tr><td colspan="9">当前无人挂机</td></tr>';
-        $('playerView').classList.add('hidden'); $('gmView').classList.remove('hidden');
+        $('playerView').classList.add('hidden'); $('stockView').classList.add('hidden');
+        $('viewTabs').classList.add('hidden'); $('gmView').classList.remove('hidden');
     } catch (e) { msg($('dashMsg'), 'GM 视图加载失败：' + e.message, 'err'); }
 };
 $('gmBack').onclick = () => {
     $('gmView').classList.add('hidden'); $('playerView').classList.remove('hidden');
+    $('viewTabs').classList.remove('hidden');
 };
 </script>
 </body>

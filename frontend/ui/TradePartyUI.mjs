@@ -615,7 +615,11 @@ export class TradePartyUI {
         const TP = isTouchDevice();
         const rowH = TP ? 30 : 22;                 // 平板手指点按需要更大的行高
         const selfName = this.scene && this.scene.self ? this.scene.self.name : '';
+        // GM 身份只决定按钮显隐；真正权限由服务端 is_gm 校验，前端不能绕过。
+        const viewerGm = !!(this.scene && this.scene.self && this.scene.self.gm);
         for (const pl of players) {
+            const isOther = !!(pl.name && pl.name !== selfName);
+            const actionRight = (viewerGm && isOther) ? 54 : 4;
             const row = document.createElement('div');
             row.style.cssText = `position:relative;height:${rowH}px;line-height:${rowH}px;`
                 + `padding:0 6px;font-size:12px;border-bottom:1px solid #3a3120;`
@@ -623,18 +627,19 @@ export class TradePartyUI {
             const mt = pl.mapTitle || pl.map || '?';
             const label = document.createElement('div');
             label.style.cssText = 'width:100%;height:100%;box-sizing:border-box;'
-                + 'padding-right:54px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;';
+                + `padding-right:${actionRight === 54 ? 104 : 54}px;`
+                + 'overflow:hidden;white-space:nowrap;text-overflow:ellipsis;';
             label.textContent = `${pl.name}  Lv.${pl.level}  ${JOBS[pl.job] || '?'}  @ ${mt}`;
             row.appendChild(label);
             row.title = `${pl.name} — ${mt}${pl.map && pl.map !== mt ? ` (${pl.map})` : ''}`;
             // 邀请组队：复用编组窗的 partyInvite 协议，对方确认后才真正入队
             //（handlers_social.py:_party_invite）。自己那行不放按钮，免得必被拒。
-            if (pl.name && pl.name !== selfName) {
+            if (isOther) {
                 if (pl.inParty) {
                     // 原版对已在编组者回 -3「已经加入编组。」——这里直接
                     // 不给邀请按钮，避免点了才被服务端拒绝。
                     const tag = document.createElement('div');
-                    tag.style.cssText = `position:absolute;right:4px;top:${TP ? 3 : 1}px;`
+                    tag.style.cssText = `position:absolute;right:${actionRight}px;top:${TP ? 3 : 1}px;`
                         + `width:48px;height:${TP ? 24 : 20}px;line-height:${TP ? 24 : 20}px;`
                         + 'text-align:center;font-size:11px;box-sizing:border-box;'
                         + 'border:1px solid #4a4436;color:#9fb08a;';
@@ -643,7 +648,7 @@ export class TradePartyUI {
                     row.appendChild(tag);
                 } else {
                     const btn = document.createElement('div');
-                    btn.style.cssText = `position:absolute;right:4px;top:${TP ? 3 : 1}px;`
+                    btn.style.cssText = `position:absolute;right:${actionRight}px;top:${TP ? 3 : 1}px;`
                         + `width:48px;height:${TP ? 24 : 20}px;line-height:${TP ? 24 : 20}px;`
                         + 'text-align:center;font-size:11px;cursor:pointer;box-sizing:border-box;'
                         + 'background:#4a3d24;border:1px solid #8a7343;color:#ffe9a8;';
@@ -658,6 +663,34 @@ export class TradePartyUI {
                         btn.style.color = '#9fb08a';
                     };
                     row.appendChild(btn);
+                }
+                // GM 专属「传送」：仅他人行追加；点取消导航后发 gmTeleportTo，
+                // 落点/权限全部由服务端决定（沿用 @移动，不覆盖既有点击地图传送）。
+                if (viewerGm) {
+                    const tp = document.createElement('div');
+                    tp.dataset.gmTeleport = pl.name;
+                    tp.style.cssText = `position:absolute;right:4px;top:${TP ? 3 : 1}px;`
+                        + `width:48px;height:${TP ? 24 : 20}px;line-height:${TP ? 24 : 20}px;`
+                        + 'text-align:center;font-size:11px;cursor:pointer;box-sizing:border-box;'
+                        + 'background:#4a2430;border:1px solid #b45a72;color:#ffd6e0;';
+                    tp.textContent = '传送';
+                    tp.title = `将 GM 传送到 ${pl.name} 身边`;
+                    tp.onclick = (e) => {
+                        e.stopPropagation();
+                        if (tp.dataset.sent === '1') return;
+                        if (this.scene && this.scene._cancelNav) this.scene._cancelNav(true);
+                        this._send('gmTeleportTo', { name: pl.name });
+                        tp.dataset.sent = '1';
+                        tp.textContent = '传送中';
+                        tp.style.color = '#9fb08a';
+                        setTimeout(() => {
+                            if (!tp.isConnected) return;
+                            tp.dataset.sent = '0';
+                            tp.textContent = '传送';
+                            tp.style.color = '#ffd6e0';
+                        }, 900);
+                    };
+                    row.appendChild(tp);
                 }
             }
             list.appendChild(row);

@@ -305,6 +305,9 @@ export class PlayScene extends Scene {
         this._navStuck = 0;          // 重算路径次数（被怪/NPC 挡路时原地重寻路，超限才放弃）
         this._navPrev = null;        // 上一步发出时期望的 self 坐标
         this._navStepAt = 0;         // 上一步发出时刻（卡步判定：等 echo 落地再算，不按帧）
+        // GM 大地图看人：打开时取一次快照，不轮询；换图/关图即作废。
+        this._gmMapPlayers = [];     // [{name,x,y}] 仅当前地图、仅 GM 可见
+        this._gmMapPlayersMap = '';  // 快照所属地图内部名，跨图不画
         this._lastHitTime = 0;       // 上次攻击时间戳（CanNextHit 攻速控制）
         this._dirAttackHolding = false;  // shift+左键 方向攻击持续状态（按住持续挥刀，松开停止）
         this._dirAttackDir = -1;         // 方向攻击方向（鼠标相对人物，0-7）
@@ -1281,6 +1284,21 @@ export class PlayScene extends Scene {
         mapSpan.textContent = '…';
         mapRow.appendChild(mapSpan);
 
+        const modeRow = document.createElement('div');
+        modeRow.style.cssText = 'padding:4px 10px 0 10px;display:flex;align-items:center;gap:6px;';
+        modeRow.appendChild(document.createTextNode('修炼模式：'));
+        const modeSel = document.createElement('select');
+        modeSel.id = 'afkMode';
+        modeSel.style.cssText = `height:${RH - 4}px;background:rgba(16,16,16,.75);`
+            + `color:#ffe9a8;border:1px solid #8a7a4a;font-size:${FS}px;`;
+        for (const [v, label] of [['hunt', '打怪修炼'], ['mine', '挖矿（比奇矿区）']]) {
+            const opt = document.createElement('option');
+            opt.value = v; opt.textContent = label;
+            modeSel.appendChild(opt);
+        }
+        modeRow.appendChild(modeSel);
+        p.appendChild(modeRow);
+
         const presetRow = document.createElement('div');
         presetRow.style.cssText = 'padding:4px 10px 0 10px;display:flex;align-items:center;gap:6px;';
         presetRow.appendChild(document.createTextNode('策略档：均衡'));
@@ -1364,9 +1382,13 @@ export class PlayScene extends Scene {
         const reason = document.getElementById('afkReason');
         const setBtn = document.getElementById('afkSetBtn');
         const dcBox = document.getElementById('afkIgnoreDc');
+        const modeSel = document.getElementById('afkMode');
         if (dcBox) dcBox.checked = this._loadAutoIgnoreDc();
         if (!bal || !setBtn) return;
         if (st) {
+            if (modeSel && (st.mode === 'mine' || st.mode === 'hunt')) {
+                modeSel.value = st.mode;
+            }
             bal.textContent = `${st.balance} / ${st.poolCap} 分钟`;
             used.textContent = `${st.usedToday} / ${st.dailyLimit} 分钟`
                 + (st.claimable ? '（今日还可领取）' : '（今日已领取）');
@@ -1397,11 +1419,13 @@ export class PlayScene extends Scene {
         }
         const mi = document.getElementById('afkMinutes');
         const dcBox = document.getElementById('afkIgnoreDc');
+        const modeSel = document.getElementById('afkMode');
         const minutes = mi ? Math.floor(Number(mi.value) || 0) : 240;
+        const mode = modeSel ? modeSel.value : 'hunt';
         this.conn.send('afk', {
             action: 'start',
             minutes,
-            preset: 'balanced',
+            preset: mode === 'mine' ? 'mine' : 'balanced',
             ignoreDc: !!(dcBox && dcBox.checked),
         });
     }
@@ -3212,6 +3236,25 @@ export class PlayScene extends Scene {
                 this._log(msg.text, msg.fg || '#008000', msg.bg || null);
                 this._addSysMsg(msg.text);
                 break;
+            case 'gmMapPlayers': {
+                // 服务端按 is_gm 过滤后才回；只在打开大地图时消费这一帧快照。
+                if (!this.self || !this.self.gm || !this._bigMapOpen) break;
+                this._gmMapPlayersMap = msg.map || '';
+                this._gmMapPlayers = Array.isArray(msg.players) ? msg.players : [];
+                this._renderBigMap();
+                break;
+            }
+            case 'gmTeleportTo':
+                // 在线列表「传送」的结果回执：落点由服务端算，成功即弃旧快照/
+                // 旧路径，系统提示由服务端 systemMessage 负责显示。
+                if (msg.ok) {
+                    this._cancelNav(true);
+                    this._gmMapPlayers = [];
+                    this._gmMapPlayersMap = '';
+                } else if (msg.reason) {
+                    this._log(`[传送] ${msg.reason}`, '#c04040');
+                }
+                break;
             case 'eventNotice':
                 // 通用活动横幅（预告 / 结算都走这条）：服务端只给文案与停留秒数，
                 // 核心不含任何活动名判断。音效由 SoundManager 的通配监听处理。
@@ -3350,6 +3393,8 @@ export class PlayScene extends Scene {
                 this._holding = false;
                 this._mouseDir = -1;
                 this._cancelNav(true);   // 换图/传送取消自动导航（目标格属于旧图）
+                this._gmMapPlayers = [];  // 旧图玩家快照立即作废，不跨图残留
+                this._gmMapPlayersMap = '';
                 this._viewX = null;   // 重置卷动中心
                 this.castTarget = null;
                 this.chaseTargetId = null;   // 换图取消锁定
@@ -3695,17 +3740,26 @@ export class PlayScene extends Scene {
     }
 
     _openBigMap() {
+        const wasOpen = this._bigMapOpen;
         this._bigMapOpen = true;
         if (!this._miniMapTex) {
             this._loadMiniMapTexture(this._miniMapIndex != null ? this._miniMapIndex : -1);
         }
         this._buildBigMapPanel();
         if (this._bigMapPanel) this._bigMapPanel.style.display = 'block';
+        // GM 看人只在「打开」这一刻取一次快照；普通玩家不发请求、不轮询。
+        if (!wasOpen && this.self && this.self.gm && this.conn) {
+            this._gmMapPlayers = [];
+            this._gmMapPlayersMap = '';
+            this.conn.send('gmMapPlayers');
+        }
         this._renderBigMap();
     }
 
     _closeBigMap() {
         this._bigMapOpen = false;
+        this._gmMapPlayers = [];
+        this._gmMapPlayersMap = '';
         if (this._bigMapPanel) this._bigMapPanel.style.display = 'none';
     }
 
@@ -3819,7 +3873,8 @@ export class PlayScene extends Scene {
         const tip = document.createElement('div');
         tip.style.cssText = 'position:absolute;left:10px;top:392px;font-size:11px;color:#9fb08a;';
         tip.textContent = '白=自己  红=怪物  黄=NPC  蓝=玩家  |  点击地图自动寻路（平板手指拖动看坐标，点按出发）  |  Tab/Esc 关闭'
-            + (this.self && this.self.gm ? '   |   GM:点击地图直接传送' : '');
+            + (this.self && this.self.gm
+                ? '   |   紫=当前图玩家(GM)   |   GM:点击地图直接传送' : '');
         p.appendChild(tip);
         p.addEventListener('mousedown', (e) => {
             e.stopPropagation();
@@ -3931,6 +3986,34 @@ export class PlayScene extends Scene {
                         Math.max(4, Math.min(BIGMAP_W - 120, ax - 30)),
                         Math.max(10, Math.min(BIGMAP_H - 4, ay + (ay < cy ? -8 : 14))));
                 }
+            }
+        }
+        // GM 大地图看人：打开时一次性快照里的当前图玩家，紫色环点 + 名字。
+        // 快照地图与当前图不一致就不画（换图/关图已清空），普通玩家完全没有这段数据。
+        if (this.self && this.self.gm && this._gmMapPlayers.length
+                && this._gmMapPlayersMap === this._bigMapGeom.mapName) {
+            ctx.font = '10px SimSun,serif';
+            ctx.textBaseline = 'alphabetic';
+            for (const pl of this._gmMapPlayers) {
+                if (!pl || pl.name === this.self.name) continue;
+                const dx = Math.round(bx + pl.x * kx * k);
+                const dy = Math.round(by + pl.y * ky * k);
+                ctx.fillStyle = '#c084fc';
+                ctx.strokeStyle = '#4c1d95';
+                ctx.lineWidth = 1;
+                ctx.beginPath();
+                ctx.arc(dx, dy, 4, 0, Math.PI * 2);
+                ctx.fill();
+                ctx.stroke();
+                const nm = pl.name || '?';
+                const tw = ctx.measureText(nm).width;
+                let lx = dx + 7, ly = dy - 5;
+                if (lx + tw > BIGMAP_W - 4) lx = dx - 7 - tw;
+                ly = Math.max(10, Math.min(BIGMAP_H - 2, ly));
+                ctx.fillStyle = 'rgba(0,0,0,0.65)';
+                ctx.fillRect(lx - 2, ly - 10, tw + 4, 12);
+                ctx.fillStyle = '#f3e8ff';
+                ctx.fillText(nm, lx, ly);
             }
         }
         // 自动导航路线：当前位置 → 剩余 A* 路径画绿折线，终点画圆圈标记。
