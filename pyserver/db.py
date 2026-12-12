@@ -139,6 +139,24 @@ _SCHEMA = (
     "gold_delta INTEGER NOT NULL DEFAULT 0, deaths INTEGER NOT NULL DEFAULT 0, "
     "reason TEXT NOT NULL DEFAULT '', notice TEXT NOT NULL DEFAULT '', "
     "delivered INTEGER NOT NULL DEFAULT 0)",
+    # 股票模拟盘（docs/STOCK-TRADE-PLAN-20261212.md）：股币账本/持仓分批(T+1)/
+    # 成交流水/兑换流水。characters 表结构仍与 Java 共用，只加独立表。
+    "CREATE TABLE IF NOT EXISTS stock_accounts ("
+    "character_id INTEGER PRIMARY KEY, cash INTEGER NOT NULL DEFAULT 10000, "
+    "FOREIGN KEY (character_id) REFERENCES characters(id) ON DELETE CASCADE)",
+    "CREATE TABLE IF NOT EXISTS stock_positions ("
+    "character_id INTEGER NOT NULL, code TEXT NOT NULL, buy_trade_date TEXT NOT NULL, "
+    "qty INTEGER NOT NULL DEFAULT 0, price REAL NOT NULL DEFAULT 0, "
+    "PRIMARY KEY(character_id,code,buy_trade_date))",
+    "CREATE TABLE IF NOT EXISTS stock_trades ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+    "trade_date TEXT NOT NULL, ts INTEGER NOT NULL, code TEXT NOT NULL, "
+    "name TEXT NOT NULL, side TEXT NOT NULL, qty INTEGER NOT NULL, "
+    "price REAL NOT NULL, cash_delta INTEGER NOT NULL, pnl INTEGER NOT NULL DEFAULT 0)",
+    "CREATE TABLE IF NOT EXISTS stock_exchanges ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, character_id INTEGER NOT NULL, "
+    "ts INTEGER NOT NULL, amount INTEGER NOT NULL, gold INTEGER NOT NULL, "
+    "trade_date TEXT NOT NULL)",
 )
 
 

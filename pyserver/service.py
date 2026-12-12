@@ -19,6 +19,7 @@ from .config import GM_ACCOUNTS, PROJECT_ROOT, ServerConfig
 from .db import Database
 from .afk import OfflineAgentManager, claim_gift
 from .afk_dash import AfkDash
+from .stock import StockService
 
 
 class _DashClaimProxy:
@@ -137,6 +138,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         # 挂机后台高级功能（docs/AFK-ADVANCED-PLAN.md，2026-12-10）：
         # 纯视图层（门禁/聚合/事件流），对内核只调 remote_start 一个原语。
         self.afk_dash = AfkDash(self)
+        # 股票模拟盘（docs/STOCK-TRADE-PLAN-20261212.md）：仅网页后台可见，
+        # 行情按 trade_date 去重、股币账本落独立表，不碰游戏主界面经济。
+        self.stock = StockService(self)
         # AI Bot 玩家（活跃气氛的假人，§4）：gamedata/bots.json 配置，不落库。
         # 生成时机在 __main__.py（world/notice 等就绪后调 bots.rebuild()）。
         self.bots = BotManager(self, PROJECT_ROOT / "gamedata" / "bots.json")
@@ -210,6 +214,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             # 多人扩展：在线列表 / 查看他人装备（Ctrl+右键，原版 CM_QUERYUSERSTATE）
             "onlineList": self._online_list,
             "queryUserState": self._query_user_state,
+            # GM 辅助：大地图当前图玩家快照 / 在线列表传送（服务端判 is_gm）
+            "gmMapPlayers": self._gm_map_players,
+            "gmTeleportTo": self._gm_teleport_to,
             # 仓库
             "storageOpen": self._storage_open,
             "storageStore": self._storage_store,
@@ -1655,9 +1662,10 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
                 except (TypeError, ValueError):
                     minutes = 60
                 minutes = max(10, min(720, minutes))
-                ok2, why2 = self.afk.remote_start(rec, map_id, minutes)
+                mode = str(data.get("mode") or "hunt")
+                ok2, why2 = self.afk.remote_start(rec, map_id, minutes, mode=mode)
                 self.gm_log.event("afk_remote_start", account=account.username,
-                                  char=rec["name"], map=map_id,
+                                  char=rec["name"], map=map_id, mode=mode,
                                   minutes=minutes, ok=ok2, reason=why2)
                 return encode({"ok": ok2, "reason": why2})
             if action == "stop":
@@ -1731,6 +1739,23 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             else:
                 return encode({"ok": False, "error": f"未知范围：{scope}"})
             return encode({"ok": ok, "reason": why})
+        # ---- 股票模拟盘（docs/STOCK-TRADE-PLAN-20261212.md）---------------
+        if path == "/api/stock/state":
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            return encode(self.stock.state(account, query.get("charId", 0)))
+        if path == "/api/stock/action" and method.upper() == "POST":
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            try:
+                data = json.loads(body.decode("utf-8"))
+            except (ValueError, UnicodeDecodeError):
+                return encode({"ok": False, "error": "请求格式错误。"})
+            cid = data.get("charId", 0)
+            payload = {k: v for k, v in data.items() if k != "token"}
+            return encode(self.stock.action(account, cid, payload))
         if path == "/api/migration":
             return encode({
                 "implementation": "python-stdlib",

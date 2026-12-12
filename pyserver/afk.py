@@ -32,7 +32,7 @@ from .autopilot import (CLEAN_INTERVAL_MS, DEFAULT_PRESET, PRESETS, STUCK_MS,
                         npc_really_repairs, attack_interval_ms, normalize_preset,
                         route_for)
 from .util import (RED_NAME_PK_POINT, SLOT_NAMES, U_ARMRINGL, U_BUJUK,
-                   U_DRESS, U_WEAPON)
+                   U_DRESS, U_WEAPON, direction_delta)
 from .world import BAG_SIZE, Monster, Player, now_ms
 
 
@@ -113,6 +113,47 @@ def is_dig_junk(t) -> bool:
     """该模板是否「挖出来就能卖的垃圾」（StdMode 42 且非任务收集品）。"""
     return t.stdMode == 42 and not str(t.name or "").startswith(
         DIG_JUNK_QUEST_PREFIXES)
+
+
+# ---- 离线挖矿模式（docs/AFK-MINING-PLAN-20261212.md，本服定制）------------
+AFK_MODE_HUNT = "hunt"
+AFK_MODE_MINE = "mine"
+BIQI_MINE_MAPS = frozenset({
+    "D401", "D402", "D403", "D404", "D405", "D406",
+    "D411", "D412", "D413", "D414", "D415", "D416",
+})
+MINE_DIG_INTERVAL_MS = 600       # 与补给买卖动作节拍同量级，避免刷屏广播
+MINE_DEFEND_WINDOW_MS = 8_000    # 单次贴身清怪窗口；到点立刻回挖矿
+MINE_DEFEND_MAX = 3              # 连续被围时最多清三只，防退化成打怪
+MINE_ORE_TRIGGER = 8             # 背包里矿净重达到 8 件触发变现/存仓
+MINE_BLACK_IRON_TRIGGER = 3      # 黑铁矿攒 3 件就单独跑一趟仓库
+
+
+def is_mine_ore(t) -> bool:
+    """原版矿石统一 StdMode 43（金/银/铜/铁/黑铁）。"""
+    return t is not None and int(getattr(t, "stdMode", 0) or 0) == 43
+
+
+def is_black_iron(t) -> bool:
+    return t is not None and str(getattr(t, "name", "") or "") == "黑铁矿石"
+
+
+def parse_afk_preset(value: Any) -> tuple[str, str]:
+    """把 WS/会话表里的 preset 拆成 (模式, 档位)。
+
+    ``mine`` / ``mine:<档位>`` 是本服定制的挖矿模式编码；旧数据没有前缀，
+    一律维持打怪模式，保证存量会话/前端不受影响。
+    """
+    raw = str(value or "").strip()
+    if raw == AFK_MODE_MINE:
+        return AFK_MODE_MINE, DEFAULT_PRESET
+    if raw.startswith(AFK_MODE_MINE + ":"):
+        return AFK_MODE_MINE, normalize_preset(raw.split(":", 1)[1])
+    return AFK_MODE_HUNT, normalize_preset(raw)
+
+
+def encode_afk_preset(mode: str, preset: str) -> str:
+    return f"{AFK_MODE_MINE}:{preset}" if mode == AFK_MODE_MINE else preset
 
 
 # ---- 技能书清包（用户 2026-12-08 定稿口径） --------------------------------
@@ -822,6 +863,13 @@ class OfflinePilot(AutoPilot):
     rest_player: Any = None       # 退场前的 Player 对象（结算用，不留在世界里）
     rest_count: int = 0           # 本轮已休整次数（上限 afk.stallReloginMax）
     travel_grace: int = 0         # 「正在长途奔袭」顺延熔断的次数
+    # ---- 离线挖矿模式（本服定制，原版只有手动挖矿）----
+    mode: str = AFK_MODE_HUNT     # hunt=打怪 / mine=挖矿
+    mine_dig_at: int = 0          # 上次挥锄时刻
+    mine_dig_dir: int = 0         # 轮换矿点的朝向（0~7）
+    mine_digs: int = 0            # 挥锄次数（日志/状态用）
+    mine_defend_until: int = 0    # 贴身清怪窗口截止
+    mine_defend_left: int = MINE_DEFEND_MAX
 
     def adjust_cfg(self, cfg: dict) -> dict:
         # 先走 AutoPilot 的动态 DC 线（3.10 slots 子类禁用零参数 super()）。
@@ -1186,7 +1234,10 @@ class OfflinePilot(AutoPilot):
             return
         if self._supply_check_trigger(srv, w, p, now):
             return
-        AutoPilot._tick_combat(self, srv, w, p, cfg, now)
+        if self.mode == AFK_MODE_MINE:
+            self._tick_mining(srv, w, p, cfg, now)
+        else:
+            AutoPilot._tick_combat(self, srv, w, p, cfg, now)
 
     def _tick_progress(self, p, now: int, w=None) -> bool:
         """离线版零进展处理：赶路宽限 → 下线等刷新 → 才熔断停机。
@@ -1467,6 +1518,109 @@ class OfflinePilot(AutoPilot):
 
     # ---- 补给触发 -------------------------------------------------------
 
+    # ---- 离线挖矿（docs/AFK-MINING-PLAN-20261212.md，本服定制）----------
+    def _mine_bag_counts(self, w, p) -> tuple[int, int]:
+        ores = black = 0
+        for it in getattr(p, "bag", ()) or ():
+            t = w.item_templates.get(int(it.get("index", 0) or 0))
+            if is_mine_ore(t):
+                ores += 1
+                if is_black_iron(t):
+                    black += 1
+        return ores, black
+
+    def _tick_mining(self, srv, w, p, cfg, now: int) -> None:
+        """挖矿模式决策：装备/生存沿用挂机内核，战斗只在贴身/挡路时触发。"""
+        try:
+            self.acted = False
+            self._ensure_equipment(srv, w, p, now)
+            self._maybe_unbind(srv, w, p, now)
+            self._survive(srv, w, p, cfg, now)
+            if not self.active:
+                return
+            self._taoist_support(srv, w, p, now)
+            if not self.active:
+                return
+            if self._mine_defend(srv, w, p, now):
+                self.set_status(self.status, now)
+                return
+            if now - self.mine_dig_at < MINE_DIG_INTERVAL_MS:
+                return
+            self.mine_dig_at = now
+            self._do_dig(srv, w, p, now)
+        except Exception as e:  # 单 tick 异常不能拖垮整个服务
+            print(f"[afk] {p.name} 挖矿 tick 异常: {type(e).__name__}: {e}")
+            self.manager._log_event(self, p, "error", where="mine_tick",
+                                    type=type(e).__name__, msg=str(e))
+            self.manager.disable(p, "挖矿内部错误，离线修炼已停止")
+            return
+        self.set_status(self.status, now)
+
+    def _do_dig(self, srv, w, p, now: int) -> None:
+        """挥锄：复用手动挖矿 handler ``_pile_stones``，不另造产出规则。"""
+        if p.map is None or p.map.name not in BIQI_MINE_MAPS \
+                or w.map_mine_type(p.map.name) is None:
+            self.set_status("当前图不是比奇矿区，无法挖矿", now, force=True)
+            return
+        if len(p.bag) >= BAG_SIZE:
+            self.set_status("背包已满 · 等待补给处理矿石", now, force=True)
+            return
+        for _ in range(8):
+            d = self.mine_dig_dir & 7
+            dx, dy = direction_delta(d)
+            tx, ty = p.x + dx, p.y + dy
+            self.mine_dig_dir = (d + 1) & 7
+            if not (0 <= tx < p.map.width and 0 <= ty < p.map.height):
+                continue
+            p.dir = d
+            srv._pile_stones(p, dx, dy)
+            self.mine_digs += 1
+            self.set_status(f"挖矿 · 已挥锄 {self.mine_digs} 次", now)
+            return
+
+    def _mine_defend(self, srv, w, p, now: int) -> bool:
+        """只清贴身/挡路怪；远处怪不追，清完立刻回挖矿。"""
+        if p.map is None:
+            return False
+        max_pick = 2 if p.job in (1, 2) else 1
+        blocker, best_d = None, 9
+        for a in w.nearby(p.map, p.x, p.y, 3):
+            if not isinstance(a, Monster) or not a.alive or a.master_id >= 0:
+                continue
+            d = p.distance_to(a)
+            if d <= max_pick or (d <= 3 and a.target_id == p.id):
+                if d < best_d:
+                    blocker, best_d = a, d
+        if blocker is None:
+            return False
+        if now >= self.mine_defend_until:
+            if self.mine_defend_left <= 0:
+                if now - self.mine_defend_until < 30_000:
+                    return False
+                self.mine_defend_left = MINE_DEFEND_MAX
+            self.mine_defend_until = now + MINE_DEFEND_WINDOW_MS
+            self.manager._log_event(self, p, "mine_defend",
+                                    target=blocker.name, targetId=blocker.id,
+                                    dist=best_d, map=p.map.name,
+                                    remaining=self.remaining)
+        if self._action_busy(p, now) or self._step_busy(now):
+            return True
+        if p.job == 1 and self._mage_fire(srv, w, p, blocker, now):
+            self.set_status(f"挖矿 · 清理贴身 {blocker.name}", now, force=True)
+            return True
+        if p.job == 2 and self._taoist_fire(srv, w, p, blocker, now):
+            self.set_status(f"挖矿 · 清理贴身 {blocker.name}", now, force=True)
+            return True
+        if best_d <= 1 and now - self.last_attack_at >= attack_interval_ms(p.level):
+            self.last_attack_at = now
+            srv._attack(p.session, {"type": "attack", "targetId": blocker.id})
+            self.mine_defend_left -= 1
+            if self.mine_defend_left <= 0:
+                self.mine_defend_until = now + 30_000   # 清不动就回去挖，别打到底
+            self.set_status(f"挖矿 · 清理贴身 {blocker.name}", now, force=True)
+            return True
+        return False
+
     def _supply_check_trigger(self, srv, w, p, now: int) -> bool:
         """按节流周期判定是否需要补给。返回 True = 已进入补给或已停机。"""
         if now - self.last_supply_check_at < SUPPLY_CHECK_MS:
@@ -1478,33 +1632,38 @@ class OfflinePilot(AutoPilot):
         if not self._supply_enabled(srv) or now < self.supply_retry_until:
             return False
         why = ""
-        if len(p.bag) >= BAG_SIZE - SUPPLY_BAG_TRIGGER:
-            why = "背包将满"
-        elif p.level >= SUPPLY_POTION_MIN_LEVEL:
-            # 按「散药 + 未拆药包×6」计：只带包不等于没药（缺散药时
-            # _maybe_unbind 会现拆），否则会为拆包反复触发回城。
-            hp, mp = count_potions(w, p)
-            hp_pack, mp_pack = count_packed_potions(w, p)
-            hp, mp = hp + hp_pack, mp + mp_pack
-            # 药水不足提前补（用户 2026-11-27，2026-11-29 触发线改挂
-            # POTION_KEEP）：喝光才进城太晚——回城路上可能就断药了。
-            # 触发线 = 该职业该类药的保留线一半（买货封顶就是保留线，
-            # 若沿用旧的时长估计一半会出现「补满仍低于触发线」的每 10s
-            # 无限进城死循环——法师红 keep 6 < 旧阈值 12 即中招）。
-            # 法/道任一类见底都算（蓝是输出、红是保命）；战士只看红。
-            # 触发线 = min(时长目标, keep) // 2：买货封顶就是 min(est,keep)，
-            # 触发线必须不高于它，否则短会话（est<keep）补满仍触发 → 死循环。
-            hp_keep, mp_keep = player_potion_keep(p)
-            est = self._supply_potion_target()
-            hp_trig = max(2, min(est, hp_keep) // 2)
-            mp_trig = max(2, min(est, mp_keep) // 2)
-            if p.job in (1, 2):
-                if hp == 0 or mp == 0 or hp < hp_trig or (mp_keep and mp < mp_trig):
+        if self.mode == AFK_MODE_MINE:
+            ores, black = self._mine_bag_counts(w, p)
+            if black >= MINE_BLACK_IRON_TRIGGER or ores >= MINE_ORE_TRIGGER:
+                why = "矿石处理"
+        if not why:
+            if len(p.bag) >= BAG_SIZE - SUPPLY_BAG_TRIGGER:
+                why = "背包将满"
+            elif p.level >= SUPPLY_POTION_MIN_LEVEL:
+                # 按「散药 + 未拆药包×6」计：只带包不等于没药（缺散药时
+                # _maybe_unbind 会现拆），否则会为拆包反复触发回城。
+                hp, mp = count_potions(w, p)
+                hp_pack, mp_pack = count_packed_potions(w, p)
+                hp, mp = hp + hp_pack, mp + mp_pack
+                # 药水不足提前补（用户 2026-11-27，2026-11-29 触发线改挂
+                # POTION_KEEP）：喝光才进城太晚——回城路上可能就断药了。
+                # 触发线 = 该职业该类药的保留线一半（买货封顶就是保留线，
+                # 若沿用旧的时长估计一半会出现「补满仍低于触发线」的每 10s
+                # 无限进城死循环——法师红 keep 6 < 旧阈值 12 即中招）。
+                # 法/道任一类见底都算（蓝是输出、红是保命）；战士只看红。
+                # 触发线 = min(时长目标, keep) // 2：买货封顶就是 min(est,keep)，
+                # 触发线必须不高于它，否则短会话（est<keep）补满仍触发 → 死循环。
+                hp_keep, mp_keep = player_potion_keep(p)
+                est = self._supply_potion_target()
+                hp_trig = max(2, min(est, hp_keep) // 2)
+                mp_trig = max(2, min(est, mp_keep) // 2)
+                if p.job in (1, 2):
+                    if hp == 0 or mp == 0 or hp < hp_trig or (mp_keep and mp < mp_trig):
+                        why = "药水不足"
+                elif hp < hp_trig or (p.job == 0 and mp_keep and mp < mp_trig):
+                    # 战士：没学半月/烈火时 mp_keep=0 只看红；学了则蓝也监控
+                    # （用户 2026-12-08：挥刀耗蓝，断蓝就退化普攻）。
                     why = "药水不足"
-            elif hp < hp_trig or (p.job == 0 and mp_keep and mp < mp_trig):
-                # 战士：没学半月/烈火时 mp_keep=0 只看红；学了则蓝也监控
-                # （用户 2026-12-08：挥刀耗蓝，断蓝就退化普攻）。
-                why = "药水不足"
         if not why:
             # 身上的武器/衣服磨到阈值以下也该补给一次（否则只有「背包满/药尽」
             # 才会进城，武器可能一路磨到归零才被人发现）。用更低的 25% 门槛
@@ -2169,7 +2328,9 @@ class OfflinePilot(AutoPilot):
             if mi in self.supply_store_skipped:
                 continue
             t = w.item_templates.get(int(it.get("index", 0)))
-            if is_rare_equip(w, t):
+            # §AFK-MINING：黑铁矿是本服定制的「只存不卖」产物，
+            # 与稀有装备共用同一条仓库链路；仓满/无仓时原样留在背包。
+            if is_black_iron(t) or is_rare_equip(w, t):
                 cands.append((mi, it, t))
         if not cands:
             return False            # 没有稀有货：交回卖货链路
@@ -2312,6 +2473,8 @@ class OfflinePilot(AutoPilot):
             mi = int(it.get("makeIndex", 0))
             if mi in self.supply_unsellable:
                 continue
+            if is_black_iron(t):
+                continue          # §AFK-MINING：黑铁矿只存仓，绝不卖店折金
             if is_rare_equip(w, t):
                 continue          # §296 P2-8：货架买不到的装备只存仓/保留，绝不折金
             if t.stdMode == 40 or is_dig_junk(t) or (
@@ -2340,6 +2503,8 @@ class OfflinePilot(AutoPilot):
                 t = w.item_templates.get(int(it.get("index", 0)))
                 if t is None or t.stdMode in (0, 3, 25, 41, PACK_STD_MODE):
                     continue          # 药品/药包/卷轴/符/命运之书不卖（§295）
+                if is_black_iron(t):
+                    continue          # 黑铁矿只存仓，不为腾格子卖掉
                 if t.stdMode == 4 and not may_sell_book(w, p, t):
                     continue          # 技能书：仅货架书且有富余才卖（2026-12-08）
                 mi = int(it.get("makeIndex", 0))
@@ -3535,28 +3700,34 @@ class OfflineAgentManager:
 
     def request_start(self, p, minutes: int, preset: str,
                       ignore_dc: bool = False) -> tuple[bool, str, dict]:
-        """在线时配置离线修炼计划；下线瞬间生效。"""
+        """在线时配置离线修炼计划；下线瞬间生效。
+
+        ``preset`` 支持本服定制的 ``mine`` / ``mine:<档位>`` 编码，
+        用于选择「挖矿」模式；旧前端传普通档位时行为完全不变。
+        """
         cfg = self.service.config
         info = self.state_info(p)
-        ok, why = self._validate_start(p, info, minutes)
+        mode, key = parse_afk_preset(preset)
+        ok, why = self._validate_start(p, info, minutes, mode)
         if not ok:
             self._log_reject(p, "request_start", why,
                              p.map.name if p.map is not None else "")
             return False, why, info
         minutes = int(minutes)
-        key = normalize_preset(preset)
         clipped = min(minutes, info["balance"], info["dailyRemaining"])
-        p.afk_plan = {"minutes": clipped, "preset": key,
+        p.afk_plan = {"minutes": clipped, "preset": key, "mode": mode,
                       "ignoreDc": bool(ignore_dc)}
         info = self.state_info(p)
         note = ""
         if clipped < minutes:
             note = f"（原计划 {minutes} 分钟，受余额/今日额度限制缩减）"
         dc_note = "，无视保护" if ignore_dc else ""
+        mode_note = "（挖矿模式）" if mode == AFK_MODE_MINE else ""
         return True, (f"已设定离线修炼计划：下线后自动修炼 {clipped} 分钟"
-                      f"（{PRESETS[key]['name']}档{dc_note}）{note}。"), info
+                      f"（{PRESETS[key]['name']}档{dc_note}）{mode_note}{note}。"), info
 
-    def _validate_start(self, p, info: dict, minutes: int) -> tuple[bool, str]:
+    def _validate_start(self, p, info: dict, minutes: int,
+                        mode: str = AFK_MODE_HUNT) -> tuple[bool, str]:
         """在线配置阶段的全部门禁；返回 (ok, 拒绝原因)。
 
         抽成独立方法是为了让 ``request_start`` 只在返回原因处写一次日志，
@@ -3567,6 +3738,8 @@ class OfflineAgentManager:
         if p.map is None or cur_map in cfg.afk_excluded_maps:
             return False, (f"当前地图（{cur_map or '未知'}）禁止离线修炼，"
                            f"请换到允许的地图。")
+        if mode == AFK_MODE_MINE and cur_map not in BIQI_MINE_MAPS:
+            return False, "挖矿模式只能在比奇矿区（D401~D406/D411~D416）开启。"
         if p.level < cfg.afk_min_level:
             return False, (f"等级不足：当前 {p.level} 级，"
                            f"离线修炼需要 {cfg.afk_min_level} 级以上。")
@@ -3593,7 +3766,8 @@ class OfflineAgentManager:
         p.afk_plan = None
         return True, "已取消离线修炼计划。", self.state_info(p)
 
-    def remote_start(self, rec: dict, map_id: str, minutes: int) -> tuple[bool, str]:
+    def remote_start(self, rec: dict, map_id: str, minutes: int,
+                     mode: str = AFK_MODE_HUNT) -> tuple[bool, str]:
         """挂机后台免登录启动（docs/AFK-ADVANCED-PLAN.md §功能1，2026-12-10）。
 
         复用 ``resume_from_db`` 验证过的代理进世界路径：
@@ -3629,6 +3803,8 @@ class OfflineAgentManager:
         gm = world.get_or_load_map(map_id)
         if gm is None:
             return False, f"地图 {map_id} 不存在或无法加载。"
+        if mode == AFK_MODE_MINE and map_id not in BIQI_MINE_MAPS:
+            return False, "挖矿模式只能选择比奇矿区（D401~D406/D411~D416）。"
         ns = NullSession(rec["account_id"], "")
         try:
             # deliver_afk_reports=False：后台只是把角色「搬」进世界，不是登录，
@@ -3646,7 +3822,7 @@ class OfflineAgentManager:
             x, y = hunting_landing(world, gm)
             world.change_map(p, gm.name, x, y)
         p.afk_plan = {"minutes": clipped, "preset": DEFAULT_PRESET,
-                      "ignoreDc": False, "remote": True}
+                      "mode": mode, "ignoreDc": False, "remote": True}
         if self.promote(p):
             title = world.map_titles.get(gm.name, gm.name)
             note = ""
@@ -3662,7 +3838,8 @@ class OfflineAgentManager:
                     note = "角色不在目标区域，先回城准备（清包/修装备/买补给）再开挂。"
                 except Exception as e:
                     print(f"[afk] {name} 启动准备触发失败: {type(e).__name__}: {e}")
-            return True, f"已在「{title}」启动离线修炼 {clipped} 分钟。{note}"
+            mode_note = "（挖矿模式）" if mode == AFK_MODE_MINE else ""
+            return True, f"已在「{title}」启动离线修炼 {clipped} 分钟{mode_note}。{note}"
         # promote 复检拒绝（加载瞬间的竞态）：回原位、落库、退场。
         p.afk_plan = None
         back = world.get_or_load_map(orig[0]) if orig[0] else None
@@ -3682,6 +3859,8 @@ class OfflineAgentManager:
                      or afk["claim_date"] != today())
         plan = getattr(p, "afk_plan", None)
         pilot = self._pilots.get(p.id)
+        mode = (dict(plan or {}).get("mode") or
+                (pilot.mode if pilot is not None else AFK_MODE_HUNT))
         return {
             "balance": balance,
             "claimToday": afk["claim_count"] if afk["claim_date"] == today() else 0,
@@ -3698,6 +3877,7 @@ class OfflineAgentManager:
             "perMapLimit": cfg.afk_per_map_limit,
             "running": len(self._pilots),
             "plan": dict(plan) if plan else None,
+            "mode": mode,
             "active": bool(pilot),
         }
 
@@ -3732,6 +3912,11 @@ class OfflineAgentManager:
                  if q and self._pilot_map(q) == cur_map) >= cfg.afk_per_map_limit:
             reason = (f"当前地图（{cur_map}）名额已满："
                       f"{cfg.afk_per_map_limit} 个上限，换张地图或稍后再试")
+        mode, preset_key = parse_afk_preset(plan.get("preset", DEFAULT_PRESET))
+        # 网页/WS 显式给的 mode 优先；旧计划没有该字段时按 preset 前缀判定。
+        mode = str(plan.get("mode") or mode)
+        if mode == AFK_MODE_MINE and cur_map not in BIQI_MINE_MAPS:
+            reason = "挖矿模式只能在比奇矿区开启（当前图不符合）。"
         minutes = int(plan.get("minutes", 0))
         afk = self.service.db.get_afk(p.character_id)
         used_today = afk["used_minutes"] if afk["used_date"] == today() else 0
@@ -3763,11 +3948,11 @@ class OfflineAgentManager:
                     afk["claim_date"], afk["claim_count"], afk["used_date"],
                     afk["used_minutes"])
         db.start_afk_session(p.character_id, p.map.name, p.x, p.y,
-                             plan.get("preset", DEFAULT_PRESET), minutes)
+                             encode_afk_preset(mode, preset_key), minutes)
         p.session = NullSession(p.account_id, "")
         p.session.player_name = p.name
         p.afk_offline = True
-        pilot = OfflinePilot(self, p.id, preset=plan.get("preset", DEFAULT_PRESET),
+        pilot = OfflinePilot(self, p.id, preset=preset_key, mode=mode,
                              ignore_monster_dc=bool(plan.get("ignoreDc", False)),
                              started_at=now_ms(),
                              exp_start=p.exp, level_start=p.level,
@@ -3779,7 +3964,7 @@ class OfflineAgentManager:
         pilot.log_at = pilot.log_exp = pilot.log_kills = pilot.log_gold = 0
         pilot.target_map = p.map.name if p.map else ""   # §296 猎场=下线时的图
         self._log_event(pilot, p, "session_start",
-                        preset=pilot.preset, plan=minutes,
+                        preset=pilot.preset, mode=pilot.mode, plan=minutes,
                         level=p.level, exp=p.exp, gold=p.gold,
                         hp=p.hp, maxHp=p.max_hp,
                         map=p.map.name if p.map else "", x=p.x, y=p.y,
@@ -4034,7 +4219,8 @@ class OfflineAgentManager:
                 db.settle_afk_session(row["character_id"], "resume_failed")
                 continue
             p.afk_offline = True
-            pilot = OfflinePilot(self, p.id, preset=normalize_preset(row["preset"]),
+            mode, preset_key = parse_afk_preset(row["preset"])
+            pilot = OfflinePilot(self, p.id, preset=preset_key, mode=mode,
                                  started_at=int(row["started_at"]),
                                  exp_start=p.exp, level_start=p.level,
                                  max_exp_start=p.max_exp, gold_start=p.gold,
@@ -4050,7 +4236,8 @@ class OfflineAgentManager:
             db.update_afk_remaining(p.character_id, remaining, pilot.deaths, bonus)
             pilot.log = self._open_log(p)
             self._log_event(pilot, p, "session_start", preset=pilot.preset,
-                            resumed=True, plan=remaining, bonus=bonus,
+                            mode=pilot.mode, resumed=True,
+                            plan=remaining, bonus=bonus,
                             level=p.level, exp=p.exp, gold=p.gold,
                             hp=p.hp, maxHp=p.max_hp,
                             map=p.map.name if p.map else "", x=p.x, y=p.y,
@@ -4122,11 +4309,12 @@ class OfflineAgentManager:
         used_minutes = (afk["used_minutes"] if afk["used_date"] == used_date else 0) + consumed
         db.save_afk(p.character_id, afk["balance"] + remaining,
                     afk["claim_date"], afk["claim_count"], used_date, used_minutes)
+        notice = ("挖矿模式 · " if pilot.mode == AFK_MODE_MINE else "")
+        if pilot.restart_bonus:
+            notice += f"（含重启补偿 {pilot.restart_bonus} 分钟）"
         self._report(p.character_id, pilot.started_at, now_ms(), consumed,
                      exp_gained, pilot.kills, gold_delta, pilot.deaths,
-                     reason,
-                     notice=(f"（含重启补偿 {pilot.restart_bonus} 分钟）"
-                             if pilot.restart_bonus else ""))
+                     reason, notice=notice)
         self.service.persist(p)
         self.service.world.remove_player(p)
         self.service.world.broadcast_around(

@@ -24,7 +24,11 @@ TRADE_TYPES = frozenset({
 })
 # 多人社交扩展：在线列表（本项目新增，原版无窗口）、查看他人装备
 # （原版 Ctrl+右键 → CM_QUERYUSERSTATE=82 → SM_SENDUSERSTATE=751）。
-SOCIAL_EXTRA_TYPES = frozenset({"onlineList", "queryUserState"})
+SOCIAL_EXTRA_TYPES = frozenset({
+    "onlineList", "queryUserState",
+    # GM 大地图看人 / 在线列表传送（游戏内 GM 辅助，服务端校验身份）
+    "gmMapPlayers", "gmTeleportTo",
+})
 SOCIAL_TYPES = GUILD_TYPES | PARTY_TYPES | STORAGE_TYPES | TRADE_TYPES | SOCIAL_EXTRA_TYPES
 
 
@@ -648,6 +652,130 @@ class SocialHandlers:
             })
         players.sort(key=lambda e: (-e["level"], e["name"]))
         p.session.send_json({"type": "onlineList", "players": players})
+
+    # ---- GM 大地图看人 / 在线列表传送 ------------------------------------
+    # 两条入口都只由服务端认 is_gm；前端 self.gm 仅用于按钮显隐，不能绕过校验。
+    # 传送落点由服务端算，再复用既有 @移动 链路（含 gm 审计），不新增跨图规则。
+
+    @staticmethod
+    def _gm_ring_offsets(radius: int) -> list[tuple[int, int]]:
+        """切比雪夫环上的格偏移（距中心恰好 radius 格），顺序稳定可测。"""
+        r = max(0, radius)
+        return [(dx, dy)
+                for dx in range(-r, r + 1)
+                for dy in range(-r, r + 1)
+                if max(abs(dx), abs(dy)) == r]
+
+    def _gm_landing_near(self, game_map, cx: int, cy: int) -> tuple[int, int, int] | None:
+        """目标身边 3~5 格内选可站立、未被占、非闭门格；失败退回邻近格。
+
+        返回 (x, y, 实际切比雪夫距离)。只跳过不可通行/占位格，绝不落到阻挡格；
+        3~5 环全被占时才按 1、2、6 格兜底（由调用方在提示里说明）。
+        """
+        if game_map is None:
+            return None
+        for radius in (3, 4, 5, 1, 2, 6):
+            for dx, dy in self._gm_ring_offsets(radius):
+                x, y = cx + dx, cy + dy
+                if not game_map.inside(x, y) or not game_map.can_walk(x, y):
+                    continue
+                if game_map.is_door(x, y) and not game_map.is_door_open(x, y):
+                    continue
+                if game_map.occupied(x, y):
+                    continue
+                return x, y, radius
+        return None
+
+    def _gm_reject(self, session, p, command: str, target: str = "") -> None:
+        """非 GM 构造请求的统一负例：只记审计 + 系统提示，绝不执行。"""
+        log = getattr(self, "gm_log", None)
+        if log is not None:
+            log.event("gm_denied", name=p.name, charId=p.character_id,
+                      account=getattr(session, "account_name", ""),
+                      command=command, target=target,
+                      map=p.map.name if p.map else "", x=p.x, y=p.y)
+        self.world.send_system(p, "你没有使用该命令的权限。")
+
+    def _gm_map_players(self, session, msg: dict) -> None:
+        """GM 打开大地图时的一次性快照：仅当前图玩家名 + 坐标。"""
+        p = self.find_by_session(session)
+        if p is None:
+            return
+        if not getattr(p, "is_gm", False):
+            self._gm_reject(session, p, "gmMapPlayers")
+            p.session.send_json({"type": "gmMapPlayers", "ok": False,
+                                 "players": [], "reason": "无 GM 权限"})
+            return
+        w = self.world
+        game_map = p.map or w.default_map
+        players = [{"name": other.name, "x": other.x, "y": other.y}
+                   for other in w.players()
+                   if other.id != p.id and other.alive
+                   and other.map is game_map and other.session is not None]
+        players.sort(key=lambda e: e["name"])
+        p.session.send_json({"type": "gmMapPlayers", "ok": True,
+                             "map": game_map.name, "players": players})
+        log = getattr(self, "gm_log", None)
+        if log is not None:
+            log.event("gm_map_players", name=p.name, charId=p.character_id,
+                      account=getattr(session, "account_name", ""),
+                      map=game_map.name, count=len(players))
+
+    def _gm_teleport_to(self, session, msg: dict) -> None:
+        """在线列表「传送」：GM 落到目标身边 3~5 格可站格。
+
+        落点由服务端计算，随后直接调用既有 ``_gm_command('移动 ...')``：
+        同图/跨图能力、SpaceMove 特效、changeMap 快照与 gm 审计全部复用同一链路。
+        """
+        p = self.find_by_session(session)
+        if p is None:
+            return
+        name = _str(msg, "name") or ""
+        if not getattr(p, "is_gm", False):
+            self._gm_reject(session, p, "gmTeleportTo", name)
+            p.session.send_json({"type": "gmTeleportTo", "ok": False,
+                                 "name": name, "reason": "无 GM 权限"})
+            return
+        w = self.world
+        target = w.player(name)
+        if target is None or not target.alive or target.session is None:
+            w.send_system(p, f"玩家 {name} 不在线，无法传送。")
+            p.session.send_json({"type": "gmTeleportTo", "ok": False,
+                                 "name": name, "reason": "目标不在线"})
+            return
+        if target.id == p.id:
+            w.send_system(p, "不能传送到自己身边。")
+            p.session.send_json({"type": "gmTeleportTo", "ok": False,
+                                 "name": name, "reason": "目标是自己"})
+            return
+        game_map = target.map or w.default_map
+        landing = self._gm_landing_near(game_map, target.x, target.y)
+        if landing is None:
+            w.send_system(p, f"{target.name} 周围没有可站立位置，无法传送。")
+            p.session.send_json({"type": "gmTeleportTo", "ok": False,
+                                 "name": name, "reason": "无可站立落点"})
+            return
+        x, y, dist = landing
+        # 复用 @移动：同图 @移动 x y；跨图 @移动 地图名 x y（不新增跨图规则）。
+        self._gm_command(p, f"移动 {game_map.name} {x} {y}", session)
+        moved = (p.map is game_map and p.x == x and p.y == y)
+        if not moved:
+            w.send_system(p, "传送失败，目标位置无法抵达。")
+            p.session.send_json({"type": "gmTeleportTo", "ok": False,
+                                 "name": name, "reason": "传送失败"})
+            return
+        hint = "" if 3 <= dist <= 5 else f"（3~5 格被占，改选 {dist} 格）"
+        w.send_system(p, f"已传送到 {target.name} 附近 ({x},{y})，距离 {dist} 格{hint}。")
+        log = getattr(self, "gm_log", None)
+        if log is not None:
+            log.event("gm_teleport_to", name=p.name, charId=p.character_id,
+                      account=getattr(session, "account_name", ""),
+                      command=f"gmTeleportTo {target.name}", target=target.name,
+                      targetId=target.id, map=game_map.name, x=x, y=y,
+                      distance=dist)
+        p.session.send_json({"type": "gmTeleportTo", "ok": True, "name": name,
+                             "map": game_map.name, "x": x, "y": y,
+                             "distance": dist})
 
     def _query_user_state(self, session, msg: dict) -> None:
         """查看他人装备：原版 Ctrl+右键 → CM_QUERYUSERSTATE(82) → SM_SENDUSERSTATE(751)。
