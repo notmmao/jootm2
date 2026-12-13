@@ -71,9 +71,12 @@ def new_char(db: Database, name="叶奈法", gold=500) -> int:
         "quick_slots": [], "created_at": int(time.time() * 1000)}), acc
 
 
-def make_service(db: Database) -> StockService:
+def make_service(db: Database, log_dir=None) -> StockService:
     stub = type("Svc", (), {})()
     stub.db, stub.world = db, StubWorld()
+    stub.config = type("Cfg", (), {
+        "ops_log_dir": log_dir or (db.path.parent / "ops"),
+        "ops_stock_log_enabled": 1})()
     return StockService(stub)
 
 
@@ -300,6 +303,46 @@ def main():
               sr2["ok"] is True and sr2["results"][0]["name"] == "贵州茅台", str(sr2))
         sr3 = smk.search("sh000001")
         check("Market.search 拒绝指数代码", not sr3["ok"] and "指数" in sr3["error"], str(sr3))
+
+        print("\n[13] 每笔操作 JSONL 审计日志（对账）")
+        adir = tmp / "audit"
+        adb = Database(tmp / "audit.db")
+        ac_id, aacc = new_char(adb, name="审计员", gold=3000)
+        asvc = make_service(adb, log_dir=adir)
+        aacct = fake_account(aacc.id)
+        tick(2026, 12, 11, 17, 0)
+        write_fixture(fixture, "20261211", prices)
+        buy_r = asvc.action(aacct, ac_id, {"action": "buy", "code": "sh601899", "qty": 10})
+        asvc.action(aacct, ac_id, {"action": "deposit", "amount": 500})
+        asvc.action(aacct, ac_id, {"action": "exchange", "amount": 300})
+        asvc.action(aacct, ac_id, {"action": "add_watch", "code": "sh601899"})
+        rej = asvc.action(aacct, ac_id, {"action": "sell", "code": "sh601899", "qty": 999})
+        check("审计场景交易先行成功", buy_r["ok"] and not rej["ok"])
+        asvc.audit.close()
+        import glob
+        afiles = glob.glob(str(adir / "stock" / "*.jsonl"))
+        recs = []
+        for fp in afiles:
+            recs += [json.loads(ln) for ln in Path(fp).read_text(encoding="utf-8").splitlines() if ln]
+        kinds = [r for r in recs if r.get("kind") == "stock_op"]
+        check("每笔操作各记一条（含被拒）", len(kinds) == 5, str(len(kinds)))
+        by = {(r["action"], r["ok"]): r for r in kinds}
+        b = by.get(("buy", True))
+        check("买入条目带前后股币余额", b and b["cash_before"] == 1_000_000
+              and b["cash_after"] == 1_000_000 - int(round(18.20 * 10))
+              and b["price"] == 18.20 and b["qty"] == 10, str(b))
+        d = by.get(("deposit", True))
+        check("转入条目带前后金币与股币", d and d["gold_before"] == 3000
+              and d["gold_after"] == 2500 and d["cash_after"] == b["cash_after"] + 500, str(d))
+        w = by.get(("exchange", True))
+        check("转出条目方向可辨", w and w["gold_before"] == 2500 and w["gold_after"] == 2800, str(w))
+        chk = by.get(("add_watch", True))
+        check("自选操作也留痕", chk is not None and chk["code"] == "sh601899")
+        rj = by.get(("sell", False))
+        check("被拒操作记 ok=false+原因", rj and "T+1" in rj["note"] or (rj and "持仓" in rj["note"]), str(rj))
+        check("条目含角色与交易日", all(x.get("charId") and "tradeDate" in x for x in kinds))
+        check("审计日志按天分文件", afiles and "stock" in afiles[0], str(afiles))
+        adb.close()
     finally:
         if old_dir is None:
             os.environ.pop("JOOTM2_STOCK_DATA_DIR", None)
