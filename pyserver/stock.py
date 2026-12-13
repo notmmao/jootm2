@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import PROJECT_ROOT
+from .ops_log import OpsLog
 
 # 新用户首次进入股票页签时预置的自选标的；不是可交易白名单——
 # 自选之外任意 A 股代码（sh/sz/bj+6 位）加自选后即可买卖。
@@ -349,6 +350,13 @@ class StockService:
         self.service = service
         self.db = service.db
         self.market = Market()
+        # 每笔股票操作（买卖/划转/自选）落一条 JSONL 审计日志，带前后余额，
+        # 与 DB 流水互为印证，方便对账（用户 2026-12-13）。IO 失败静默降级。
+        cfg = getattr(service, "config", None)
+        self.audit = OpsLog(
+            getattr(cfg, "ops_log_dir", PROJECT_ROOT / "data" / "ops-logs"),
+            "stock",
+            enabled=bool(getattr(cfg, "ops_stock_log_enabled", 1)))
 
     # ---- 只读视图 --------------------------------------------------------
     def _char(self, account: Any, cid: int) -> dict | None:
@@ -440,6 +448,43 @@ class StockService:
 
     # ---- 交易 ------------------------------------------------------------
     def action(self, account: Any, cid: int, data: dict[str, Any]) -> dict[str, Any]:
+        """统一入口：执行后无论成败都记一条 ``stock_op`` 审计事件。"""
+        rec = self._char(account, cid)
+        before_cash = before_gold = None
+        if rec is not None:
+            with self.db.conn:
+                acc = self._ensure(rec["id"])       # 首笔也保证有真实「操作前」余额
+            before_cash = int(acc["cash"])
+            before_gold = int(rec["gold"])
+        res = self._action_impl(account, cid, data)
+        self._audit(rec, data, res, before_cash, before_gold)
+        return res
+
+    def _audit(self, rec, data, res, before_cash, before_gold) -> None:
+        try:
+            act = str(data.get("action") or "")
+            after_gold = None
+            if act in ("exchange", "withdraw", "deposit") and rec is not None:
+                g = self.db.conn.execute(
+                    "SELECT gold FROM characters WHERE id=?", (rec["id"],)).fetchone()
+                after_gold = int(g["gold"]) if g else None
+            self.audit.event(
+                "stock_op",
+                charId=rec["id"] if rec else None,
+                charName=rec["name"] if rec else "",
+                action=act,
+                code=str(data.get("code") or "").strip().lower(),
+                qty=data.get("qty"), amount=data.get("amount"),
+                ok=bool(res.get("ok")),
+                tradeDate=res.get("tradeDate") or "",
+                price=res.get("price"),
+                cash_before=before_cash, cash_after=res.get("cash"),
+                gold_before=before_gold, gold_after=after_gold,
+                note=res.get("reason") or res.get("error") or "")
+        except Exception:
+            pass  # 审计失败绝不影响交易回执
+
+    def _action_impl(self, account: Any, cid: int, data: dict[str, Any]) -> dict[str, Any]:
         rec = self._char(account, cid)
         if rec is None:
             return {"ok": False, "error": "角色不存在或不属于该账号。"}

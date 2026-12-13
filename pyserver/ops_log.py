@@ -33,6 +33,7 @@ _FLUSH_MAX_LINES = 64          # 攒够这么多行就刷
 _FLUSH_MAX_INTERVAL = 5.0      # 或距上次刷盘超过这么多秒
 _IMMEDIATE_KINDS = frozenset({
     "gm", "gm_denied", "gm_error",   # GM 操作量小且关键，全部立即落盘
+    "stock_op",                       # 股票每笔资金变动，对账用，立即落盘
 })
 
 

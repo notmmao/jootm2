@@ -74,6 +74,8 @@ DEFAULTS: dict[str, str] = {
     "ops.logDir": "data/ops-logs",
     "ops.gmLogEnabled": "1",
     "ops.dropLogEnabled": "1",
+    # 股票每笔操作（买卖/划转/自选）一条 JSONL，带前后余额，便于对账。
+    "ops.stockLogEnabled": "1",
     # ---- 武器升级流水日志（JSONL，用户 2026-11-30 要求）----
     # 申请/取回掷点/首次命中鉴定三个节点各记一条，路径 <logDir>/<日期>.jsonl；
     # 关掉只需 logEnabled=0。事件立即落盘，IO 异常吞掉不影响升级流程。
@@ -196,6 +198,7 @@ class ServerConfig:
     ops_log_dir: Path = PROJECT_ROOT / "data" / "ops-logs"
     ops_gm_log_enabled: int = 1
     ops_drop_log_enabled: int = 1
+    ops_stock_log_enabled: int = 1     # 股票每笔操作 JSONL（对账，用户 2026-12-13）
 
     upgrade_log_enabled: int = 1
     upgrade_log_dir: Path = PROJECT_ROOT / "data" / "upgrade-logs"
@@ -446,6 +449,7 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         ops_log_dir=_resolve(root, val("ops.logDir", None, None, "data/ops-logs")),
         ops_gm_log_enabled=max(0, as_int("ops.gmLogEnabled", None, None, 1)),
         ops_drop_log_enabled=max(0, as_int("ops.dropLogEnabled", None, None, 1)),
+        ops_stock_log_enabled=max(0, as_int("ops.stockLogEnabled", None, None, 1)),
         upgrade_log_enabled=max(0, as_int("upgrade.logEnabled", None, None, 1)),
         upgrade_log_dir=_resolve(root, val("upgrade.logDir", None, None,
                                            "data/upgrade-logs")),
