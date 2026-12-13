@@ -88,6 +88,23 @@ LOOT_NEAR_DIST = 3
 # 敌对怪逼近到近战位（≤2，与 KITE_TRIGGER_DIST 同口径）时豁免失效——
 # 战斗中转身捡东西会断出手、还会被打背身震荡，此刻一律打怪优先。
 CLOSE_FIGHT_DIST = 2
+
+# ---- 战士 AFK/托管优化（用户 2026-12-13 #16，docs/WARRIOR-AFK-OPT-PLAN-20261213.md）
+# ① 半月弯刀按需开关：身边只有 1 只怪时半月扫不到第二只，每刀仍按原版
+#    ``_wide_hit_mp_gate`` 扣蓝 = 纯浪费（用户「身边 1 怪别开半月」）。
+#    ≤CLOSE_FIGHT_DIST(2) 格敌对活怪 ≥2 只才开，≤1 只就关（toggle 再发一次即关）。
+#    切换冷却 2s：边界 1↔2 只抖动时不反复开关浪费动作节拍（与 POTION_INTERVAL 同族）。
+WIDE_NEIGHBOR_DIST = CLOSE_FIGHT_DIST   # 半月统计半径（复用近战位口径）
+WIDE_TOGGLE_INTERVAL_MS = 2_000
+# ② 怪堆边缘等待：近战不再一股脑往怪堆里钻（用户「靠近后等它们来攻击」），
+#    仅当目标 CROWD_SCAN_DIST(3) 格内敌对活怪 ≥CROWD_TRIGGER_COUNT(4) 只时触发
+#    （「超过 3 只」）。走位到距目标 CROWD_WAIT_DIST(4) 格的最近可站立邻格停下等怪
+#    上门，出手仍按原 dist≤1 逻辑；等待超过 CROWD_WAIT_TIMEOUT_MS 还没有怪逼近到
+#    ≤CLOSE_FIGHT_DIST 格（目标可能是被动怪不主动攻击）→ 回退原直钻逻辑，防死等。
+CROWD_SCAN_DIST = 3
+CROWD_TRIGGER_COUNT = 4
+CROWD_WAIT_DIST = 4
+CROWD_WAIT_TIMEOUT_MS = 10_000
 BUTCH_LOCK_MS = 15_000          # 挖肉尸体锁定（一只动物要挖 3~10 次 × 600ms）
 BUTCH_INTERVAL_MS = 700         # 挖肉动作节奏（服务端校验 600ms，留余量防无效连点）
 UNREACHABLE_MS = 10_000         # 不可达目标黑名单时长（怪会移动，不能永久拉黑）
@@ -1171,6 +1188,13 @@ class AutoPilot:
     last_gold: int = 0
     acted: bool = False            # 本 tick 已做过「主动动作」（治愈术/召唤/盾），跳过攻击
     last_support_at: int = 0       # 上次道士辅助检查时刻
+    # 战士半月按需开关（用户 2026-12-13 #16）：上次 toggle 动作时刻（2s 冷却）
+    last_wide_toggle_at: int = 0
+    # 战士怪堆边缘等待（用户 2026-12-13 #16）：等待中的目标 id / 超时时刻 /
+    # 本次等待期间是否已有怪逼近到 ≤CLOSE_FIGHT_DIST（逼近即撤销超时回退）
+    crowd_wait_target_id: int = 0
+    crowd_wait_until: int = 0
+    crowd_wait_closed: bool = False
     last_summon_at: int = 0        # 上次召唤骷髅时刻（死后重召节流）
     last_clean_at: int = 0         # 上次背包整理（丢低品质肉）时刻
     cleaning_meat: bool = False    # 已进入清肉模式：降到 MEAT_KEEP 份才退出
@@ -1377,13 +1401,48 @@ class AutoPilot:
 
     # ---- 药水捆自动解包（用户 2026-11-29：在线托管要与离线挂机一致）----
     def _warrior_switches(self, srv, w, p, now: int) -> None:
-        """战士自动开半月弯刀（用户 2026-12-08）：学了技能 25 就保持开启。
+        """战士半月弯刀按需开关（用户 2026-12-08 自动开启 → 2026-12-13 #16 改为按需）。
+
         开关本身不扣 MP（原版 ClientSpellXY case 分支，ObjBase.pas:9423-9441），
         每刀挥击扣蓝在近战结算 ``_wide_hit_mp_gate`` 里按原版收取；蓝耗尽时
         挥刀自动降级普通攻击，不需要托管额外喝蓝。动作走既有 ``_cast_magic``
-        handler（本文件头注释：所有动作不绕过既有门禁）。"""
-        if p.job == 0 and 25 in p.skills and not p.wide_hit_on:
-            srv._cast_magic(p.session, {"type": "castMagic", "magicId": 25})
+        handler（本文件头注释：所有动作不绕过既有门禁）。
+
+        #16 口径：≤2 格（``WIDE_NEIGHBOR_DIST``）敌对活怪 **≥2 只才开**，
+        **≤1 只就关**（同一 magicId 再发即 toggle 关闭）——1 对 1 时半月扫不到
+        第二只，常驻开启等于每刀白扣 3 点蓝。切换有 ``WIDE_TOGGLE_INTERVAL_MS``
+        冷却，开关动作占用本 tick（``self.acted``）。
+        """
+        if p.job != 0 or 25 not in p.skills or p.map is None:
+            return
+        # 用户 2026-12-13 #16：半月从「学了就常驻开」改为按需开关。
+        # 敌对活怪口径与 _close_combat 一致（alive、master_id<0，召唤物不算）。
+        close = self.count_close_monsters(w, p, WIDE_NEIGHBOR_DIST)
+        if close >= 2 and not p.wide_hit_on:
+            want = True                      # 身边 ≥2 只：开半月一刀扫多只，值
+        elif close <= 1 and p.wide_hit_on:
+            want = False                     # 只剩 1 只（或没怪）：关掉省蓝
+        else:
+            return
+        if now - self.last_wide_toggle_at < WIDE_TOGGLE_INTERVAL_MS:
+            return                           # 2s 切换冷却：边界抖动不反复开关
+        self.last_wide_toggle_at = now
+        self.acted = True                    # 开关动作占本 tick，避免同拍再出手
+        srv._cast_magic(p.session, {"type": "castMagic", "magicId": 25})
+        self.set_status("半月弯刀 · 开" if want else "半月弯刀 · 关", now)
+
+    @staticmethod
+    def count_close_monsters(w, p, dist: int) -> int:
+        """距玩家 ≤dist 格的敌对活怪数量（用户 2026-12-13 #16）。
+
+        敌对口径同 ``_close_combat``：``Monster``、``alive``、``master_id < 0``
+        （召唤物不算——宝宝贴着主人是常态）。
+        """
+        n = 0
+        for a in w.nearby(p.map, p.x, p.y, dist):
+            if isinstance(a, Monster) and a.alive and a.master_id < 0:
+                n += 1
+        return n
 
     def _maybe_unbind(self, srv, w, p, now: int) -> bool:
         """**同类散药喝空**且该资源确有缺口时，才拆对应类型的药捆（StdMode31 → 6 瓶）。
@@ -2048,8 +2107,70 @@ class AutoPilot:
             elif now - self.last_attack_at < 200:
                 self.set_status(f"打怪中 · {target.name}", now)
         else:
+            # 战士怪堆边缘等待（用户 2026-12-13 #16）：怪太多时不直钻人堆，
+            # 先站到距目标 CROWD_WAIT_DIST 格的边缘，等怪主动锁我上门再打。
+            # 返回 True = 本 tick 已由走位/等待占用，不再执行直钻。
+            if self._crowd_wait_step(srv, w, p, target, now):
+                return
             self._step_to(srv, w, p, target.x, target.y,
                           ("monster", target.id), f"前往 {target.name}", now)
+
+    def _crowd_wait_step(self, srv, w, p, target, now: int) -> bool:
+        """近战怪堆边缘等待（用户 2026-12-13 #16，仅战士 job==0）。
+
+        触发：目标 ``CROWD_SCAN_DIST`` 格内敌对活怪 ≥ ``CROWD_TRIGGER_COUNT`` 只
+        （用户「不要一股脑往怪堆里钻，可以靠近后等它们来攻击」）。
+
+        行为：距目标 > ``CROWD_WAIT_DIST`` 时用既有 ``_step_to`` 逼近到边缘即停
+        （每拍一步，切比雪夫距离单调 -1，不会过冲贴身）；已在边缘就站着等怪上门
+        ——怪 AI 索敌会自然逼近，贴到 ≤1 格后由 ``_fight`` 的原出手分支打。
+
+        防死等：等待 ``CROWD_WAIT_TIMEOUT_MS`` 内没有任何怪逼近到
+        ``CLOSE_FIGHT_DIST``（目标可能是被动怪），就放弃**这个目标**的等待、回退
+        原直钻逻辑，直到目标 id 变化（``crowd_wait_until = 0`` 即「已放弃」标记）。
+
+        返回 True = 本 tick 已被边缘走位/等待占用；False = 不触发 / 已撤销，
+        调用方继续原直钻逻辑。
+        """
+        if p.job != 0 or p.map is None:
+            return False
+        gm = p.map
+        crowd = 0
+        for a in w.nearby(gm, target.x, target.y, CROWD_SCAN_DIST):
+            if isinstance(a, Monster) and a.alive and a.master_id < 0:
+                crowd += 1
+        if crowd < CROWD_TRIGGER_COUNT:
+            # 怪不多（或已被打死几只）：清等待态，回到原直钻行为
+            if self.crowd_wait_target_id:
+                self.crowd_wait_target_id = 0
+                self.crowd_wait_until = 0
+                self.crowd_wait_closed = False
+            return False
+        if self.crowd_wait_target_id != target.id:
+            # 换目标即重置：新的怪堆重新给一次 10s 等待窗口
+            self.crowd_wait_target_id = target.id
+            self.crowd_wait_until = now + CROWD_WAIT_TIMEOUT_MS
+            self.crowd_wait_closed = False
+        if self.crowd_wait_closed:
+            return False                    # 已有怪贴上来：撤销等待，交回原逻辑
+        if self.crowd_wait_until == 0:
+            return False                    # 本目标已超时放弃，直到换怪前都直钻
+        if self.count_close_monsters(w, p, CLOSE_FIGHT_DIST):
+            # 怪已上门（≤2 格）：等待成功，下面正常逼近/出手
+            self.crowd_wait_closed = True
+            return False
+        if now >= self.crowd_wait_until:
+            self.crowd_wait_until = 0       # 0 = 「本目标放弃等待」哨兵
+            self.set_status("怪堆观望超时 · 直接进攻", now)
+            return False
+        dist = p.distance_to(target)
+        if dist > CROWD_WAIT_DIST:
+            # 还没到边缘：用既有寻路逼近（内部含动作锁/受阻换目标）
+            self._step_to(srv, w, p, target.x, target.y,
+                          ("monster", target.id), f"绕到 {target.name} 外围", now)
+            return True
+        self.set_status("怪堆观望 · 等待怪靠近", now)
+        return True
 
     def _nearby_threat(self, w, p, cfg, now: int) -> bool:
         """身边是否有该先打的怪 —— 决定本轮是否冻结主动拾取。
