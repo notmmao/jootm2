@@ -899,6 +899,216 @@ def main() -> int:
             pilotG._supply_fail(srv, w, pG, 99000, "测试·超时")
             check("长途轮失败 → gear_retry_until 长冷却",
                   pilotG.gear_retry_until > 99000, str(pilotG.gear_retry_until))
+
+        # --------- 14. 需求 #17：挂机修理纳入首饰（项链/手镯）+ 触发/跨门口径 ---------
+        print("\n=== 14. 盟重3 进城顺路修首饰（#17：项链/手镯脱下→修理→穿回）===")
+        from pyserver.util import U_ARMRINGL, U_NECKLACE
+
+        class PatchablePilot(OfflinePilot):
+            """非 slots 子类：允许实例级打桩（make_offline 造的是 slots 实例，
+            属性只读，桩只能打在子类实例上——与 test_afk_maintain 的 TestPilot 同理）。"""
+
+        def patchable_pilot(srv_, p_, minutes=60):
+            pl = PatchablePilot(srv_.afk, p_.id, preset="balanced",
+                                started_at=1000, exp_start=p_.exp,
+                                level_start=p_.level, max_exp_start=p_.max_exp,
+                                gold_start=p_.gold, last_exp=p_.exp,
+                                last_bag=len(p_.bag), last_gold=p_.gold,
+                                last_progress_at=1000)
+            pl.remaining = minutes
+            p_.session = NullSession(1, "test")
+            p_.session.player_name = p_.name
+            p_.afk_offline = True
+            srv_.afk._pilots[p_.id] = pl
+            return pl
+
+        neck_t = next((t for t in w.item_templates.values() if t.stdMode == 20), None)
+        br_t = next((t for t in w.item_templates.values() if t.stdMode == 26), None)
+        if wtpl is None:      # §13 的武器模板兜底（本节 14b/14c 需要身上武器）
+            wtpl = next((t for t in w.item_templates.values()
+                         if t.stdMode in (5, 6)), None)
+        check("存在项链(stdMode 20)/手镯(stdMode 26)模板",
+              neck_t is not None and br_t is not None)
+        sN = FakeSession()
+        pN = login(srv, sN, "NeckRepair", job=0)
+        pN.gold = 200000
+        pN.level = 25        # 穿回走 takeOnItem 全量校验，1 级戴不上 needLevel 首饰
+        clear_threats(srv, pN)
+        # 盟重省悦来客栈老板 (305,373)：无严格 @repair 声明、item_types 为空
+        # → _supply_repair_npc 宽松回退后什么都能修（线上取证 2026-12-13）
+        check("pN 放盟重3 悦来客栈旁", place(srv, pN, 307, 373, "3"),
+              f"map={pN.map.name} pos=({pN.x},{pN.y})")
+        pN.bag.clear()
+        pN.equipment[0] = None
+        pN.equipment[U_WEAPON] = None
+        pN.equipment[U_NECKLACE] = {"makeIndex": 970001, "index": neck_t.index,
+                                    "durability": 2000, "durabilityMax": 7000,
+                                    "name": neck_t.name}
+        pN.equipment[U_ARMRINGL] = {"makeIndex": 970002, "index": br_t.index,
+                                    "durability": 1500, "durabilityMax": 8000,
+                                    "name": br_t.name}
+        pilotN = patchable_pilot(srv, pN, minutes=60)
+        pilotN.anchor_map = "D711"       # 人在补给城、锚点在猎场 = 专程进城轮
+        pilotN.supply_state = SUPPLY_SELL
+        evN = []
+        _orig_N = pilotN.manager._log_event
+        pilotN.manager._log_event = lambda pl, pp, kind, **f: (
+            evN.append((kind, f)), _orig_N(pl, pp, kind, **f))[1]
+        tN = 200_000
+        for _ in range(60):
+            tN += 700
+            if not pilotN._supply_maintain_equipped(srv, w, pN, tN):
+                break
+        reps = [f for k, f in evN if k == "repair"]
+        check("项链被扫进维护候选并修成（改前基线：0 事件、dura 2000 不动）",
+              any(f.get("item") == neck_t.name and f.get("ok") is True
+                  and int(f.get("duraAfter", 0)) > int(f.get("duraBefore", 0))
+                  for f in reps),
+              str([(f.get("item"), f.get("ok"), f.get("duraBefore"),
+                    f.get("duraAfter")) for f in reps]))
+        check("手镯同样纳入（悦来客栈宽松商人一次修成两件）",
+              any(f.get("item") == br_t.name and f.get("ok") is True
+                  for f in reps),
+              str([f.get("item") for f in reps]))
+        check("修的是身上件（where=equipped）且商人=悦来客栈老板",
+              all(f.get("where") == "equipped" for f in reps)
+              and all(f.get("npc") == "悦来客栈老板" for f in reps),
+              str([(f.get("where"), f.get("npc")) for f in reps]))
+        check("修完穿回身上、背包无残留",
+              pN.equipment[U_NECKLACE] is not None
+              and pN.equipment[U_ARMRINGL] is not None
+              and not any(int(it.get("makeIndex", 0)) in (970001, 970002)
+                          for it in pN.bag),
+              f"neck={'有' if pN.equipment[U_NECKLACE] else '无'} "
+              f"bag={[it.get('name') for it in pN.bag]}")
+        check("流程状态已复位", pilotN.maint_stage == "" and pilotN.maint_slot == -1)
+
+        # ---- 14b. 触发口径不变：首饰低耐久不单独触发专程进城 ----
+        sT = FakeSession()
+        pT = login(srv, sT, "NeckNoTrip", job=0)
+        pT.gold = 200000
+        clear_threats(srv, pT)
+        check("pT 放盟重3", place(srv, pT, 307, 373, "3"), pT.map.name)
+        pT.equipment[0] = None
+        pT.equipment[U_WEAPON] = None
+        pT.equipment[U_NECKLACE] = {"makeIndex": 970011, "index": neck_t.index,
+                                    "durability": 1000, "durabilityMax": 7000,
+                                    "name": neck_t.name}
+        pilotT = make_offline(srv, pT, minutes=60)
+        check("项链 14%（低于进城线 25%）不触发「装备耐久过低」专程补给",
+              pilotT._gear_needs_supply(w, pT) is False)
+        check("也不触发「腾格子」判定 _equipment_needs_repair",
+              pilotT._equipment_needs_repair(w, pT) is False)
+        check("进城顺路仍会修它（执行口径含首饰）",
+              pilotT._supply_maintain_equipped(srv, w, pT, 300_000) is True
+              or pilotT.maint_stage != ""
+              or pT.equipment[U_NECKLACE] is None,
+              f"stage={pilotT.maint_stage!r} "
+              f"neck_on_body={pT.equipment[U_NECKLACE] is not None}")
+        # 武器 20% 仍触发（旧行为回归）
+        pT.equipment[U_WEAPON] = {"makeIndex": 970012, "index": wtpl.index,
+                                  "durability": 1400, "durabilityMax": 7000,
+                                  "name": wtpl.name}
+        check("武器 20% 仍触发专程补给（旧行为不变）",
+              pilotT._gear_needs_supply(w, pT) is True)
+
+        # ---- 14c. 跨门口径：首饰不跨门远征，武器照常跨 ----
+        sCk = FakeSession()
+        pCk = login(srv, sCk, "NeckNoCross", job=0)
+        pCk.gold = 200000
+        clear_threats(srv, pCk)
+        check("pCk 放盟重3", place(srv, pCk, 307, 373, "3"), pCk.map.name)
+        pCk.equipment[0] = None
+        pCk.equipment[U_WEAPON] = None
+        pCk.equipment[U_NECKLACE] = {"makeIndex": 970021, "index": neck_t.index,
+                                     "durability": 1000, "durabilityMax": 7000,
+                                     "name": neck_t.name}
+        pilotCk = patchable_pilot(srv, pCk)
+        # 强制「本图没有能修它的商人」场景（正常盟重3 不成立，桩造）
+        pilotCk._supply_repair_npc = lambda *a, **k: None
+        pilotCk._map_can_repair = lambda *a, **k: False
+        pilotCk._repair_submap_for = lambda *a, **k: "0154"
+        pilotCk.set_status = lambda *a, **k: None
+        acted = pilotCk._supply_maintain_equipped(srv, w, pCk, 400_000)
+        check("首饰件本图无商人 → 不跨门（state 不进 maint_travel）",
+              acted is False and pilotCk.supply_state != "maint_travel"
+              and not pilotCk.maint_crossed
+              and pCk.equipment[U_NECKLACE] is not None,
+              f"state={pilotCk.supply_state!r} crossed={pilotCk.maint_crossed}")
+        pW2 = login(srv, FakeSession(), "WpnCross", job=0)
+        pW2.gold = 200000
+        clear_threats(srv, pW2)
+        place(srv, pW2, 307, 373, "3")
+        pW2.equipment[0] = None
+        pW2.equipment[U_NECKLACE] = None
+        pW2.equipment[U_WEAPON] = {"makeIndex": 970022, "index": wtpl.index,
+                                   "durability": 1000, "durabilityMax": 7000,
+                                   "name": wtpl.name}
+        pilotW2 = patchable_pilot(srv, pW2)
+        pilotW2._supply_repair_npc = lambda *a, **k: None
+        pilotW2._map_can_repair = lambda *a, **k: False
+        pilotW2._repair_submap_for = lambda *a, **k: "0151"
+        pilotW2.set_status = lambda *a, **k: None
+        acted = pilotW2._supply_maintain_equipped(srv, w, pW2, 400_000)
+        check("武器件本图无商人 → 仍跨门（§296 P2-7 行为不变）",
+              acted is True and pilotW2.supply_state == "maint_travel"
+              and pilotW2.maint_dest == "0151",
+              f"state={pilotW2.supply_state!r} dest={pilotW2.maint_dest!r}")
+
+        # ---- 14d. 就地补给距离口径（#17 第二个缺口：预算 40 格够不到客栈）----
+        from pyserver.afk import SUPPLY_REPAIR_NPC_MAX_DIST
+        sL = FakeSession()
+        pL = login(srv, sL, "NeckLocal", job=0)
+        pL.level = 25
+        pL.gold = 200000
+        clear_threats(srv, pL)
+        # 盟重猎场聚落（屠夫 355,329 / 药店老板 361,335）：距悦来客栈 52 格
+        check("pL 放盟重3 屠夫旁", place(srv, pL, 357, 330, "3"),
+              f"pos=({pL.x},{pL.y})")
+        pL.bag.clear()
+        pL.equipment[0] = None
+        pL.equipment[U_WEAPON] = None
+        pL.equipment[U_ARMRINGL] = {"makeIndex": 970031, "index": br_t.index,
+                                    "durability": 1500, "durabilityMax": 8000,
+                                    "name": br_t.name}
+        pilotL = patchable_pilot(srv, pL)
+        pilotL.anchor_map = "3"           # 就地补给（不打猎场远征）
+        pilotL.supply_state = SUPPLY_SELL
+        inn3 = next((n for n in w.npcs_by_map.get("3", ())
+                     if n.name == "悦来客栈老板"), None)
+        dist_inn = max(abs(pL.x - inn3.x), abs(pL.y - inn3.y))
+        check("就地预算 40 格 < 客栈距离（旧缺口成立）",
+              pilotL._supply_npc_max_dist(pL) == SUPPLY_SELL_MAX_DIST
+              and pilotL._supply_npc_max_dist(pL) < dist_inn,
+              f"预算={pilotL._supply_npc_max_dist(pL)} 距离={dist_inn}")
+        rn = pilotL._supply_repair_npc(srv, w, pL, pL.equipment[U_ARMRINGL], br_t)
+        check("修理商预算 ≥120 格 → 仍找得到悦来客栈老板（手镯）",
+              rn is not None and rn.name == "悦来客栈老板"
+              and SUPPLY_REPAIR_NPC_MAX_DIST >= dist_inn,
+              f"{getattr(rn, 'name', None)} 距离={dist_inn}")
+        evL = []
+        _orig_L = pilotL.manager._log_event
+        pilotL.manager._log_event = lambda pl, pp, kind, **f: (
+            evL.append((kind, f)), _orig_L(pl, pp, kind, **f))[1]
+        tL = 600_000
+        for _ in range(120):
+            tL += 700
+            pL.map_change_at = 0     # 换图短锁走真实时钟，虚拟时钟要手动放行
+            if not pilotL._supply_maintain_equipped(srv, w, pL, tL):
+                break
+        repL = [f for k, f in evL if k == "repair"]
+        check("就地补给轮内手镯真的修上了（dura 1500→↑）",
+              any(f.get("ok") is True and int(f.get("duraAfter", 0)) > 1500
+                  for f in repL),
+              str([(f.get("item"), f.get("ok"), f.get("duraBefore"),
+                    f.get("duraAfter")) for f in repL]))
+        check("修完穿回身上", pL.equipment[U_ARMRINGL] is not None
+              and int(pL.equipment[U_ARMRINGL]["durability"]) > 1500,
+              str(pL.equipment[U_ARMRINGL] and
+                  pL.equipment[U_ARMRINGL]["durability"]))
+        # 卖货口径不受影响（回归旧行为：40 格外没人收就判「太远」）
+        check("卖货距离预算仍 40 格（就地轮未被抬升）",
+              pilotL._supply_npc_max_dist(pL) == SUPPLY_SELL_MAX_DIST)
     finally:
         db.close()
         for suffix in ("", "-wal", "-shm"):

@@ -33,8 +33,9 @@ from .autopilot import (CLEAN_INTERVAL_MS, DEFAULT_PRESET, PRESETS, STUCK_MS,
                         AutoPilot, _find_town_scroll, _template,
                         npc_really_repairs, attack_interval_ms, normalize_preset,
                         route_for)
-from .util import (RED_NAME_PK_POINT, SLOT_NAMES, U_ARMRINGL, U_BUJUK,
-                   U_DRESS, U_WEAPON, direction_delta)
+from .util import (RED_NAME_PK_POINT, SLOT_NAMES, U_ARMRINGL, U_ARMRINGR,
+                   U_BUJUK, U_DRESS, U_HELMET, U_NECKLACE, U_RINGL, U_RINGR,
+                   U_WEAPON, direction_delta)
 from .world import BAG_SIZE, Monster, Player, now_ms
 
 
@@ -440,6 +441,34 @@ SUPPLY_UNBIND_WHEN_LOW = True   # 药水（StdMode 0）少于目标量时拆捆�
 # （ObjBase.pas:24653，身上不在 m_ItemList），所以必须先脱下再修、修完穿回。
 # 只在补给城内做，且同一时刻只处理一个槽（避免半途换槽把装备丢在背包里）。
 SUPPLY_EQUIP_SLOTS = (U_WEAPON, U_DRESS)   # 只维护主力消耗品：武器 + 衣服
+# 需求 #17（用户 2026-12-13 实测「离线挂机在盟重省项链/手镯无法修理」）：
+# 上面那对槽位同时被三处判据复用——「进城后修什么」和「值不值得为修理专程
+# 进城 / 跨门远征」是**两个口径**，旧实现只有一个常量，于是修首饰要么一起
+# 没修（本 bug），要么让耐久耗得慢的首饰也去触发远征（补给占时暴涨）。
+# 现在拆开：
+#   SUPPLY_EQUIP_SLOTS        = 触发口径（武器+衣服，25% 进城线、gear
+#                               长冷却、_equipment_needs_repair 腾格子判定
+#                               继续用它，行为一字不改）；
+#   SUPPLY_MAINT_EQUIP_SLOTS  = 执行口径（进城顺路修哪些身上槽位），与在线
+#                               一键维护 autopilot.MAINT_EQUIP_SLOTS 六个
+#                               部位同序同集合：武器、衣服、头盔、项链、
+#                               戒指左右、手镯左右。修理阈值仍是 50%
+#                               （SUPPLY_REPAIR_DURA_PCT），只是候选面变宽。
+# 跨门远征（_try_cross_repair）额外只对武器/衣服开放（见该函数），首饰只在
+# 本图商人（盟重 3 悦来客栈老板 item_types 为空 → 宽松回退什么都能修）修，
+# 不为一条项链进门打 0154。
+SUPPLY_MAINT_EQUIP_SLOTS = (U_WEAPON, U_DRESS, U_HELMET, U_NECKLACE,
+                            U_RINGL, U_RINGR, U_ARMRINGL, U_ARMRINGR)
+# 找**修理商**的距离下限预算（需求 #17 的第二个缺口，2026-12-13 探针）：
+# 就地补给（锚点图==当前图）时 `_supply_npc_max_dist` 只有 40 格，而盟重省
+# (map 3) 唯一能修首饰的悦来客栈老板在 (305,373) —— 从盟重猎场聚落
+# （屠夫 355,329 / 药店 361,335）过去是 52 格，被判「太远」→ 首饰永远修不上
+# （即使候选槽已纳入首饰也无济于事，`_supply_repair_npc` 直接返回 None，
+# 记一条「本图无商人能修这件」）。卖货/买药维持 40 格旧口径（不为小钱绕远），
+# 但修理是一件补给周期只做几次的动作，走 100 格换回一条项链/手镯的耐久是
+# 划算的；上限取 120 与在线一键维护 `autopilot.MAINT_NPC_MAX_DIST` 对齐，
+# 专程进城轮仍是全图预算（1200）。
+SUPPLY_REPAIR_NPC_MAX_DIST = 120
 # 「装备耐久过低」单独触发补给的门槛（比修理阈值 50% 更低）。
 # 修理阈值决定「进城后修不修」，这里决定「值不值得为一趟修理专门进城」：
 # 只有磨到 25% 才值得跑一趟，否则等背包满/药尽顺路修，避免补给占时上升。
@@ -2747,7 +2776,10 @@ class OfflinePilot(AutoPilot):
                 best, best_d = npc, d
         if best is None:
             return None
-        if best_d > self._supply_npc_max_dist(p):
+        # 需求 #17：找修理商的预算不低于 SUPPLY_REPAIR_NPC_MAX_DIST（见常量
+        # 注释——盟重省唯一能修首饰的悦来客栈离猎场聚落 52 格，旧的 40 格
+        # 就地预算把它判成「太远」，首饰一条也修不上）。卖货/买药距离口径不变。
+        if best_d > max(SUPPLY_REPAIR_NPC_MAX_DIST, self._supply_npc_max_dist(p)):
             return None
         return best
 
@@ -2840,9 +2872,14 @@ class OfflinePilot(AutoPilot):
         if self.maint_stage:
             return self._supply_maint_step(srv, w, p, now)
 
-        # ---- 挑一件需要修的身上装备 ----
+        # ---- 挑一件需要修的身上装备（需求 #17：候选含首饰，触发口径不变）----
+        # 循环用 SUPPLY_MAINT_EQUIP_SLOTS（六部位，与在线一键维护同集合），
+        # 顺序 = 武器→衣服→头盔→项链→戒指→手镯，低耐久件仍是主力先修。
+        # ⚠️ 决定「要不要专程进城 / 跨门」的 _gear_needs_supply /
+        # _equipment_needs_repair / _equipped_dura_low 仍只看
+        # SUPPLY_EQUIP_SLOTS（武器+衣服），首饰不会单独把整趟补给拉成远征。
         cand_slot, cand_it, cand_t = -1, None, None
-        for slot in SUPPLY_EQUIP_SLOTS:
+        for slot in SUPPLY_MAINT_EQUIP_SLOTS:
             if slot >= len(p.equipment):
                 continue
             it = p.equipment[slot]
@@ -2870,7 +2907,14 @@ class OfflinePilot(AutoPilot):
             # §296 P2-7：本图**根本没有**能修它的商人（不是距离预算不够）
             # → 进门去子图修。装备此刻还穿在身上（maint_stage=""），跨门
             # 途中不会裸装。
-            if self._try_cross_repair(srv, w, p, cand_it, cand_t, now):
+            # 需求 #17：跨门远征只对**主力消耗件**（武器/衣服，即触发口径的
+            # SUPPLY_EQUIP_SLOTS）开放。候选面扩到首饰后，一条 30% 耐久的
+            # 项链不值得为它进门跑一趟子图（首饰在本图宽松商人——盟重 3
+            # 悦来客栈老板 item_types 为空，什么都能修——就地就能修好）。
+            # 背包件不受此限：那条链路的「比奇 0 首饰必须进 0105/0141」是
+            # §296 P2-7 实测结论，本图根本没有宽松商人，改判会倒退。
+            if cand_slot in SUPPLY_EQUIP_SLOTS \
+                    and self._try_cross_repair(srv, w, p, cand_it, cand_t, now):
                 return True
             self.supply_repaired.add(mi)
             self._log_repair(srv, w, p, where="equipped", ok=False,
