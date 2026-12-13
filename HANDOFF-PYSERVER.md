@@ -578,3 +578,14 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **#20 离线交易所**：用户拍板四项——货款直接进角色金币、仅角色离线且未跑挂机/托管可操作、上架永久、卖家实收 `floor(price×0.95)` 手续费恒等。PM 补全托管语义/上限 10 格可配/买入直入仓库可超限但超限只取不存/列表显示属性/审计 `exchange_op`。方案 `docs/EXCHANGE-PLAN-20261213.md`，**待派发实现**。
 - **#21 矿石锻造**：仅 afk.html 后台入口，各矿补 `duraMax` 上限，铜20%/铁35%/银50%/金70% 各 +3~5%，黑铁 100% +5%，成功同步补当前耐久、失败只耗矿不伤装，上限 65000，批量原子。方案 `docs/FORGE-PLAN-20261213.md`，**待派发实现**。
 - **状态**：两份方案已落盘、待办清单已登记；均未实现、未派发。
+
+## §316 离线交易所实现（#20，2026-12-13）
+
+- **需求**：背包/仓库物品离线上架定价、成交 5% 手续费、默认 10 格上限、买家直入仓库可超限（超限只取不存）、列表显示属性；四项口径见 §315，方案 `docs/EXCHANGE-PLAN-20261213.md`。
+- **实现**：
+  - 新 `pyserver/exchange.py`（`ExchangeService`）：上架/下架/买入单入口 + 全操作（含被拒）一条 `exchange_op`；`floor(price×0.95)` 走整数 `price*95//100` 保证手续费恒等；防自购、账号 override、仓库满退包/都满拒绝、买入进买家仓库可 >39 格；卖家挂单后重新登录时按 stock 惯例同步在线对象 gold（DB 为事实源）。
+  - `pyserver/db.py` 加 `exchange_listings` + 索引、`dash_accounts.exchange_max_slots`（账号级上限结构预留，空=用默认）；`pyserver/config.py` 三处加 `ops.exchangeLogEnabled` 与 `exchange.maxSlots`（默认 10）；`pyserver/ops_log.py` 把 `exchange_op` 加进 `_IMMEDIATE_KINDS`（日志落 `data/ops-logs/exchange/<日期>.jsonl`）。
+  - `pyserver/service.py` 加 `/api/dash/exchange/list|list-item|delist|buy`，复用 dash token + charId 鉴权；`pyserver/afk_dash.py:storage_put` 与 `pyserver/handlers_social.py:_storage_store` 加仓库超限（>39）拒存、只取不存。
+  - `frontend/afk.html` 加「交易所」页签：汇总（在售 x/10、金币、5%）、浏览市场（筛选/排序/分页/属性列/买入）、我的上架（背包仓库选物定价 + 下架）。
+- **验证**：新 `scripts/test_exchange.py` **57/0**（含 95/5 恒等、上限与 override、原子/防自购/退仓退包、超限只取不存、审计含被拒）；新 `scripts/test_exchange_ui.py`（Playwright）**21/0**，7 张整页截图 `data/shots/exchange/`（gitignored）。回归 `test_pyserver` 152/0、`test_afk_storage_sell` 26/0、`test_afk_supply` 134/0、`test_stock_trade` 68/0 全绿；`py_compile` / 内联 JS `node --check` / `git diff --check` 通过。
+- **状态/遗留**：改动停工作区，未提交未部署。待办清单 #20 三处表格已标「已实现」并指向本节。遗留：① 账号 override 只做结构预留 + 单测，无 VIP/UI；② 物品类型归类按 `gamedata/mud2/DB/StdItems.csv` 实际 stdMode 取值做展示映射，非 Delphi 权威分类；③ 待办清单中 #20 只出现在三张表格（总览/逐条状态/派发状态），派单所说「四处」为口径差异，已全部更新。
