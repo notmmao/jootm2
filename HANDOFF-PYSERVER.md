@@ -538,3 +538,13 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
 - **审计日志（同轮追加，对账）**：`StockService.audit = OpsLog(ops_log_dir, "stock")`，`kind=stock_op` 加入 `ops_log._IMMEDIATE_KINDS` 立即落盘；`action()` 拆为审计包装 + `_action_impl`，每笔买卖/划转/自选（**含被拒** `ok=false`+原因）各记一条 JSONL 到 `data/ops-logs/stock/<日期>.jsonl`，字段带 `charId/charName/action/code/qty/amount/tradeDate/price/cash_before/cash_after/gold_before/gold_after/note` 前后余额对账；首笔前先 `_ensure` 取真实操作前余额；审计写失败静默降级不影响交易。开关 `ops.stockLogEnabled`（config 三处：defaults/字段/解析，默认 1）。
 - **验证**：`test_stock_trade.py` 重写 **68 PASS / 0 FAIL**（本金/补差幂等/全市场买入/自选增删/非法码与指数拒绝/T+1/双向划转日限与跨日重置/日历哨兵盘中收盘/字段解析/失败兜底/搜索解析/**审计日志 5 断言**）；`test_stock_trade_ui.py` 扩至 **21 PASS / 0 FAIL**（真浏览器：百万本金、搜索 601899→加自选→买入紫金矿业、T+1、转出+转入流水、移除自选持仓保留、无 JS 异常），截图 5 张 `data/shots/stock-trade/`；真实网络冒烟 smartbox 命中「中芯国际/紫金矿业」；`py_compile`、`git diff --check`、回归 `test_pyserver` 152/0 通过。
 - **状态/遗留**：已随 683fb9d 提交并部署（2026-12-13 07:32，镜像 683fb9d+latest）。线上已有股票账户重启后自动补差到百万本金；停牌股沿用己价属近似口径（方案 §九）；smartbox 不覆盖北交所名称搜索（6 位码可搜）。
+
+## §311 战士 AFK/托管优化（#16，2026-12-13）
+
+- **需求（用户原话）**：① 身边只有 1 只怪时不要开启半月弯刀；② 不要一股脑往怪堆里钻，靠近后等怪来攻击（仅怪堆超过 3 只触发）。方案 `docs/WARRIOR-AFK-OPT-PLAN-20261213.md`。
+- **实现（`pyserver/autopilot.py` 一处改，在线托管+离线挂机同时生效；OfflinePilot 未覆写 `_warrior_switches`、`_fight` 仅拦漫游后原调父类）**：
+  - 半月按需开关：`_warrior_switches` 重写——`count_close_monsters(w,p,CLOSE_FIGHT_DIST)` ≤2 格敌对活怪 ≥2 只才开、≤1 只主动关（toggle 走既有 castMagic 25）；`WIDE_TOGGLE_INTERVAL_MS=2000` 防边界抖动；新字段 `last_wide_toggle_at`（AutoPilot slots dataclass 注解区）。
+  - 怪堆边缘等待（仅战士 job==0）：目标 `CROWD_SCAN_DIST=3` 格内 ≥`CROWD_TRIGGER_COUNT=4` 只敌对活怪时，`_crowd_wait_step` 用既有 `_step_to` 逼近到距目标 `CROWD_WAIT_DIST=4` 止步等怪上门；怪逼近 ≤2 格（`crowd_wait_closed`）或超 `CROWD_WAIT_TIMEOUT_MS=10000` 无逼近 → 回退原直钻；换目标清态。字段 `crowd_wait_target_id/crowd_wait_until/crowd_wait_closed`。
+  - 与方案字面偏差：等待落点不另选「8 邻格最近可行走格」，改为逼近目标途中在 ≤4 格处自然止步（避免边缘点路径缓存反复失效/误拉黑怪），验收口径不变。
+- **验证**：新 `scripts/test_warrior_afk_opt.py` **47/0**；回归 `test_autopilot` 74/0、`test_autopilot_dc` 32/0、`test_autopilot_hosted_opt` 39/0、`test_autopilot_rescue` 17/0、`test_autopilot_taoist` 28/0、`test_autopilot_unbind` 23/0、`test_afk_offline` 57/0、`test_afk_supply` 113/0、`test_pyserver` 152/0。`test_autopilot_maint` 13 FAIL 与 `test_autopilot_ws` 1 FAIL 为**预存失败**（HEAD 版本重跑 diff 逐条相同；根因 potion_keep 断言停留在 8fefe0a 前的旧值），与本改动无关。实服 WS 实测（8091/8092 临时库）：半月随怪数开/关消息可见、12 怪堆「绕到外围→观望→怪上门才打」轨迹正常。性能：新增扫描战士每 tick ≈0.43ms（560 actor 图）。
+- **状态/遗留**：改动停工作区（autopilot.py + 新测试），未提交、未部署。遗留：`test_autopilot_maint.py` 预存 13 条断言过期待修（独立小任务）；挖矿模式不调 `_warrior_switches`（改前亦然）；前端未区分半月开关来源（托管自动 vs 玩家手点）。
