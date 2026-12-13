@@ -600,3 +600,10 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
   - `frontend/afk.html` 加「锻造」页签：可锻装备（身上/背包/仓库，带耐久条与已锻次数）+ 五档矿库存、逐件选矿、批量勾选、成功/失败回执（含掷点）。
 - **验证**：新 `scripts/test_forge.py` **33/0**（五档边界掷点、公式与封顶、黑铁必成、先仓后包、批量原子与掉装回滚、穿戴件、矿石拒锻、非离线拒绝、审计掷点）；新 `scripts/test_forge_ui.py`（Playwright）**15/0**，4 张整页截图 `data/shots/forge/`（gitignored，固定种子 12345 掷点 41.661987/1.016917/82.520651，黑铁成功、铜成功、铁失败）。回归 `test_pyserver` 152/0、`test_afk_storage_sell` 26/0、`test_afk_supply` 134/0、`test_exchange` 57/0；`py_compile` / 内联 JS `node --check` / `git diff --check` 通过。
 - **状态/遗留**：改动停工作区，未提交未部署；待办清单 #21 三处表格已标「已实现」并指向本节。遗留：① `forge.seed` 是方案外新增的测试复现开关（生产默认 0=系统随机）；② 已锻次数存实例字段 `forgeCount`（grep 全仓仅 forge.py/afk.html/测试消费，无其他模块读取）；③ 方案 §八（托管自动锻造 / 交易所标签 / 硬核失败惩罚）按拍板未做。
+
+## §318 交易所默认原价 / 锻造仅限穿戴件（2026-12-13，用户快速改进）
+
+- **需求**：① 交易所上架默认价格改为物品原价（`StdItems.price`），不再用卖店收购估价；② 锻造仅允许对已穿戴装备操作，未穿戴背包件与仓库件一律拒绝。
+- **实现**：`pyserver/afk_dash.py::_item_view` 加 `stdPrice`（`getattr(t,"price",0)`，与 `sellPrice` 并存）；`frontend/afk.html` 上架下拉显示原价并带 `data-price`，选中物品 / 切换来源自动填 `exchPrice`（无原价时兜底 1 金）。`pyserver/forge.py::state` 只列背包 `slot>=0` 的穿戴件，`_plan` 只接受 `loc=worn` 且 `slot>=0`，旧 `loc=bag`/`storage` 请求一并整单拒绝；矿石仍从仓库 / 背包扣除，前端文案改为「仅限已穿戴」。
+- **验证**：`test_forge` 38/0（新增拒锻断言 5 条）、`test_exchange` 57/0、`test_afk_storage_sell` 26/0；E2E `test_forge_ui` **16/0**（4 张整页截图）与 `test_exchange_ui` **23/0**（7 张整页截图）重跑通过，截图在 `data/shots/forge/`、`data/shots/exchange/`（gitignored）；`py_compile` / `git diff --check` 通过。
+- **状态/遗留**：改动停工作区，待主代理提交并部署。个别无原价物品兜底 1 金；锻造既有 `forgeCount` 字段与五档成功率 / 增量不变。
