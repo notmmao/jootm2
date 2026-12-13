@@ -2860,8 +2860,12 @@ export class PlayScene extends Scene {
                     }
                     // 中毒掉血飘字（stats.poisonDamage = 本跳红毒真实扣血）：
                     // 紫色贴合毒雾主题，与挨打的红字、回血的绿字区分。
+                    // 用户 2026-12-13 #19：自己中的毒 = 怪物（或道士）造成的持续
+                    // 伤害，按「怪→我伤害红色」口径改 #ff5050；他人/怪物实体
+                    // 的毒跳（托管代理 stats 广播路径）保持紫色不变。
                     if (msg.poisonDamage > 0) {
-                        this._spawnDamageNumber(e.x, e.y, msg.poisonDamage, null, '#b45ce0');
+                        this._spawnDamageNumber(e.x, e.y, msg.poisonDamage, null,
+                            e === this.self ? '#ff5050' : '#b45ce0');
                     }
                 }
                 // 状态窗口打开时同步刷新当前页（属性页 AC/MAC 随 buff 变化、技能页快捷键变更）
@@ -4226,7 +4230,19 @@ export class PlayScene extends Scene {
         if (!cur._corpse && cur.alive !== false) {
             cur._action = 'struck'; cur._actionAt = Date.now();
         }
-        this._spawnDamageNumber(cur.x, cur.y, msg.damage, msg.magicId);
+        // 用户 2026-12-13 #19：怪物对**玩家**造成的伤害飘字红色（取 MISS 同款
+        // #ff5050，保持颜色体系一致）。判定 = 攻击者实体 type==='monster' 且
+        // 被击者是自己；攻击者实体已从 entities 消失时不改色（服务端 attack
+        // 消息不带攻击者类型字段，无从判定，保持原物理白/魔法蓝）。
+        // 覆盖全部「怪打人」结算路径：近战 _apply_hit_to_player、远程 flyAxe
+        // 落地 _send_hits、闪电/溅射/地刺 _send_hits|_resolve_boss_magic ——
+        // 它们最终都广播 type:'attack' 消息走这里。玩家打怪、PK（别人打我、
+        // 我打别人）、宝宝打怪全部条件不成立，颜色不变。
+        const attacker = this.entities.get(msg.attackerId);
+        const monsterHitSelf = !!attacker && attacker.type === 'monster'
+            && !!this.self && cur.id === this.self.id;
+        this._spawnDamageNumber(cur.x, cur.y, msg.damage, msg.magicId,
+                                monsterHitSelf ? '#ff5050' : undefined);
         // 魔法命中特效统一只由 magicFire 一路创建：带弹道的技能（vfx.fly：
         // 火球/大火球/灵魂火符系）由弹道落地爆炸（_tickFx fly 分支）；非 fly
         // 定点技能（雷电/爆裂/冰咆哮/圣言等）由 magicFire 直达分支在目标点
