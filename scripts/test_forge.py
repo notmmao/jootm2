@@ -87,7 +87,7 @@ def new_char(db, name="锻造号", bag=None, storage=None):
     return SimpleNamespace(id=acc.id), cid
 
 
-def item(mi, index=101, slot=-1, dura=50, dura_max=1000, **extra):
+def item(mi, index=101, slot=1, dura=50, dura_max=1000, **extra):
     d = {"makeIndex": mi, "index": index, "slot": slot,
          "durability": dura, "durabilityMax": dura_max}
     d.update(extra)
@@ -139,7 +139,7 @@ def main():
                                           ORE_IDX[tier])])
             svc = make_service(db, log_dir, roll=(rate - 0.1) / 100)
             r = svc.forge.do(acc, cid, {"items": [
-                {"loc": "bag", "makeIndex": 1, "ore": tier}]})
+                {"loc": "worn", "makeIndex": 1, "ore": tier}]})
             expect = round(1000 * (1 + gains[tier] / 100))
             check(f"{tier} 掷点 {rate-0.1}% 成功 +{gains[tier]}%",
                   bool(r["ok"] and r["succeeded"] == 1 and
@@ -152,7 +152,7 @@ def main():
                                            item(20, ORE_IDX[tier])])
                 svc2 = make_service(db, log_dir, roll=(rate + 0.1) / 100)
                 r2 = svc2.forge.do(acc2, cid2, {"items": [
-                    {"loc": "bag", "makeIndex": 1, "ore": tier}]})
+                    {"loc": "worn", "makeIndex": 1, "ore": tier}]})
                 bag2, _ = char_items(db, cid2)
                 check(f"{tier} 掷点 {rate+0.1}% 失败：只耗矿不伤装",
                       bool(r2["ok"] and r2["succeeded"] == 0 and
@@ -165,7 +165,7 @@ def main():
             item(1, 101, dura_max=1000), item(2, 904)])
         svc = make_service(db, log_dir, roll=0.99999)
         r = svc.forge.do(acc, cid, {"items": [
-            {"loc": "bag", "makeIndex": 1, "ore": "黑铁矿石"}]})
+            {"loc": "worn", "makeIndex": 1, "ore": "黑铁矿石"}]})
         check("黑铁中文名档位识别 + 必成 +5%",
               bool(r["ok"] and r["results"][0]["success"] and
                    r["results"][0]["duraMaxAfter"] == 1050),
@@ -174,7 +174,7 @@ def main():
             item(1, 101, dura_max=1000), item(2, 904)])
         svc = make_service(db, log_dir, roll=1.0)
         r = svc.forge.do(acc, cid, {"items": [
-            {"loc": "bag", "makeIndex": 1, "ore": "blackiron"}]})
+            {"loc": "worn", "makeIndex": 1, "ore": "blackiron"}]})
         check("掷点注入 100% 时黑铁仍必成",
               bool(r["ok"] and r["results"][0]["success"]),
               str(r.get("results"))[:130])
@@ -212,8 +212,8 @@ def main():
         svc = make_service(db, log_dir, roll=0.0)
         before = char_items(db, cid)
         r = svc.forge.do(acc, cid, {"items": [
-            {"loc": "bag", "makeIndex": 1, "ore": "copper"},
-            {"loc": "bag", "makeIndex": 2, "ore": "gold"}]})
+            {"loc": "worn", "makeIndex": 1, "ore": "copper"},
+            {"loc": "worn", "makeIndex": 2, "ore": "gold"}]})
         check("第二件矿石不足 → 整单拒绝", not r["ok"] and "金矿 不足" in r["error"],
               r.get("error", ""))
         check("整单拒绝后装备/矿石一件未动", char_items(db, cid) == before)
@@ -223,7 +223,7 @@ def main():
         svc = make_service(db, log_dir, roll=0.0)
         before = char_items(db, cid)
         r = svc.forge.do(acc, cid, {"items": [
-            {"loc": "bag", "makeIndex": 1, "ore": "blackiron"}]})
+            {"loc": "worn", "makeIndex": 1, "ore": "blackiron"}]})
         check("65000 封顶件拒锻且不吞料",
               not r["ok"] and "上限" in r["error"] and char_items(db, cid) == before,
               r.get("error", ""))
@@ -231,15 +231,15 @@ def main():
         acc, cid = new_char(db, "矿石不可锻", bag=[item(1, 900), item(2, 904)])
         svc = make_service(db, log_dir, roll=0.0)
         r = svc.forge.do(acc, cid, {"items": [
-            {"loc": "bag", "makeIndex": 1, "ore": "blackiron"}]})
+            {"loc": "worn", "makeIndex": 1, "ore": "blackiron"}]})
         check("矿石本身不可锻", not r["ok"] and "不是可锻装备" in r["error"],
               r.get("error", ""))
 
         acc, cid = new_char(db, "重复勾选", bag=[item(1, 101), item(2, 904)])
         svc = make_service(db, log_dir, roll=0.0)
         r = svc.forge.do(acc, cid, {"items": [
-            {"loc": "bag", "makeIndex": 1, "ore": "blackiron"},
-            {"loc": "bag", "makeIndex": 1, "ore": "blackiron"}]})
+            {"loc": "worn", "makeIndex": 1, "ore": "blackiron"},
+            {"loc": "worn", "makeIndex": 1, "ore": "blackiron"}]})
         check("重复勾选整单拒绝", not r["ok"] and "重复" in r["error"],
               r.get("error", ""))
 
@@ -277,13 +277,38 @@ def main():
         svc.forge.db = SimpleNamespace(conn=proxy, path=real_conn.path if hasattr(
             real_conn, "path") else tmp / "test.db", list_characters=db.list_characters)
         r = svc.forge.do(acc, cid, {"items": [
-            {"loc": "bag", "makeIndex": 1, "ore": "blackiron"}]})
+            {"loc": "worn", "makeIndex": 1, "ore": "blackiron"}]})
         bag_after, _ = char_items(db, cid)
         check("装备消失 → 整单回滚且黑铁未扣",
               not r["ok"] and "回滚" in r["error"] and
               len(bag_after) == 2 and bag_after[0]["durabilityMax"] == 1000,
               r.get("error", ""))
         svc.forge.db = db
+
+        print("\n[补充] 仅穿戴件可锻：未穿戴背包件 / 仓库件 / 旧 loc=bag 一律拒绝")
+        acc, cid = new_char(db, "非穿戴拒绝", bag=[
+            item(1, 101, slot=-1, dura_max=1000),
+            item(2, 101, slot=1, dura_max=1000), item(3, 904)],
+            storage=[item(4, 101, slot=-1, dura_max=1000)])
+        svc = make_service(db, log_dir, roll=0.0)
+        st = svc.forge.state(acc, cid)
+        check("state 只列出已穿戴件（仓库/未穿戴背包件不出现）",
+              [e["makeIndex"] for e in st["equips"]] == [2],
+              str(st.get("equips")))
+        before = char_items(db, cid)
+        r = svc.forge.do(acc, cid, {"items": [
+            {"loc": "bag", "makeIndex": 2, "ore": "blackiron"}]})
+        check("旧 loc=bag 请求被拒绝", not r["ok"] and "只能锻造已穿戴" in r["error"],
+              r.get("error", ""))
+        r = svc.forge.do(acc, cid, {"items": [
+            {"loc": "worn", "makeIndex": 1, "ore": "blackiron"}]})
+        check("未穿戴背包件（slot=-1）拒绝", not r["ok"] and "卸下" in r["error"],
+              r.get("error", ""))
+        r = svc.forge.do(acc, cid, {"items": [
+            {"loc": "worn", "makeIndex": 4, "ore": "blackiron"}]})
+        check("仓库件拒绝（即使 slot>=0）", not r["ok"] and "卸下" in r["error"],
+              r.get("error", ""))
+        check("拒绝后材料与装备一件未动", char_items(db, cid) == before)
 
         print("\n[7] 非离线 / 功能关闭拒绝")
         world = StubWorld()
@@ -292,13 +317,13 @@ def main():
         svc = make_service(db, log_dir, roll=0.0, world=world)
         before = char_items(db, cid)
         r = svc.forge.do(acc, cid, {"items": [
-            {"loc": "bag", "makeIndex": 1, "ore": "blackiron"}]})
+            {"loc": "worn", "makeIndex": 1, "ore": "blackiron"}]})
         check("在线 / 托管占用拒绝锻造，材料未动",
               not r["ok"] and "在线" in r["error"] and char_items(db, cid) == before,
               r.get("error", ""))
         svc = make_service(db, log_dir, roll=0.0, forge_enabled=0)
         r = svc.forge.do(acc, cid, {"items": [
-            {"loc": "bag", "makeIndex": 1, "ore": "blackiron"}]})
+            {"loc": "worn", "makeIndex": 1, "ore": "blackiron"}]})
         check("forge.enabled=0 拒绝", not r["ok"] and "未开启" in r["error"],
               r.get("error", ""))
 

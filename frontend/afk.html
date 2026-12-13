@@ -358,7 +358,7 @@
                 <div class="row">
                     <div><label>来源</label><select id="exchSrc"><option value="bag">背包</option><option value="storage">仓库</option></select></div>
                     <div style="flex:1"><label>物品</label><select id="exchItem"></select></div>
-                    <div><label>定价（金币，正整数）</label><input id="exchPrice" type="number" min="1" step="1" value="100"></div>
+                    <div><label>定价（金币，正整数，默认原价）</label><input id="exchPrice" type="number" min="1" step="1" value="100"></div>
                     <div style="flex:0 0 auto;align-self:flex-end"><button id="exchListBtn" class="gold">上架</button></div>
                 </div>
                 <div class="sub" style="margin-top:8px" id="exchMine">暂无在售物品。</div>
@@ -369,12 +369,12 @@
         <div id="forgeView" class="hidden">
             <div class="card">
                 <h2>锻造 · 恢复装备最大耐久</h2>
-                <div class="sub">仅角色完全离线（未在线、未在离线修炼 / 托管）时可操作；成功后同步补当前耐久，失败只耗矿石、装备不受损；最大耐久硬封顶见汇总。</div>
+                <div class="sub">仅角色完全离线（未在线、未在离线修炼 / 托管）时可操作；<b>仅已穿戴装备可锻</b>（矿石从背包 / 仓库扣除）；成功后同步补当前耐久，失败只耗矿石、装备不受损；最大耐久硬封顶见汇总。</div>
                 <div class="msg" id="forgeMsg"></div>
                 <div class="grid" id="forgeSummary"></div>
             </div>
             <div class="card">
-                <h2>可锻装备 · 身上 / 背包 / 仓库</h2>
+                <h2>可锻装备 · 仅限已穿戴</h2>
                 <div id="forgeWrap">
                     <table><thead><tr><th style="width:28px"></th><th>物品</th><th>位置</th><th>耐久</th><th>已锻</th><th style="width:130px">投入矿石</th><th>成功率 / 增量</th></tr></thead>
                         <tbody id="forgeEquips"></tbody></table>
@@ -980,12 +980,20 @@ function exchSummary(d) {
             (d.storageOverLimit ? ' · 超限（只取不存）' : '')],
     ]);
 }
+function exchDefaultPrice() {
+    const src = $('exchSrc').value, mi = Number($('exchItem').value || 0);
+    const rows = (EXCH_INV && EXCH_INV[src]) || [];
+    const it = rows.find(x => Number(x.makeIndex) === mi);
+    // 默认价取物品原价（StdItems.price），不是卖给 NPC 的收购价；无原价时至少 1 金。
+    $('exchPrice').value = Math.max(1, Number(it && it.stdPrice) || 1);
+}
 function exchItemOptions() {
     const src = $('exchSrc').value;
     const rows = (EXCH_INV && EXCH_INV[src]) || [];
     $('exchItem').innerHTML = rows.length
-        ? rows.map(it => `<option value="${it.makeIndex}">${esc(it.name)} · ${it.dura}/${it.duraMax}</option>`).join('')
+        ? rows.map(it => `<option value="${it.makeIndex}" data-price="${Number(it.stdPrice) || 0}">${esc(it.name)} · ${it.dura}/${it.duraMax} · 原价 ${fmtNum(it.stdPrice || 0)}</option>`).join('')
         : '<option value="">（该来源暂无可上架物品）</option>';
+    exchDefaultPrice();
 }
 function exchRender(d) {
     EXCH_DATA = d;
@@ -1058,6 +1066,7 @@ $('exchQ').addEventListener('keydown', e => { if (e.key === 'Enter') exchangeRef
 $('exchSort').onchange = () => { EXCH_PAGE = 1; exchangeRefresh(); };
 $('exchType').onchange = () => { EXCH_PAGE = 1; exchangeRefresh(); };
 $('exchSrc').onchange = exchItemOptions;
+$('exchItem').onchange = exchDefaultPrice;
 $('exchListBtn').onclick = async () => {
     const mi = Number($('exchItem').value || 0);
     const price = Number($('exchPrice').value || 0);

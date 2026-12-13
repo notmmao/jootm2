@@ -160,6 +160,7 @@ class AfkDash:
             "dura": int(it.get("durability", 0) or 0),
             "duraMax": int(it.get("durabilityMax", 0) or 0),
             "sellPrice": self._best_sell_price(w, t, it),
+            "stdPrice": int(getattr(t, "price", 0) or 0),
             "protected": bool(is_rare_equip(w, t)),
         }
 

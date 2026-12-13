@@ -207,6 +207,16 @@ def main():
             }""")
 
             print("\n[2] 背包件上架（含极品属性）")
+            dflt = page.evaluate("""() => ({
+                p: Number(document.querySelector('#exchPrice').value),
+                d: Number(document.querySelector('#exchItem option:checked')?.dataset.price || 0)
+            })""")
+            check("上架默认价取物品原价（非卖店价）",
+                  dflt["p"] == max(1, dflt["d"]) and dflt["d"] > 0,
+                  str(dflt))
+            check("物品下拉标注原价",
+                  "原价" in page.locator("#exchItem").inner_text(),
+                  page.locator("#exchItem").inner_text()[:100])
             page.fill("#exchPrice", "100")
             page.click("#exchListBtn")
             page.wait_for_function(

@@ -2,9 +2,9 @@
 """矿石锻造 UI 浏览器级验证（需求 #21，Playwright，D:/Python39/python.exe）。
 
 真起服务端 + 真浏览器打开 afk.html：
-1. 离线角色仓库放铜 / 黑铁 / 铁，背包放低上限武器、穿戴件、仓库放第三件；
-2. 背包件用黑铁锻（必成）→ 穿戴件用铜锻（固定种子掷点成功）→ 仓库件用铁锻
-   （固定种子掷点失败）；断言 DB 耐久与矿石消耗；
+1. 离线角色仓库放铜 / 黑铁 / 铁，背包放三件已穿戴装备；
+2. 穿戴件 1 用黑铁锻（必成）→ 穿戴件 2 用铜锻（固定种子掷点成功）→ 穿戴件 3 用铁锻
+   （固定种子掷点失败）；断言仅穿戴件可锻、DB 耐久与矿石消耗；
 3. 关键阶段 page.screenshot(full_page=True) 存整页截图到 data/shots/forge/。
 
     D:/Python39/python.exe scripts/test_forge_ui.py
@@ -149,10 +149,10 @@ def main():
         print(f"[seed] weapon={weapon_idx} brace={brace_idx} "
               f"ores={copper_idx}/{iron_idx}/{black_idx}")
 
-        bag = [item(1, weapon_idx, -1, 100, 500),
-               item(2, brace_idx, 2, 200, 800)]   # 2 号是穿戴件
-        storage = [item(3, weapon_idx, -1, 80, 600),
-                   item(10, black_idx), item(11, black_idx),
+        bag = [item(1, weapon_idx, 1, 100, 500),
+               item(2, brace_idx, 2, 200, 800),
+               item(3, weapon_idx, 3, 80, 600)]   # 三件均为穿戴件
+        storage = [item(10, black_idx), item(11, black_idx),
                    item(20, copper_idx), item(21, copper_idx), item(22, copper_idx),
                    item(30, iron_idx), item(31, iron_idx)]
         with conn:
@@ -191,6 +191,9 @@ def main():
                   "黑铁矿石 ×2" in ore_opts and "铜矿 ×3" in ore_opts and
                   "铁矿 ×2" in ore_opts, ore_opts[:120].replace("\n", " "))
             check("穿戴件带标记", "穿戴" in page.inner_text("#forgeEquips"))
+            check("可锻装备只有已穿戴的 3 件",
+                  page.evaluate(
+                      "() => document.querySelectorAll('#forgeEquips .forge-pick').length") == 3)
             shot(page, "initial")
 
             page.evaluate("""() => {
@@ -229,8 +232,8 @@ def main():
                 shot(page, stage)
                 return result
 
-            print("\n[2] 背包低上限武器 · 黑铁必成")
-            r1 = do_forge("bag:1", "blackiron", expected_rolls[0], "blackiron_success")
+            print("\n[2] 穿戴武器 1 · 黑铁必成")
+            r1 = do_forge("worn:1", "blackiron", expected_rolls[0], "blackiron_success")
             check("黑铁成功：500→525，当前耐久 100→125",
                   bool(r1["results"][0]["success"] and
                        r1["results"][0]["duraMaxAfter"] == 525 and
@@ -245,8 +248,8 @@ def main():
                        r2["results"][0]["duraAfter"] == 224),
                   str(r2["results"][0])[:150])
 
-            print("\n[4] 仓库件 · 铁矿赌概率（固定种子命中失败）")
-            r3 = do_forge("storage:3", "iron", expected_rolls[2], "iron_fail")
+            print("\n[4] 穿戴武器 3 · 铁矿赌概率（固定种子命中失败）")
+            r3 = do_forge("worn:3", "iron", expected_rolls[2], "iron_fail")
             check(f"铁矿掷点 {expected_rolls[2]}% ≥ 35% → 失败不伤装",
                   bool(not r3["results"][0]["success"] and
                        r3["results"][0]["duraMaxAfter"] == 600 and
@@ -258,10 +261,11 @@ def main():
                                (cid,)).fetchone()
             bag_db = json.loads(row["items"])
             store_db = json.loads(row["storage"])
-            check("背包武器 / 穿戴件 DB 字段已更新，穿戴件未卸下",
-                  bag_db[0]["durabilityMax"] == 525 and
-                  bag_db[1]["durabilityMax"] == 824 and bag_db[1]["slot"] == 2)
-            check("仓库件失败未改耐久", store_db[0]["durabilityMax"] == 600)
+            check("三件穿戴装备 DB 字段已更新且未卸下",
+                  bag_db[0]["durabilityMax"] == 525 and bag_db[0]["slot"] == 1 and
+                  bag_db[1]["durabilityMax"] == 824 and bag_db[1]["slot"] == 2 and
+                  bag_db[2]["durabilityMax"] == 600 and bag_db[2]["slot"] == 3)
+            check("失败件耐久未受损", bag_db[2]["durability"] == 80)
             left = {}
             for it in store_db:
                 tpl_row = conn.execute(

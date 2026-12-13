@@ -45,8 +45,7 @@ DEFAULT_GAINS: dict[str, int] = {
 DEFAULT_CAP = 65000
 NAME_TO_TIER = {name: tier for tier, name in ORE_NAMES.items()}
 
-# 方案 §四列出的三个来源；worn 是 items 里 slot>=0 的穿戴件。
-_LOCS = ("bag", "worn", "storage")
+# 请求侧只接受 worn（背包 slot>=0 的穿戴件）；矿石仍从 bag/storage 扣除。
 
 
 class ForgeConflict(Exception):
@@ -155,11 +154,12 @@ class ForgeService:
                 if tier is not None:
                     ores[tier] += 1
                     continue
+                # 仅背包中已穿戴（slot>=0）的装备可锻；仓库件与未穿戴背包件不列出。
+                if loc != "bag" or int(item.get("slot", -1) or -1) < 0:
+                    continue
                 t = self._tpl(item.get("index"))
                 if t is not None and int(getattr(t, "stdMode", 0) or 0) in EQUIP_STD_MODES:
-                    equips.append(self._equip_view(
-                        "worn" if loc == "bag" and
-                        int(item.get("slot", -1) or -1) >= 0 else loc, item))
+                    equips.append(self._equip_view("worn", item))
         offline = self._offline(rec)
         return {
             "ok": True, "charId": rec["id"], "charName": rec["name"],
@@ -297,9 +297,9 @@ class ForgeService:
         for req in req_items:
             if not isinstance(req, dict):
                 return [], "锻造请求格式错误。"
-            loc = str(req.get("loc") or "bag").strip()
-            if loc not in _LOCS:
-                return [], f"未知的物品位置：{loc}"
+            loc = str(req.get("loc") or "worn").strip()
+            if loc != "worn":
+                return [], "只能锻造已穿戴的装备（背包/仓库中的未穿戴装备不可锻）。"
             try:
                 mi = int(req.get("makeIndex", 0))
             except (TypeError, ValueError):
@@ -310,13 +310,12 @@ class ForgeService:
             tier = parse_tier(req.get("ore"))
             if tier is None:
                 return [], "未识别的矿石档位。"
-            src = "bag" if loc in ("bag", "worn") else "storage"
+            src = "bag"
             pos = next((i for i, it in enumerate(lists[src])
                         if int(it.get("makeIndex", 0)) == mi and
-                        (loc != "worn" or int(it.get("slot", -1) or -1) >= 0) and
-                        (loc != "bag" or int(it.get("slot", -1) or -1) < 0)), None)
+                        int(it.get("slot", -1) or -1) >= 0), None)
             if pos is None:
-                return [], "装备已不存在或不在指定位置。"
+                return [], "装备已不存在或已卸下（仅可锻造穿戴中的装备）。"
             it = lists[src][pos]
             t = self._tpl(it.get("index"))
             if t is None or int(getattr(t, "stdMode", 0) or 0) not in EQUIP_STD_MODES:
