@@ -548,3 +548,33 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
   - 与方案字面偏差：等待落点不另选「8 邻格最近可行走格」，改为逼近目标途中在 ≤4 格处自然止步（避免边缘点路径缓存反复失效/误拉黑怪），验收口径不变。
 - **验证**：新 `scripts/test_warrior_afk_opt.py` **47/0**；回归 `test_autopilot` 74/0、`test_autopilot_dc` 32/0、`test_autopilot_hosted_opt` 39/0、`test_autopilot_rescue` 17/0、`test_autopilot_taoist` 28/0、`test_autopilot_unbind` 23/0、`test_afk_offline` 57/0、`test_afk_supply` 113/0、`test_pyserver` 152/0。`test_autopilot_maint` 13 FAIL 与 `test_autopilot_ws` 1 FAIL 为**预存失败**（HEAD 版本重跑 diff 逐条相同；根因 potion_keep 断言停留在 8fefe0a 前的旧值），与本改动无关。实服 WS 实测（8091/8092 临时库）：半月随怪数开/关消息可见、12 怪堆「绕到外围→观望→怪上门才打」轨迹正常。性能：新增扫描战士每 tick ≈0.43ms（560 actor 图）。
 - **状态/遗留**：改动停工作区（autopilot.py + 新测试），未提交、未部署。遗留：`test_autopilot_maint.py` 预存 13 条断言过期待修（独立小任务）；挖矿模式不调 `_warrior_switches`（改前亦然）；前端未区分半月开关来源（托管自动 vs 玩家手点）。
+
+## §312 盟重首饰修理修复 + NPC 商店审计日志（#17，2026-12-13）
+
+- **需求**：用户实测「盟重省挂机项链/手镯无法修理」，并手动做了一次技能书出售/项链手镯购买要求可对账日志。
+- **根因（两处）**：① `afk.py` 身上维护候选 `SUPPLY_EQUIP_SLOTS=(U_WEAPON,U_DRESS)` 只扫武器衣服，首饰从不进修理流程；② 修理商距离预算沿用卖货 40 格，盟重 3 唯一宽松商人悦来客栈老板 (305,373) 距猎场聚落 52 格被判「太远」——扩槽位后仍修不上。数据侧正常（0154 首饰店 +19/20/21/24/26 严格声明、悦来 item_types 空宽松全修）。
+- **修复 `pyserver/afk.py`**：拆双口径——`SUPPLY_EQUIP_SLOTS` 保留为**触发**口径（25% 专程进城线、gear 冷却不变，行为一字不动），新增 `SUPPLY_MAINT_EQUIP_SLOTS` **执行**口径（武器/衣服/头盔/项链/戒指×2/手镯×2，与在线 MAINT_EQUIP_SLOTS 同集合）供进城顺路修；跨门远征 `_try_cross_repair` 仅对武器/衣服开放（首饰本图宽松商人就能修，不为项链打 0154 的门）；`_supply_repair_npc` 距离预算 `max(SUPPLY_REPAIR_NPC_MAX_DIST=120, 旧预算)`（对齐在线一键维护 120，卖药口径不变）。
+- **NPC 审计日志 `pyserver/handlers_npc.py`**：`_npc_audit()` 挂 OpsLog（`ops_log.py` 注册 kind=`npc_trade` 立即落盘），买/卖/修理/特殊修理成交与**被拒**（背包满、距离超限、卖不出价、修不了货）各记一条 → `data/ops-logs/npc/<日期>.jsonl`，字段含玩家/店铺/物品/数量/单价/总价/前后金币。开关 `ops.npcLogEnabled`（config 三处，默认 1）。
+- **验证**：`test_afk_supply.py` 扩至 **134/0**（首饰修理链路+触发口径不变+跨门限制）；新 `test_npc_trade_log.py` **40/0**（买/卖/修/被拒/金币对账链）；回归 `test_afk_maintain` 53/0、`test_afk_offline` 57/0、`test_afk_storage_sell` 26/0、`test_pyserver` 152/0。fix agent 因模型配额 429 中断未交回，主代理复核代码后补验全绿。
+- **状态/遗留**：改动停工作区（afk.py/handlers_npc.py/ops_log.py/config.py/两测试），与 #19 一并提交。注意：fix-3 中断时 `_try_cross_repair` 背包件链路未回归验证（`test_afk_supply` 已覆盖首饰背包件断言）。
+
+## §313 托管拾取绕障死循环治理（#18，2026-12-13）
+
+- **需求（用户原话）**：托管模式下，拾取目标和玩家中间有障碍（弓箭守卫/召唤物）时，玩家陷入来回跑循环、永远捡不到东西。
+- **根因（基线复现 `data/tmp/_lootloop_probe12.py`/`_lootloop_probe16.py`，临时脚本不入库）**：`_step_to_impl` 的 loot 拉黑三个入口全依赖「本步零位移」（blocked_steps ≥4）或 A* 整体失败。障碍**会换位**（守卫巡逻/召唤物跟随踱步主人）时 A* 每拍仍有解、绕行每步都有位移 → blocked_steps 被清零 → 永不拉黑；障碍一换位绕行侧翻转，玩家在 2~3 格间无限往复。落进「零位移→10s 拉黑→过期重选同一件」老路径也是 10s 一循环的永动机。
+- **修复 `pyserver/autopilot.py`**：① 新增 `_note_loot_step`——只认 `key=("loot", id)` 的落点环形缓冲（`OSC_WINDOW=14` 步≈7.5s），窗口内活动格 ≤`OSC_MAX_CELLS=3` 且方向折返 ≥`OSC_MIN_FLIPS=3` 即判振荡，当拍拉黑并转选怪（`plan/path/loot_id` 一并清），战斗追击/MaintainDriver 不进检测；② `_loot_ban_window` 同一件反复放弃窗口升级 **10s → 30s → 90s**（`OSC_STREAK_FRESH_MS=300000` 无复发归零，到期自然重试、不永久放弃）；③ `_give_up_target_impl` 的 loot 分支共用该窗口并清轨迹缓冲；④ 捡到物品/解除托管/重绑时清 `loot_hist`/`loot_hist_id`。新字段 `loot_hist`/`loot_hist_id`/`loot_streak` 在 AutoPilot slots 注解区，OfflinePilot 继承。
+- **验证**：新 `scripts/test_autopilot_loot_loop.py` **20/0**（振荡检出/非振荡不误报/窗口升级与归零/拉黑到期让开后可捡/正常拾取单调逼近/战斗追击零污染）；回归 `test_autopilot` 74/0、`test_autopilot_dc` 32/0、`test_autopilot_hosted_opt` 39/0、`test_autopilot_rescue` 17/0、`test_autopilot_taoist` 28/0、`test_autopilot_unbind` 23/0、`test_afk_offline` 57/0、`test_afk_supply` 134/0 全绿。
+- **状态/遗留**：改动停工作区（autopilot.py + 新测试），与 #17/#19 一并提交、统一部署。常量 `OSC_MIN_MOVES=6` 预留未参与判定（实际判据为格数+折返），可后续清理。
+
+## §314 怪物对玩家伤害飘字改红（#19，2026-12-13）
+
+- **需求（用户原话）**：怪物攻击玩家的伤害数字显示红色；中毒红；玩家打怪/MISS/回血不变。
+- **修复 `frontend/scene/PlayScene.mjs`**：`_attackHit` 按「攻击者实体 `type==='monster'` 且被击者 `===self`」传 `#ff5050`（与 MISS 同红色体系），覆盖近战/flyAxe落地/雷电溅射地刺等所有怪打人广播路径；`stats.poisonDamage` 本人中毒跳红，他人/怪物实体的毒跳保留紫色。攻击者实体已消失（消息不带类型）时不改色，保持原物理白/魔法蓝。玩家打怪、PK、宝宝打怪、回血绿、MISS 均不受影响。
+- **验证**：`scripts/test_damage_color_ui.py`（Playwright，D:/Python39）**18/0**——进程内 10 种组合确定性断言 + 真服贴身战斗约 30s 采样「怪→我全红、我→怪全默认」；截图 3 张 `data/shots/damage-color/`（gitignored）已目视。`node --check PlayScene.mjs` 通过。
+- **状态/遗留**：改动停工作区（PlayScene.mjs + 新测试），与 #17/#18 一并提交、统一部署。
+
+## §315 新需求方案登记（#20 离线交易所 / #21 矿石锻造，2026-12-13）
+
+- **#20 离线交易所**：用户拍板四项——货款直接进角色金币、仅角色离线且未跑挂机/托管可操作、上架永久、卖家实收 `floor(price×0.95)` 手续费恒等。PM 补全托管语义/上限 10 格可配/买入直入仓库可超限但超限只取不存/列表显示属性/审计 `exchange_op`。方案 `docs/EXCHANGE-PLAN-20261213.md`，**待派发实现**。
+- **#21 矿石锻造**：仅 afk.html 后台入口，各矿补 `duraMax` 上限，铜20%/铁35%/银50%/金70% 各 +3~5%，黑铁 100% +5%，成功同步补当前耐久、失败只耗矿不伤装，上限 65000，批量原子。方案 `docs/FORGE-PLAN-20261213.md`，**待派发实现**。
+- **状态**：两份方案已落盘、待办清单已登记；均未实现、未派发。
