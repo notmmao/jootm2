@@ -44,6 +44,10 @@
     .tabs button.sel { background:var(--gold); color:#1a140c; border-color:var(--gold); }
     #stockView table { min-width:420px; }
     #stockTableWrap { overflow-x:auto; }
+    /* ---- 离线交易所（需求 #20）---- */
+    #exchangeView table { min-width:560px; }
+    #exchMarketWrap { overflow-x:auto; }
+    .exch-attrs { font-size:11px; color:var(--muted,#c9b787); }
     .banner { border:1px solid #3f5a3a; background:#1c2a1d; color:var(--ok);
               border-radius:6px; padding:10px 14px; margin-bottom:14px; font-size:13px; }
     .banner.idle { border-color:var(--line); background:#171410; color:var(--dim); }
@@ -166,6 +170,7 @@
         <div class="tabs" id="viewTabs">
             <button id="tabAfk" class="sel">离线修炼</button>
             <button id="tabStock">股票 · 模拟盘</button>
+            <button id="tabExchange">交易所</button>
         </div>
 
         <div id="playerView">
@@ -312,6 +317,45 @@
                     <div style="flex:0 0 auto"><button id="stockDeposit">转入</button></div>
                 </div>
                 <div id="stockExchanges" class="sub" style="margin-top:8px"></div>
+            </div>
+        </div>
+
+        <!-- ---- 离线交易所（需求 #20，docs/EXCHANGE-PLAN-20261213.md）---- -->
+        <div id="exchangeView" class="hidden">
+            <div class="card">
+                <h2>交易所 · 离线市场</h2>
+                <div class="sub">仅角色完全离线（未在线、未在离线修炼 / 托管）时可上架、下架、买入。上架永久有效；成交卖家实收 95%，平台手续费 5%。</div>
+                <div class="msg" id="exchMsg"></div>
+                <div class="grid" id="exchSummary"></div>
+            </div>
+            <div class="card">
+                <h2>浏览市场</h2>
+                <div class="row" style="margin-bottom:10px">
+                    <div style="flex:1"><label>筛选（卖家名 / 物品名关键字）</label><input id="exchQ" type="text" placeholder="如：卖家名、铁剑" style="width:100%"></div>
+                    <div><label>类型</label><select id="exchType"><option value="">全部</option></select></div>
+                    <div><label>排序</label><select id="exchSort">
+                        <option value="timeDesc">最新上架</option>
+                        <option value="priceAsc">价格 ↑</option>
+                        <option value="priceDesc">价格 ↓</option>
+                        <option value="timeAsc">最早上架</option>
+                    </select></div>
+                    <div style="flex:0 0 auto;align-self:flex-end"><button id="exchRefresh">刷新列表</button></div>
+                </div>
+                <div id="exchMarketWrap">
+                    <table><thead><tr><th>物品</th><th>类型</th><th>属性</th><th>耐久</th><th>价格</th><th>卖家</th><th>上架时间</th><th style="width:70px">操作</th></tr></thead>
+                        <tbody id="exchMarket"></tbody></table>
+                </div>
+                <div class="row" id="exchPager" style="margin-top:8px"></div>
+            </div>
+            <div class="card">
+                <h2>我的上架 · 背包 / 仓库选物上架</h2>
+                <div class="row">
+                    <div><label>来源</label><select id="exchSrc"><option value="bag">背包</option><option value="storage">仓库</option></select></div>
+                    <div style="flex:1"><label>物品</label><select id="exchItem"></select></div>
+                    <div><label>定价（金币，正整数）</label><input id="exchPrice" type="number" min="1" step="1" value="100"></div>
+                    <div style="flex:0 0 auto;align-self:flex-end"><button id="exchListBtn" class="gold">上架</button></div>
+                </div>
+                <div class="sub" style="margin-top:8px" id="exchMine">暂无在售物品。</div>
             </div>
         </div>
 
@@ -770,17 +814,21 @@ $('advEvRefresh').onclick = advRefresh;
 // ---- 股票模拟盘（docs/STOCK-TRADE-PLAN-20261212.md）--------------------
 let STOCK_LOADED = false;
 function showView(which) {
-    const stock = which === 'stock';
-    $('tabAfk').classList.toggle('sel', !stock);
+    const stock = which === 'stock', exch = which === 'exchange';
+    $('tabAfk').classList.toggle('sel', which === 'afk');
     $('tabStock').classList.toggle('sel', stock);
-    $('playerView').classList.toggle('hidden', stock);
+    $('tabExchange').classList.toggle('sel', exch);
+    $('playerView').classList.toggle('hidden', stock || exch);
     $('stockView').classList.toggle('hidden', !stock);
+    $('exchangeView').classList.toggle('hidden', !exch);
     $('gmView').classList.add('hidden');
     $('viewTabs').classList.remove('hidden');
     if (stock) stockRefresh();
+    if (exch) exchangeRefresh();
 }
 $('tabAfk').onclick = () => showView('afk');
 $('tabStock').onclick = () => showView('stock');
+$('tabExchange').onclick = () => showView('exchange');
 
 async function stockRefresh() {
     const cid = $('charSel').value;
@@ -886,6 +934,106 @@ $('stockDeposit').onclick = () => stockAction('deposit');
 $('stockSearchBtn').onclick = () => stockSearch();
 $('stockSearch').addEventListener('keydown', e => { if (e.key === 'Enter') stockSearch(); });
 
+// ---- 离线交易所（需求 #20）-------------------------------------------
+let EXCH_DATA = null, EXCH_INV = null, EXCH_PAGE = 1;
+
+function exchSummary(d) {
+    $('exchSummary').innerHTML = kv([
+        ['我的在售', `${d.myCount} / ${d.maxSlots} 格`],
+        ['角色金币', fmtNum(d.gold)],
+        ['手续费率', '5%（卖家实收 95%）'],
+        ['市场在售', `${d.total} 件`],
+        ['仓库', `${d.storageCount} / ${d.storageCap}` +
+            (d.storageOverLimit ? ' · 超限（只取不存）' : '')],
+    ]);
+}
+function exchItemOptions() {
+    const src = $('exchSrc').value;
+    const rows = (EXCH_INV && EXCH_INV[src]) || [];
+    $('exchItem').innerHTML = rows.length
+        ? rows.map(it => `<option value="${it.makeIndex}">${esc(it.name)} · ${it.dura}/${it.duraMax}</option>`).join('')
+        : '<option value="">（该来源暂无可上架物品）</option>';
+}
+function exchRender(d) {
+    EXCH_DATA = d;
+    exchSummary(d);
+    const curType = $('exchType').value;
+    const types = d.types || [];
+    $('exchType').innerHTML = '<option value="">全部</option>' +
+        types.map(t => `<option value="${esc(t)}"${t === curType ? ' selected' : ''}>${esc(t)}</option>`).join('');
+    const rows = d.listings || [];
+    $('exchMarket').innerHTML = rows.length ? rows.map(v => {
+        const op = v.mine
+            ? `<button class="danger exch-delist" data-id="${v.id}">下架</button>`
+            : `<button class="gold exch-buy" data-id="${v.id}" data-price="${v.price}">买入</button>`;
+        return '<tr' + (v.mine ? ' class="mine"' : '') + '><td>' + esc(v.name) +
+            (v.mine ? ' <b>[我的]</b>' : '') + '</td><td>' + esc(v.type) + '</td>' +
+            '<td class="exch-attrs">' + esc((v.attrs || []).join(' / ') || '-') + '</td>' +
+            '<td>' + v.dura + '/' + v.duraMax + '</td><td>' + fmtNum(v.price) + '</td>' +
+            '<td>' + esc(v.sellerName) + '</td><td>' + fmtTime(v.listedAt) + '</td>' +
+            '<td>' + op + '</td></tr>';
+    }).join('') : '<tr><td colspan="8">（暂无在售商品）</td></tr>';
+    document.querySelectorAll('.exch-buy').forEach(b => b.onclick = () => {
+        const price = Number(b.dataset.price) || 0;
+        if (!confirm(`确定花 ${fmtNum(price)} 金币买入？成交后物品直入仓库。`)) return;
+        exchAction('/api/dash/exchange/buy', { listingId: Number(b.dataset.id) });
+    });
+    document.querySelectorAll('.exch-delist').forEach(b => b.onclick = () => {
+        if (!confirm('确定下架？物品优先退回仓库，仓库满则退背包。')) return;
+        exchAction('/api/dash/exchange/delist', { listingId: Number(b.dataset.id) });
+    });
+    const mine = d.mine || [];
+    $('exchMine').innerHTML = mine.length ? mine.map(v =>
+        `${esc(v.name)}（${esc(v.type)}）· ${fmtNum(v.price)} 金 · ${fmtTime(v.listedAt)}`).join('；')
+        : '暂无在售物品。';
+    const pages = Math.max(1, Math.ceil((d.total || 0) / (d.pageSize || 20)));
+    $('exchPager').innerHTML = `第 ${d.page} / ${pages} 页 · 共 ${d.total} 件` +
+        (d.page > 1 ? ' <button id="exchPrev">上一页</button>' : '') +
+        (d.page < pages ? ' <button id="exchNext">下一页</button>' : '');
+    if ($('exchPrev')) $('exchPrev').onclick = () => { EXCH_PAGE = d.page - 1; exchangeRefresh(); };
+    if ($('exchNext')) $('exchNext').onclick = () => { EXCH_PAGE = d.page + 1; exchangeRefresh(); };
+}
+async function exchangeRefresh() {
+    const cid = $('charSel').value;
+    if (!cid) { msg($('exchMsg'), '请先选择角色。', 'err'); return; }
+    const qs = new URLSearchParams({ token: TOKEN, charId: cid, page: EXCH_PAGE,
+        pageSize: 20, q: $('exchQ').value.trim(), type: $('exchType').value,
+        sort: $('exchSort').value });
+    msg($('exchMsg'), '加载中…');
+    try {
+        const d = await api('/api/dash/exchange/list?' + qs.toString());
+        if (!d.ok) { msg($('exchMsg'), d.error, 'err'); return; }
+        const inv = await api(`/api/dash/storage/view?token=${encodeURIComponent(TOKEN)}&charId=${cid}`);
+        EXCH_INV = inv.ok ? inv : null;
+        exchItemOptions();
+        exchRender(d);
+        msg($('exchMsg'), '市场已更新。', 'ok');
+    } catch (e) { msg($('exchMsg'), '刷新失败：' + e.message, 'err'); }
+}
+async function exchAction(path, extra) {
+    const cid = $('charSel').value;
+    msg($('exchMsg'), '操作中…');
+    try {
+        const d = await api(path, jsonOpts({ charId: Number(cid), ...extra }));
+        msg($('exchMsg'), (d.ok ? '✓ ' : '✗ ') + (d.error || d.name || '完成'), d.ok ? 'ok' : 'err');
+        await exchangeRefresh();
+        return d;
+    } catch (e) { msg($('exchMsg'), '操作失败：' + e.message, 'err'); return { ok: false }; }
+}
+$('exchRefresh').onclick = exchangeRefresh;
+$('exchQ').addEventListener('keydown', e => { if (e.key === 'Enter') exchangeRefresh(); });
+$('exchSort').onchange = () => { EXCH_PAGE = 1; exchangeRefresh(); };
+$('exchType').onchange = () => { EXCH_PAGE = 1; exchangeRefresh(); };
+$('exchSrc').onchange = exchItemOptions;
+$('exchListBtn').onclick = async () => {
+    const mi = Number($('exchItem').value || 0);
+    const price = Number($('exchPrice').value || 0);
+    if (!mi) { msg($('exchMsg'), '请先选择要上架的物品。', 'err'); return; }
+    if (!confirm(`确定以 ${fmtNum(price)} 金币上架？物品将移出背包/仓库，直到售出或下架。`)) return;
+    await exchAction('/api/dash/exchange/list-item',
+                     { from: $('exchSrc').value, makeIndex: mi, price });
+};
+
 $('gmBtn').onclick = async () => {
     try {
         const d = await api(`/api/dash/state?token=${encodeURIComponent(TOKEN)}&all=1`);
@@ -899,11 +1047,13 @@ $('gmBtn').onclick = async () => {
         $('gmTable').innerHTML = rows.map(r => '<tr>' + r.map(c => `<td>${esc(c)}</td>`).join('') + '</tr>').join('')
             || '<tr><td colspan="9">当前无人挂机</td></tr>';
         $('playerView').classList.add('hidden'); $('stockView').classList.add('hidden');
+        $('exchangeView').classList.add('hidden');
         $('viewTabs').classList.add('hidden'); $('gmView').classList.remove('hidden');
     } catch (e) { msg($('dashMsg'), 'GM 视图加载失败：' + e.message, 'err'); }
 };
 $('gmBack').onclick = () => {
     $('gmView').classList.add('hidden'); $('playerView').classList.remove('hidden');
+    $('exchangeView').classList.add('hidden');
     $('viewTabs').classList.remove('hidden');
 };
 </script>

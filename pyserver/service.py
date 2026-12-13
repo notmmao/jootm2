@@ -20,6 +20,7 @@ from .db import Database
 from .afk import OfflineAgentManager, claim_gift
 from .afk_dash import AfkDash
 from .stock import StockService
+from .exchange import ExchangeService
 
 
 class _DashClaimProxy:
@@ -141,6 +142,9 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
         # 股票模拟盘（docs/STOCK-TRADE-PLAN-20261212.md）：仅网页后台可见，
         # 行情按 trade_date 去重、股币账本落独立表，不碰游戏主界面经济。
         self.stock = StockService(self)
+        # 离线交易所（docs/EXCHANGE-PLAN-20261213.md）：网页后台服务，复用
+        # dash token + charId 鉴权；上架/下架/买入都要求角色完全离线。
+        self.exchange = ExchangeService(self)
         # AI Bot 玩家（活跃气氛的假人，§4）：gamedata/bots.json 配置，不落库。
         # 生成时机在 __main__.py（world/notice 等就绪后调 bots.rebuild()）。
         self.bots = BotManager(self, PROJECT_ROOT / "gamedata" / "bots.json")
@@ -1780,6 +1784,31 @@ class GameService(ItemHandlers, NpcHandlers, CombatHandlers, SocialHandlers):
             cid = data.get("charId", 0)
             payload = {k: v for k, v in data.items() if k != "token"}
             return encode(self.stock.action(account, cid, payload))
+        # ---- 离线交易所（docs/EXCHANGE-PLAN-20261213.md，需求 #20）--------
+        # 沿用 dash token + charId 体系，不另造鉴权。
+        if path == "/api/dash/exchange/list":
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            return encode(self.exchange.state(account, query.get("charId", 0), query))
+        if path in ("/api/dash/exchange/list-item", "/api/dash/exchange/delist",
+                    "/api/dash/exchange/buy") and method.upper() == "POST":
+            account, err = self._dash_account(query, body)
+            if account is None:
+                return encode({"ok": False, "error": err})
+            try:
+                data = json.loads(body.decode("utf-8"))
+                if not isinstance(data, dict):
+                    raise ValueError("body must be an object")
+            except (ValueError, UnicodeDecodeError):
+                return encode({"ok": False, "error": "请求格式错误。"})
+            cid = data.get("charId", 0)
+            payload = {k: v for k, v in data.items() if k != "token"}
+            if path.endswith("list-item"):
+                return encode(self.exchange.list_item(account, cid, payload))
+            if path.endswith("delist"):
+                return encode(self.exchange.delist(account, cid, payload))
+            return encode(self.exchange.buy(account, cid, payload))
         if path == "/api/migration":
             return encode({
                 "implementation": "python-stdlib",

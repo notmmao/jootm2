@@ -162,6 +162,20 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS stock_watchlist ("
     "character_id INTEGER NOT NULL, code TEXT NOT NULL, name TEXT NOT NULL, "
     "added_at INTEGER NOT NULL, PRIMARY KEY(character_id, code))",
+    # 离线交易所（docs/EXCHANGE-PLAN-20261213.md §四）：上架件 UserItem JSON
+    # 存独立表，不碰 characters 表结构（该表与 Java 共用）。
+    "CREATE TABLE IF NOT EXISTS exchange_listings ("
+    "id INTEGER PRIMARY KEY AUTOINCREMENT, "
+    "seller_cid INTEGER NOT NULL, seller_name TEXT NOT NULL, "
+    "item_blob TEXT NOT NULL, item_index INTEGER NOT NULL, "
+    "price INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'on', "
+    "listed_at INTEGER NOT NULL, sold_at INTEGER, buyer_cid INTEGER, "
+    "buyer_name TEXT, fee INTEGER, credited INTEGER)",
+    "CREATE INDEX IF NOT EXISTS idx_exch_status ON exchange_listings(status)",
+    # 账号级上架上限 override（结构预留，空=用 config exchange.maxSlots；
+    # 后续 VIP 单独配，本次不做 VIP UI）。
+    "CREATE TABLE IF NOT EXISTS dash_accounts ("
+    "account_id INTEGER PRIMARY KEY, exchange_max_slots INTEGER)",
 )
 
 

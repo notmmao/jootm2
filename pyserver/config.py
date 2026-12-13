@@ -80,6 +80,10 @@ DEFAULTS: dict[str, str] = {
     # 金币与失败原因（被拒也留痕），路径 <ops.logDir>/npc/<日期>.jsonl。
     # 在线手动与离线挂机/一键维护共用同一批 handler，所以两边都记。
     "ops.npcLogEnabled": "1",
+    # 需求 #20：交易所每笔上架/下架/买入（含被拒）一条 JSONL，对账用。
+    "ops.exchangeLogEnabled": "1",
+    # 每角色默认在售上限；账号 override 见 dash_accounts.exchange_max_slots。
+    "exchange.maxSlots": "10",
     # ---- 武器升级流水日志（JSONL，用户 2026-11-30 要求）----
     # 申请/取回掷点/首次命中鉴定三个节点各记一条，路径 <logDir>/<日期>.jsonl；
     # 关掉只需 logEnabled=0。事件立即落盘，IO 异常吞掉不影响升级流程。
@@ -204,6 +208,8 @@ class ServerConfig:
     ops_drop_log_enabled: int = 1
     ops_stock_log_enabled: int = 1     # 股票每笔操作 JSONL（对账，用户 2026-12-13）
     ops_npc_log_enabled: int = 1       # 商店买/卖/修理每笔 JSONL（对账，需求 #17）
+    ops_exchange_log_enabled: int = 1  # 交易所每笔操作 JSONL（对账，需求 #20）
+    exchange_max_slots: int = 10       # 每角色默认在售上限（账号 override 优先）
 
     upgrade_log_enabled: int = 1
     upgrade_log_dir: Path = PROJECT_ROOT / "data" / "upgrade-logs"
@@ -456,6 +462,8 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         ops_drop_log_enabled=max(0, as_int("ops.dropLogEnabled", None, None, 1)),
         ops_stock_log_enabled=max(0, as_int("ops.stockLogEnabled", None, None, 1)),
         ops_npc_log_enabled=max(0, as_int("ops.npcLogEnabled", None, None, 1)),
+        ops_exchange_log_enabled=max(0, as_int("ops.exchangeLogEnabled", None, None, 1)),
+        exchange_max_slots=max(1, as_int("exchange.maxSlots", None, None, 10)),
         upgrade_log_enabled=max(0, as_int("upgrade.logEnabled", None, None, 1)),
         upgrade_log_dir=_resolve(root, val("upgrade.logDir", None, None,
                                            "data/upgrade-logs")),

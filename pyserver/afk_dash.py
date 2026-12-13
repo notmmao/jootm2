@@ -264,6 +264,10 @@ class AfkDash:
             return {"ok": False, "error": why}
         if world.player(rec["name"]) is not None:
             return {"ok": False, "error": "角色当前在线或正在离线修炼，不能执行离线存物。"}
+        # 需求 #20：交易所买入可突破 39 格；超限期间其它存仓入口只取不存。
+        if len(rec.get("storage") or []) > 39:
+            return {"ok": False,
+                    "error": "仓库处于交易所超限状态（>39 格），只能取出，不能存入。"}
         clean: list[int] = []
         for raw in (picks or []):
             if not isinstance(raw, dict):

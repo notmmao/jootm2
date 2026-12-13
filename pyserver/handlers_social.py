@@ -302,6 +302,10 @@ class SocialHandlers:
         if found is None:
             w.send_system(p, "物品不存在。")
             return
+        # 需求 #20：交易所买入可突破 39 格；超限期间其它存仓入口只取不存。
+        if len(p.storage) > 39:
+            w.send_system(p, "仓库处于交易所超限状态，只能取出，不能存入。")
+            return
         # 原版容量 39（ObjBase.pas:24720 m_StorageItemList.Count < 39）
         if len(p.storage) >= 39:
             w.send_system(p, "仓库已满。请取出在放")
