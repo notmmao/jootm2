@@ -5,7 +5,10 @@ sellItem / buyPrice``，脚本执行走 ``NpcScriptEngine``。
 """
 from __future__ import annotations
 
+from pathlib import Path
+
 from .npc_script import NpcScriptEngine
+from .ops_log import OpsLog
 from .util import BAG_SIZE, _int, _str, delphi_round
 from .weapon_upgrade import get_back_upgrade, submit_upgrade
 
@@ -159,6 +162,84 @@ class NpcHandlers:
     def _send_npc_close(session, npc_id: int) -> None:
         session.send_json({"type": "npcClose", "npcId": npc_id})
 
+    # ---- 交易审计日志（需求 #17，用户 2026-12-13「手动买卖要能对账」）----
+
+    def _npc_log(self) -> OpsLog:
+        """惰性创建 NPC 交易审计写入器（mixin 的 ``__init__`` 不会被
+        GameService 调用，与 ``_engine()`` 同一套懒加载写法）。
+        总开关 ``ops.logEnabled`` + 分项 ``ops.npcLogEnabled`` 任一为 0 即不写。
+        ``kind=npc_trade`` 在 ops_log._IMMEDIATE_KINDS 里 → 每笔立即落盘：
+        它直接挂金币流水（gold_before/gold_after），进程被杀也不能留缺口；
+        而这类事件只在玩家交互/挂机进城补给时发生，不是每 tick 刷屏，
+        immediate 的 IO 成本可以接受（与股票 ``stock_op`` 同口径）。"""
+        log = getattr(self, "_npc_audit_log", None)
+        if log is None:
+            cfg = getattr(self, "config", None)
+            root = getattr(cfg, "ops_log_dir", None)
+            if root is None:
+                root = Path(__file__).resolve().parent.parent / "data" / "ops-logs"
+            log = self._npc_audit_log = OpsLog(
+                root, "npc",
+                enabled=bool(getattr(cfg, "ops_log_enabled", 1)
+                             and getattr(cfg, "ops_npc_log_enabled", 1)))
+        return log
+
+    def _npc_audit(self, p, npc, op: str, *, name: str = "", index: int = 0,
+                   mi: int = 0, count: int = 1, unit: int = 0, total: int = 0,
+                   gold_before: int = 0, ok: bool = True, why: str = "",
+                   dura_before: int = 0, dura_after: int = 0) -> None:
+        """一笔商店交易（buy/sell/repair/s_repair）→ 一条 ``npc_trade``。
+        **被拒也留痕**（why 写拒绝原因）。整体吞掉一切异常：审计失败绝不
+        影响交易回执（与 stock._audit 同一惯例）。"""
+        try:
+            gm = getattr(npc, "map", None) or getattr(p, "map", None)
+            self._npc_log().event(
+                "npc_trade",
+                name=getattr(p, "name", "") or "",
+                charId=int(getattr(p, "character_id", 0) or 0),
+                account=str(getattr(getattr(p, "session", None),
+                                    "account_name", "") or ""),
+                npc=getattr(npc, "name", "") or "",
+                npcId=int(getattr(npc, "id", 0) or 0),
+                map=getattr(gm, "name", "") or "",
+                op=op, item=name, index=int(index), mi=int(mi),
+                count=int(count), unit=int(unit), total=int(total),
+                gold_before=int(gold_before),
+                gold_after=int(getattr(p, "gold", 0) or 0),
+                dura_before=int(dura_before), dura_after=int(dura_after),
+                ok=bool(ok), why=why)
+        except Exception:
+            pass
+
+    def _audit_repair_denied(self, session, msg: dict, mode: str) -> None:
+        """修理请求被静默丢弃也要留痕。``_npc_and_player``（:29-36）对
+        「找不到人 / NPC 不存在 / 距离 >15 格」一律返回 (None, None) 且不
+        报错，正常路径拿不到 p —— 这里只在**失败分支**补一次廉价反查，
+        把拒绝原因写进日志，不改动成交逻辑本身。"""
+        try:
+            p = self.find_by_session(session)
+            if p is None:
+                return
+            npc = self.world.npc(_int(msg, "npcId", -1))
+            mi = _int(msg, "makeIndex", 0)
+            # 尽力补上物品名/index：拒绝留痕也要能对账到具体那件装备
+            found = p.bag_item(mi) if hasattr(p, "bag_item") else None
+            t = (self.world.item_templates.get(int(found.get("index", 0)))
+                 if found is not None else None)
+            if npc is None:
+                self._npc_audit(p, None, mode, mi=mi, index=_int(found, "index", 0)
+                                if found else 0, name=getattr(t, "name", "") if t else "",
+                                gold_before=int(getattr(p, "gold", 0) or 0),
+                                ok=False, why="NPC 不存在")
+                return
+            self._npc_audit(p, npc, mode, mi=mi,
+                            index=int(t.index) if t is not None else 0,
+                            name=getattr(t, "name", "") if t is not None else "",
+                            gold_before=int(getattr(p, "gold", 0) or 0),
+                            ok=False, why=f"超出交易距离(>{15})")
+        except Exception:
+            pass
+
     def _buy_item(self, session, msg: dict) -> None:
         p = self.find_by_session(session)
         if p is None:
@@ -170,8 +251,11 @@ class NpcHandlers:
         index = _int(msg, "index", -1)
         count = max(1, _int(msg, "count", 1))
         t = w.item_templates.get(index)
+        gold_before = int(getattr(p, "gold", 0) or 0)
         if t is None:
             w.send_system(p, "物品不存在。")
+            self._npc_audit(p, npc, "buy", index=index, count=count,
+                            gold_before=gold_before, ok=False, why="物品不存在")
             return
         # 原版 ``TMerchant.ClientBuyItem``（ObjNpc.pas:1939-1969）只在
         # m_GoodsList（= [goods] 补货出来的清单）里找商品，并用
@@ -182,17 +266,30 @@ class NpcHandlers:
         g = next((row for row in goods if row["index"] == index), None)
         if g is None:
             w.send_system(p, "本店不卖这个物品。")
+            self._npc_audit(p, npc, "buy", name=t.name, index=index,
+                            count=count, unit=int(g["price"]) if g else 0,
+                            gold_before=gold_before, ok=False, why="本店不卖这个物品")
             return
         total = g["price"] * count
         if p.gold < total:
             w.send_system(p, "金币不足。")
+            self._npc_audit(p, npc, "buy", name=t.name, index=index,
+                            count=count, unit=int(g["price"]), total=int(total),
+                            gold_before=gold_before, ok=False, why="金币不足")
             return
         if len(p.bag) + count > BAG_SIZE:
             w.send_system(p, "背包已满，无法购买。")
+            self._npc_audit(p, npc, "buy", name=t.name, index=index,
+                            count=count, unit=int(g["price"]), total=int(total),
+                            gold_before=gold_before, ok=False,
+                            why=f"背包已满({len(p.bag)}/{BAG_SIZE})")
             return
         p.gold -= total
         w.give_item(p, t.name, count)
         w.send_system(p, f"购买了 {t.name} x{count}，花费 {total} 金币。")
+        self._npc_audit(p, npc, "buy", name=t.name, index=index, count=count,
+                        unit=int(g["price"]), total=int(total),
+                        gold_before=gold_before, ok=True)
         self.send_bag_update(p)
 
     def _get_item_price(self, npc, t) -> int:
@@ -314,22 +411,36 @@ class NpcHandlers:
         npc = w.npc(_int(msg, "npcId", -1))
         if npc is None:
             return
-        found = p.bag_item(_int(msg, "makeIndex", -1))
+        mi = _int(msg, "makeIndex", -1)
+        gold_before = int(getattr(p, "gold", 0) or 0)
+        found = p.bag_item(mi)
         if found is None:
             w.send_system(p, "物品不存在。")
+            self._npc_audit(p, npc, "sell", mi=mi, gold_before=gold_before,
+                            ok=False, why="背包里没有该物品")
             return
         t = w.item_templates.get(int(found.get("index", 0)))
         if t is None:
+            self._npc_audit(p, npc, "sell", index=_int(found, "index", 0),
+                            mi=int(found.get("makeIndex", 0)),
+                            gold_before=gold_before, ok=False, why="模板不存在")
             return
         # 原版 ClientSellItem：GetSellItemPrice 为 0 时直接不成交（连提示都没有，这里补一句）
         price = self._sell_price(npc, t, found)
         if price <= 0:
             w.send_system(p, "这个物品卖不出价钱。")
+            self._npc_audit(p, npc, "sell", name=t.name, index=t.index,
+                            mi=int(found.get("makeIndex", 0)),
+                            gold_before=gold_before, ok=False, why="卖不出价钱")
             return
         p.bag.remove(found)
         p.clear_quick_ref(int(found.get("makeIndex", 0)))
         p.gold += price
         w.send_system(p, f"出售了 {t.name}，获得 {price} 金币。")
+        self._npc_audit(p, npc, "sell", name=t.name, index=t.index,
+                        mi=int(found.get("makeIndex", 0)), count=1,
+                        unit=int(price), total=int(price),
+                        gold_before=gold_before, ok=True)
         self.send_bag_update(p)
 
     # ---- 修理（CM_MERCHANTQUERYREPAIRCOST=1024 / CM_USERREPAIRITEM=1023）----
@@ -403,9 +514,21 @@ class NpcHandlers:
     def _repair_item(self, session, msg: dict) -> None:
         mode = "s_repair" if _str(msg, "mode") == "s_repair" else "repair"
         p, npc, found, t = self._repair_find(session, msg)
-        if p is None or npc is None or found is None or t is None:
+        if p is None or npc is None:
+            # 超距/NPC 不存在/掉线：handler 静默丢弃，这里只补审计留痕
+            self._audit_repair_denied(session, msg, mode)
+            return
+        if found is None or t is None:
+            self._npc_audit(p, npc, mode,
+                            name=getattr(t, "name", "") if t is not None else "",
+                            index=_int(found, "index", 0) if found else 0,
+                            mi=_int(msg, "makeIndex", 0),
+                            gold_before=int(getattr(p, "gold", 0) or 0),
+                            ok=False, why="装备不在背包（身上件需先卸下）")
             return
         w = self.world
+        gold_before = int(getattr(p, "gold", 0) or 0)
+        dura_before = int(found.get("durability", 0) or 0)
         price = self._repair_price(npc, t, found, mode)
         ok = price >= 0 and p.gold >= price
         if ok:
@@ -422,11 +545,27 @@ class NpcHandlers:
                 found["durabilityMax"] = new_max
                 found["durability"] = new_max
             w.send_system(p, f"修理了 {t.name}，花费 {price} 金币。")
+            self._npc_audit(p, npc, mode, name=t.name, index=t.index,
+                            mi=int(found.get("makeIndex", 0)), count=1,
+                            unit=int(price), total=int(price),
+                            gold_before=gold_before, ok=True,
+                            dura_before=dura_before,
+                            dura_after=int(found.get("durability", 0) or 0))
             self.send_bag_update(p)
         elif price < 0:
             w.send_system(p, "这个物品无法修理。")
+            self._npc_audit(p, npc, mode, name=t.name, index=t.index,
+                            mi=int(found.get("makeIndex", 0)),
+                            gold_before=gold_before, ok=False,
+                            why="该物品无法修理(不经销/无磨损/矿石)",
+                            dura_before=dura_before, dura_after=dura_before)
         else:
             w.send_system(p, "金币不足，无法修理。")
+            self._npc_audit(p, npc, mode, name=t.name, index=t.index,
+                            mi=int(found.get("makeIndex", 0)),
+                            unit=int(price), total=int(price),
+                            gold_before=gold_before, ok=False, why="金币不足",
+                            dura_before=dura_before, dura_after=dura_before)
         # 原版 SM_USERREPAIRITEM_OK/FAIL 都清掉 g_SellDlgItemSellWait
         # （ClMain.pas:5185-5200），前端据此清空投放框。
         session.send_json({"type": "repairResult", "ok": ok,

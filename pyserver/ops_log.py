@@ -34,6 +34,10 @@ _FLUSH_MAX_INTERVAL = 5.0      # 或距上次刷盘超过这么多秒
 _IMMEDIATE_KINDS = frozenset({
     "gm", "gm_denied", "gm_error",   # GM 操作量小且关键，全部立即落盘
     "stock_op",                       # 股票每笔资金变动，对账用，立即落盘
+    "npc_trade",                      # 商店买/卖/修理每笔金币变动（需求 #17）：
+                                      # 与 gold 对账，崩溃也不能留缺口。量大不了
+                                      # ——只在玩家交互/挂机补给进城时发生，不是
+                                      # 每 tick 事件（drop 那种刷屏才走缓冲）。
 })
 
 
