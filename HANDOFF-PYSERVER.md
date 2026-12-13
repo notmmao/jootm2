@@ -589,3 +589,14 @@ Java 侧 `onMessage`、`tick`、`saveAllPlayers`、`handleAdmin` 全部包在 `s
   - `frontend/afk.html` 加「交易所」页签：汇总（在售 x/10、金币、5%）、浏览市场（筛选/排序/分页/属性列/买入）、我的上架（背包仓库选物定价 + 下架）。
 - **验证**：新 `scripts/test_exchange.py` **57/0**（含 95/5 恒等、上限与 override、原子/防自购/退仓退包、超限只取不存、审计含被拒）；新 `scripts/test_exchange_ui.py`（Playwright）**21/0**，7 张整页截图 `data/shots/exchange/`（gitignored）。回归 `test_pyserver` 152/0、`test_afk_storage_sell` 26/0、`test_afk_supply` 134/0、`test_stock_trade` 68/0 全绿；`py_compile` / 内联 JS `node --check` / `git diff --check` 通过。
 - **状态/遗留**：改动停工作区，未提交未部署。待办清单 #20 三处表格已标「已实现」并指向本节。遗留：① 账号 override 只做结构预留 + 单测，无 VIP/UI；② 物品类型归类按 `gamedata/mud2/DB/StdItems.csv` 实际 stdMode 取值做展示映射，非 Delphi 权威分类；③ 待办清单中 #20 只出现在三张表格（总览/逐条状态/派发状态），派单所说「四处」为口径差异，已全部更新。
+
+## §317 矿石锻造实现（#21，2026-12-13）
+
+- **需求**：用矿石恢复装备 `duraMax` 上限，仅 afk.html 后台入口；口径见 §315 与 `docs/FORGE-PLAN-20261213.md` §一~§七、§九（§八为后续扩展，本期未做）。
+- **实现**：
+  - 新 `pyserver/forge.py`（`ForgeService`）：五档矿按名称判档（黑铁复用 `afk.is_black_iron`），铜20%/+3%、铁35%/+3%、银50%/+4%、金70%/+5%、黑铁100%/+5%；成功 `min(cap, round(old*(1+gain/100)))`，增量至少 +1、`duraMax` 硬封顶 65000、当前耐久同步等量增加；失败只耗矿不伤装。掷点可注入（config `forge.seed>0` 固定，供 E2E 复现）。
+  - 整单预校验：装备不存在/非可锻（stdMode=43 矿石不可锻）/封顶/矿不足/重复勾选一律整单拒绝，绝不部分扣料；材料先仓后包，穿戴中（slot>=0）直接改 DB 字段；提交前重读 DB 复核，离线掉装则 `ForgeConflict` 整单回滚。无新表，只改 `characters.items/storage` JSON。
+  - `pyserver/config.py` 三处加 `forge.enabled`/`forge.maxDuraCap`/`forge.rate.*`/`forge.gain.*` + `forge.seed`（E2E 固定掷点）、`ops.forgeLogEnabled`；`pyserver/ops_log.py` 把 `forge_op` 加进 `_IMMEDIATE_KINDS`（`data/ops-logs/forge/<日期>.jsonl`）；`pyserver/service.py` 加 `/api/dash/forge/state|do`，复用 dash token + charId 与交易所同一离线占用口径。
+  - `frontend/afk.html` 加「锻造」页签：可锻装备（身上/背包/仓库，带耐久条与已锻次数）+ 五档矿库存、逐件选矿、批量勾选、成功/失败回执（含掷点）。
+- **验证**：新 `scripts/test_forge.py` **33/0**（五档边界掷点、公式与封顶、黑铁必成、先仓后包、批量原子与掉装回滚、穿戴件、矿石拒锻、非离线拒绝、审计掷点）；新 `scripts/test_forge_ui.py`（Playwright）**15/0**，4 张整页截图 `data/shots/forge/`（gitignored，固定种子 12345 掷点 41.661987/1.016917/82.520651，黑铁成功、铜成功、铁失败）。回归 `test_pyserver` 152/0、`test_afk_storage_sell` 26/0、`test_afk_supply` 134/0、`test_exchange` 57/0；`py_compile` / 内联 JS `node --check` / `git diff --check` 通过。
+- **状态/遗留**：改动停工作区，未提交未部署；待办清单 #21 三处表格已标「已实现」并指向本节。遗留：① `forge.seed` 是方案外新增的测试复现开关（生产默认 0=系统随机）；② 已锻次数存实例字段 `forgeCount`（grep 全仓仅 forge.py/afk.html/测试消费，无其他模块读取）；③ 方案 §八（托管自动锻造 / 交易所标签 / 硬核失败惩罚）按拍板未做。
