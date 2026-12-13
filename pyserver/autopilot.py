@@ -109,6 +109,21 @@ BUTCH_LOCK_MS = 15_000          # 挖肉尸体锁定（一只动物要挖 3~10 �
 BUTCH_INTERVAL_MS = 700         # 挖肉动作节奏（服务端校验 600ms，留余量防无效连点）
 UNREACHABLE_MS = 10_000         # 不可达目标黑名单时长（怪会移动，不能永久拉黑）
 BLOCKED_LIMIT = 4               # 连续被挡几步就换目标，别原地磨墙
+# ---- 拾取绕障振荡（用户 2026-12-13 #18「拾取目标和玩家中间有障碍
+# （弓箭守卫/召唤物），玩家就会陷入循环（来回跑）」）----------------------
+# 根因（实测 data/tmp/_lootloop_probe12.py / _lootloop_probe16.py）：
+# `_step_to_impl` 的拉黑只有三个入口——blocked_steps ≥ BLOCKED_LIMIT、
+# A* failed、规划扫描超限。障碍**会换位**（守卫巡逻 / 召唤物跟随踱步的
+# 主人）时，A* 每拍都还有解（绕开它就是通路），绕行**每一步都有位移**
+# → blocked_steps 每拍被 :610/:675 清零 → loot 永不拉黑；障碍一换位，
+# 绕行侧就翻转，玩家在 2~3 格之间来回跑，永远踩不上物品格。
+OSC_WINDOW = 14                 # 位移环形缓冲（拍）：14 × 540ms ≈ 7.5s
+OSC_MIN_MOVES = 6               # 缓冲内同一目标至少 6 次位移才判周期
+OSC_MAX_CELLS = 3               # 「来回跑」的格子数上限（超过视为在逼近）
+OSC_MIN_FLIPS = 3               # 方向折返 ≥3 次（即来回 ≥3 趟）才算振荡
+OSC_BAN_MS = 30_000             # 首次命中：拉黑 30s（长于 UNREACHABLE_MS）
+OSC_BAN_REPEAT_MS = 90_000      # 同一件反复振荡：让位窗口升到 90s
+OSC_STREAK_FRESH_MS = 300_000   # 超过 5 分钟没再振荡，升级计数归零
 # 自动解困（用户 2026-11-29）：物理卡死走 GM 同款落点传送；长时间零进展
 # 先尝试用卷轴脱身，仍无进展才保留原 3 分钟熔断。检测节流避免每 100ms 读图。
 RESCUE_CHECK_MS = 2_000
@@ -608,6 +623,8 @@ def _step_to_impl(self, srv, w, p, tx: int, ty: int, key: tuple,
                     return False
             else:
                 self.blocked_steps = 0
+                if _note_loot_step(self, key, after[:2], now):
+                    return False
             return True
     running = dist >= RUN_MIN_DIST or len(self.path) >= 2
     interval = RUN_INTERVAL_MS if running else WALK_INTERVAL_MS
@@ -673,13 +690,107 @@ def _step_to_impl(self, srv, w, p, tx: int, ty: int, key: tuple,
             return False
     else:
         self.blocked_steps = 0
+        if _note_loot_step(self, key, after[:2], now):
+            return False
     return True
+
+
+def _note_loot_step(self, key, pos, now: int) -> bool:
+    """记录「朝目标走了一步」的落点，检出拾取绕障振荡（用户 2026-12-13 #18）。
+
+    `_step_to_impl` 的两条成功分支只要位移就清零 blocked_steps，因此
+    「绕行方向被移动障碍反复翻转」这种**每步都有进展**的来回跑永远不会
+    触发既有拉黑。这里用落点环形缓冲补上这个盲区：
+
+    * 只统计 loot 目标（key=("loot", id)）——战斗追击/维护走位不受影响；
+    * 缓冲满 OSC_WINDOW 步后判定：走过的**不同格子 ≤ OSC_MAX_CELLS** 且
+      方向折返 ≥ OSC_MIN_FLIPS（即真的在两个方向间来回，而不是绕大圈逼近）
+      → 认定为绕障死循环，把该 loot 拉黑（窗口随反复次数升级），返回
+      True 让 `_fight` 当拍转选怪。
+
+    MaintDriver / OfflinePilot 都复用本函数：前者 key 恒为 ("maint_npc",…)
+    自然跳过，后者继承 AutoPilot 字段。
+    """
+    if not key or key[0] != "loot":
+        return False
+    tid = key[1]
+    hist = getattr(self, "loot_hist", None)
+    if hist is None:                 # 非 pilot 宿主（理论不会到这）：不拦截
+        return False
+    if getattr(self, "loot_hist_id", 0) != tid:
+        self.loot_hist_id = tid
+        hist.clear()
+        self.blocked_steps = 0
+    hist.append(pos)
+    if len(hist) < OSC_WINDOW:
+        return False
+    # 折返统计：连续三步在 x 或 y 上反向
+    flips = 0
+    for i in range(2, len(hist)):
+        x0, y0 = hist[i - 2]
+        x1, y1 = hist[i - 1]
+        x2, y2 = hist[i]
+        if (x2 - x1) * (x1 - x0) < 0 or (y2 - y1) * (y1 - y0) < 0:
+            flips += 1
+    cells = len(set(hist))
+    if not (cells <= OSC_MAX_CELLS and flips >= OSC_MIN_FLIPS):
+        del hist[:len(hist) - OSC_WINDOW]      # 滚动窗口，别无限增长
+        return False
+    del hist[:]
+    # 振荡是「确实绕不开」的强证据：窗口至少 OSC_BAN_MS，叠加升级计数
+    self.unreachable[tid] = now + max(_loot_ban_window(self, tid, now),
+                                      OSC_BAN_MS)
+    self.plan = None
+    self.path_key = ()
+    if getattr(self, "path", None):
+        self.path.clear()
+    self.loot_id = 0
+    self.loot_until = 0
+    self.set_status("拾取受阻 · 绕不开换目标", now, force=True)
+    return True
+
+
+def _loot_ban_window(self, tid: int, now: int) -> int:
+    """同一件掉落反复放弃的拉黑窗口（用户 2026-12-13 #18 死循环治理）。
+
+    第 1 次维持原 `UNREACHABLE_MS`（怪会走开，短时拉黑是对的）；此后每次
+    反复递增计数并把窗口拉长（30s / 90s），让「拉黑→转打怪→过期→又选
+    同一件→又拉黑」的来回跑在几个周期内收敛为一段足够长的让路窗口。
+    计数超过 ``OSC_STREAK_FRESH_MS`` 没再刷新即归零（掉落还在，说明这次
+    多半是真捡不了太久；到期后仍会自然重试，不永久放弃）。
+    """
+    streak = getattr(self, "loot_streak", None)
+    if streak is None:             # MaintDriver 等无该字段的宿主：老行为
+        return UNREACHABLE_MS
+    prev = streak.get(tid) or [0, 0]
+    n = prev[0] + 1 if (now - prev[1]) <= OSC_STREAK_FRESH_MS else 1
+    streak[tid] = [n, now]
+    if len(streak) > 16:
+        for oid in [k for k, v in streak.items()
+                    if now - v[1] > OSC_STREAK_FRESH_MS]:
+            streak.pop(oid, None)
+    if n >= 3:
+        return OSC_BAN_REPEAT_MS
+    if n == 2:
+        return OSC_BAN_MS
+    return UNREACHABLE_MS
 
 
 def _give_up_target_impl(self, key: tuple, now: int) -> None:
     """不可达目标短时拉黑（id 由 world.new_id() 全局唯一，怪/物品共用）。"""
     self.plan = None
     if not key:
+        return
+    if key[0] == "loot":
+        self.unreachable[key[1]] = now + _loot_ban_window(self, key[1], now)
+        # 正常放弃即结束本轮绕障观察：历史缓冲作废（防 10s 后重选同一件
+        # 时被上一轮的旧轨迹误判成振荡）。
+        hist = getattr(self, "loot_hist", None)
+        if hist is not None:
+            hist.clear()
+            self.loot_hist_id = 0
+        self.loot_id = 0
+        self.loot_until = 0
         return
     self.unreachable[key[1]] = now + UNREACHABLE_MS
     if key[0] == "monster":
@@ -1200,6 +1311,11 @@ class AutoPilot:
     cleaning_meat: bool = False    # 已进入清肉模式：降到 MEAT_KEEP 份才退出
     last_equip_at: int = 0         # 上次自动补戴检查时刻
     unreachable: dict[int, int] = field(default_factory=dict)  # 怪 id → 黑名单过期时刻
+    # 拾取绕障振荡（用户 2026-12-13 #18）：走向 loot 的落点环形缓冲 +
+    # 同一件掉落的反复放弃计数（拉黑窗口逐级变长）。见 _note_loot_step。
+    loot_hist: list = field(default_factory=list)       # [(x, y)] 最近 OSC_WINDOW 步落点
+    loot_hist_id: int = 0                               # 缓冲对应的 loot id（换目标即清）
+    loot_streak: dict = field(default_factory=dict)     # loot id → [拉黑次数, 最近时刻]
     # 自动解困：上次检测/传送/用卷时刻，以及本次停滞已尝试脱身几次（有进展即清零）
     last_rescue_check_at: int = 0
     last_rescue_at: int = 0
@@ -1668,6 +1784,8 @@ class AutoPilot:
             if gi.id == self.loot_id:      # 捡完立刻释放拾取目标锁
                 self.loot_id = 0
                 self.loot_until = 0
+                self.loot_hist.clear()     # 目标已达成，绕障轨迹作废（#18）
+                self.loot_hist_id = 0
             self.set_status("拾取中", now)
             return
 
@@ -2914,6 +3032,8 @@ class AutoPilotManager:
         pilot.loot_until = 0
         pilot.unreachable.clear()
         pilot.blocked_steps = 0
+        pilot.loot_hist.clear()
+        pilot.loot_hist_id = 0
         pilot.last_progress_at = stamp
         pilot.last_exp = p.exp
         pilot.last_move_at = 0
