@@ -134,6 +134,7 @@
   - `DAILY_WITHDRAW_LIMIT = DAILY_DEPOSIT_LIMIT = 100,000`，1:1 无手续费，转入按游戏币扣减、加股币；老库无 `direction` 由 ALTER 补默认 `'out'`。
   - 动作 `exchange`（转出，兼容旧名）/ `withdraw`（同义）/ `deposit`（转入）；日限按 `direction` 分别累计、跨自然日重置。
 - **前端 afk.html**：股票页签加「搜索框 + 候选加自选」，收盘价表加「交易日」列与「自选」增删按钮，划转区拆「转出/转入」两输入两按钮，汇总卡显示「今日转出/今日转入 X / 100,000」。
+- **每笔操作审计日志（用户 12-13 追加，对账用）**：复用 `OpsLog` 惯例新增 `stock` 类别，路径 `data/ops-logs/stock/<YYYY-MM-DD>.jsonl`，`kind=stock_op` **立即落盘**。每笔买卖/划转/自选操作各记一条（**含被拒**，`ok=false` + 拒绝原因）；字段带 `charId/charName/action/code/qty/amount/tradeDate/price/cash_before/cash_after/gold_before/gold_after/note`，前后余额成对，与 DB 三表流水互为印证；首笔操作在审计前先开户取真实「操作前」余额。开关 `ops.stockLogEnabled`（默认 1），审计写失败静默降级、绝不影响交易。
 - **验收**：`scripts/test_stock_trade.py` 59 断言（百万本金、存量补差幂等、全市场买入、自选增删、非法码/指数拒绝、双向划转日限与跨日重置、日历哨兵盘中/收盘、字段解析、接口失败兜底、搜索解析）；`scripts/test_stock_trade_ui.py` 21 断言（真浏览器：百万本金、搜索自选外股票→加自选→买入、T+1、双向划转、移除自选持仓保留）。
 
 ## 九、遗留与可调项
