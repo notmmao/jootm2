@@ -48,6 +48,11 @@
     #exchangeView table { min-width:560px; }
     #exchMarketWrap { overflow-x:auto; }
     .exch-attrs { font-size:11px; color:var(--muted,#c9b787); }
+    /* ---- 矿石锻造（需求 #21）---- */
+    #forgeView table { min-width:680px; }
+    #forgeWrap { overflow-x:auto; }
+    .forge-ore { width:112px; }
+    .forge-result { white-space:pre-wrap; font-size:12px; color:var(--dim); }
     .banner { border:1px solid #3f5a3a; background:#1c2a1d; color:var(--ok);
               border-radius:6px; padding:10px 14px; margin-bottom:14px; font-size:13px; }
     .banner.idle { border-color:var(--line); background:#171410; color:var(--dim); }
@@ -171,6 +176,7 @@
             <button id="tabAfk" class="sel">离线修炼</button>
             <button id="tabStock">股票 · 模拟盘</button>
             <button id="tabExchange">交易所</button>
+            <button id="tabForge">锻造</button>
         </div>
 
         <div id="playerView">
@@ -356,6 +362,29 @@
                     <div style="flex:0 0 auto;align-self:flex-end"><button id="exchListBtn" class="gold">上架</button></div>
                 </div>
                 <div class="sub" style="margin-top:8px" id="exchMine">暂无在售物品。</div>
+            </div>
+        </div>
+
+        <!-- ---- 矿石锻造（需求 #21，docs/FORGE-PLAN-20261213.md）---- -->
+        <div id="forgeView" class="hidden">
+            <div class="card">
+                <h2>锻造 · 恢复装备最大耐久</h2>
+                <div class="sub">仅角色完全离线（未在线、未在离线修炼 / 托管）时可操作；成功后同步补当前耐久，失败只耗矿石、装备不受损；最大耐久硬封顶见汇总。</div>
+                <div class="msg" id="forgeMsg"></div>
+                <div class="grid" id="forgeSummary"></div>
+            </div>
+            <div class="card">
+                <h2>可锻装备 · 身上 / 背包 / 仓库</h2>
+                <div id="forgeWrap">
+                    <table><thead><tr><th style="width:28px"></th><th>物品</th><th>位置</th><th>耐久</th><th>已锻</th><th style="width:130px">投入矿石</th><th>成功率 / 增量</th></tr></thead>
+                        <tbody id="forgeEquips"></tbody></table>
+                </div>
+                <div class="row" style="margin-top:10px">
+                    <div style="flex:0 0 auto"><button id="forgeRefresh">刷新装备 / 库存</button></div>
+                    <div><label>批量默认矿石</label><select id="forgeDefaultOre"></select></div>
+                    <div style="flex:0 0 auto;align-self:flex-end"><button id="forgeDoBtn" class="primary">开始锻造</button></div>
+                </div>
+                <div class="msg" id="forgeResult"></div>
             </div>
         </div>
 
@@ -814,21 +843,25 @@ $('advEvRefresh').onclick = advRefresh;
 // ---- 股票模拟盘（docs/STOCK-TRADE-PLAN-20261212.md）--------------------
 let STOCK_LOADED = false;
 function showView(which) {
-    const stock = which === 'stock', exch = which === 'exchange';
+    const stock = which === 'stock', exch = which === 'exchange', forge = which === 'forge';
     $('tabAfk').classList.toggle('sel', which === 'afk');
     $('tabStock').classList.toggle('sel', stock);
     $('tabExchange').classList.toggle('sel', exch);
-    $('playerView').classList.toggle('hidden', stock || exch);
+    $('tabForge').classList.toggle('sel', forge);
+    $('playerView').classList.toggle('hidden', stock || exch || forge);
     $('stockView').classList.toggle('hidden', !stock);
     $('exchangeView').classList.toggle('hidden', !exch);
+    $('forgeView').classList.toggle('hidden', !forge);
     $('gmView').classList.add('hidden');
     $('viewTabs').classList.remove('hidden');
     if (stock) stockRefresh();
     if (exch) exchangeRefresh();
+    if (forge) forgeRefresh();
 }
 $('tabAfk').onclick = () => showView('afk');
 $('tabStock').onclick = () => showView('stock');
 $('tabExchange').onclick = () => showView('exchange');
+$('tabForge').onclick = () => showView('forge');
 
 async function stockRefresh() {
     const cid = $('charSel').value;
@@ -1034,6 +1067,94 @@ $('exchListBtn').onclick = async () => {
                      { from: $('exchSrc').value, makeIndex: mi, price });
 };
 
+// ---- 矿石锻造（需求 #21）---------------------------------------------
+let FORGE_DATA = null;
+const FORGE_PICKS = new Map();          // key = loc:makeIndex → 矿石档键
+
+function forgeKey(it) { return it.loc + ':' + it.makeIndex; }
+function forgeOreOptions(d, selected) {
+    return Object.keys(d.ores || {}).map(t => {
+        const rate = (d.rates || {})[t], gain = (d.gains || {})[t];
+        return `<option value="${t}"${t === selected ? ' selected' : ''}>` +
+               `${esc((d.oreNames || {})[t] || t)} ×${d.ores[t]} · ${rate}%/+${gain}%</option>`;
+    }).join('');
+}
+function forgeRender(d) {
+    FORGE_DATA = d;
+    $('forgeSummary').innerHTML = kv([
+        ['角色', esc(d.charName)],
+        ['状态', d.canForge ? '可锻造（离线）' : '不可锻造'],
+        ['耐久上限', fmtNum(d.cap)],
+        ...Object.keys(d.ores || {}).map(t =>
+            [esc((d.oreNames || {})[t] || t), `${d.ores[t]} 颗`]),
+    ]);
+    const def = $('forgeDefaultOre').value || 'blackiron';
+    $('forgeDefaultOre').innerHTML = forgeOreOptions(d, def);
+    const locText = { bag: '背包', worn: '穿戴', storage: '仓库' };
+    const rows = (d.equips || []).map(it => {
+        const key = forgeKey(it), ore = FORGE_PICKS.get(key) || def;
+        const bar = `<div class="bar"><i style="width:${Math.min(100, it.pct)}%"></i>` +
+                    `<span>${it.dura}/${it.duraMax}</span></div>`;
+        return '<tr><td><input type="checkbox" class="forge-pick" data-key="' +
+            esc(key) + '"' + (FORGE_PICKS.has(key) ? ' checked' : '') +
+            (d.canForge ? '' : ' disabled') + '></td><td>' + esc(it.name) +
+            (it.capped ? ' <b>[封顶]</b>' : '') + '</td><td>' +
+            esc(locText[it.loc] || it.loc) + '</td><td>' + bar + '</td><td>' +
+            it.forgeCount + '</td><td><select class="forge-ore" data-key="' +
+            esc(key) + '"' + (d.canForge ? '' : ' disabled') + '>' +
+            forgeOreOptions(d, ore) + '</select></td><td>' +
+            (d.rates[ore] || 0) + '% / +' + (d.gains[ore] || 0) + '%</td></tr>';
+    }).join('');
+    $('forgeEquips').innerHTML = rows ||
+        '<tr><td colspan="7">（没有可锻装备）</td></tr>';
+    $('forgeEquips').querySelectorAll('.forge-pick').forEach(el => {
+        el.onchange = () => {
+            if (el.checked) FORGE_PICKS.set(el.dataset.key, $('forgeDefaultOre').value);
+            else FORGE_PICKS.delete(el.dataset.key);
+        };
+    });
+    $('forgeEquips').querySelectorAll('.forge-ore').forEach(el => {
+        el.onchange = () => FORGE_PICKS.set(el.dataset.key, el.value);
+    });
+    $('forgeDoBtn').disabled = !d.canForge;
+    msg($('forgeMsg'), d.reason, d.canForge ? '' : 'err');
+}
+async function forgeRefresh() {
+    const cid = $('charSel').value;
+    if (!cid) { msg($('forgeMsg'), '请先选择角色。', 'err'); return; }
+    try {
+        const d = await api(`/api/dash/forge/state?token=${encodeURIComponent(TOKEN)}&charId=${cid}`);
+        if (!d.ok) { msg($('forgeMsg'), d.error || '加载失败', 'err'); return; }
+        forgeRender(d);
+    } catch (e) { msg($('forgeMsg'), '请求失败：' + e.message, 'err'); }
+}
+$('forgeRefresh').onclick = forgeRefresh;
+$('forgeDefaultOre').onchange = () => {
+    FORGE_PICKS.forEach((v, k) => FORGE_PICKS.set(k, $('forgeDefaultOre').value));
+    forgeRender(FORGE_DATA);
+};
+$('forgeDoBtn').onclick = async () => {
+    const cid = $('charSel').value;
+    if (!FORGE_PICKS.size) { msg($('forgeResult'), '请先勾选要锻造的装备。', 'err'); return; }
+    const items = [...FORGE_PICKS.entries()].map(([key, ore]) => {
+        const [loc, mi] = key.split(':');
+        return { loc, makeIndex: Number(mi), ore };
+    });
+    msg($('forgeResult'), '锻造中…');
+    try {
+        const d = await api('/api/dash/forge/do',
+            jsonOpts({ charId: Number(cid), items }));
+        if (!d.ok) { msg($('forgeResult'), '✗ ' + (d.error || '整单拒绝'), 'err'); return; }
+        const lines = (d.results || []).map(r =>
+            `${r.success ? '成功' : '失败'} · ${r.name} · ${r.ore} · 掷点 ${Number(r.roll).toFixed(2)}` +
+            `(${r.rate}%) · ${r.duraMaxBefore}→${r.duraMaxAfter} · ${r.reason || ''}`);
+        msg($('forgeResult'), `✓ 成功 ${d.succeeded} 件 / 失败 ${d.failed} 件\n` +
+            lines.join('\n'), 'ok');
+        FORGE_PICKS.clear();
+        await forgeRefresh();
+    } catch (e) { msg($('forgeResult'), '操作失败：' + e.message, 'err'); }
+};
+
 $('gmBtn').onclick = async () => {
     try {
         const d = await api(`/api/dash/state?token=${encodeURIComponent(TOKEN)}&all=1`);
@@ -1047,13 +1168,13 @@ $('gmBtn').onclick = async () => {
         $('gmTable').innerHTML = rows.map(r => '<tr>' + r.map(c => `<td>${esc(c)}</td>`).join('') + '</tr>').join('')
             || '<tr><td colspan="9">当前无人挂机</td></tr>';
         $('playerView').classList.add('hidden'); $('stockView').classList.add('hidden');
-        $('exchangeView').classList.add('hidden');
+        $('exchangeView').classList.add('hidden'); $('forgeView').classList.add('hidden');
         $('viewTabs').classList.add('hidden'); $('gmView').classList.remove('hidden');
     } catch (e) { msg($('dashMsg'), 'GM 视图加载失败：' + e.message, 'err'); }
 };
 $('gmBack').onclick = () => {
     $('gmView').classList.add('hidden'); $('playerView').classList.remove('hidden');
-    $('exchangeView').classList.add('hidden');
+    $('exchangeView').classList.add('hidden'); $('forgeView').classList.add('hidden');
     $('viewTabs').classList.remove('hidden');
 };
 </script>

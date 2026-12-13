@@ -84,6 +84,17 @@ DEFAULTS: dict[str, str] = {
     "ops.exchangeLogEnabled": "1",
     # 每角色默认在售上限；账号 override 见 dash_accounts.exchange_max_slots。
     "exchange.maxSlots": "10",
+    # 需求 #21：矿石锻造（仅 afk.html 后台）。各档成功率/增量可改，
+    # 黑铁默认 100% 必成；maxDuraCap 硬封顶；seed>0 时掷点固定（E2E 用）。
+    "ops.forgeLogEnabled": "1",
+    "forge.enabled": "1",
+    "forge.maxDuraCap": "65000",
+    "forge.rate.copper": "20", "forge.gain.copper": "3",
+    "forge.rate.iron": "35", "forge.gain.iron": "3",
+    "forge.rate.silver": "50", "forge.gain.silver": "4",
+    "forge.rate.gold": "70", "forge.gain.gold": "5",
+    "forge.rate.blackiron": "100", "forge.gain.blackiron": "5",
+    "forge.seed": "0",
     # ---- 武器升级流水日志（JSONL，用户 2026-11-30 要求）----
     # 申请/取回掷点/首次命中鉴定三个节点各记一条，路径 <logDir>/<日期>.jsonl；
     # 关掉只需 logEnabled=0。事件立即落盘，IO 异常吞掉不影响升级流程。
@@ -210,6 +221,12 @@ class ServerConfig:
     ops_npc_log_enabled: int = 1       # 商店买/卖/修理每笔 JSONL（对账，需求 #17）
     ops_exchange_log_enabled: int = 1  # 交易所每笔操作 JSONL（对账，需求 #20）
     exchange_max_slots: int = 10       # 每角色默认在售上限（账号 override 优先）
+    ops_forge_log_enabled: int = 1     # 锻造每笔操作 JSONL（对账，需求 #21）
+    forge_enabled: int = 1             # 矿石锻造入口开关（默认开）
+    forge_max_dura_cap: int = 65000    # durabilityMax 硬封顶
+    forge_rates: dict = field(default_factory=dict)   # 五档成功率(%)
+    forge_gains: dict = field(default_factory=dict)   # 五档增量(%)
+    forge_seed: int = 0                # >0 固定掷点（仅供 E2E 复现）
 
     upgrade_log_enabled: int = 1
     upgrade_log_dir: Path = PROJECT_ROOT / "data" / "upgrade-logs"
@@ -464,6 +481,17 @@ def load(config_path: str | Path | None = None, **overrides) -> ServerConfig:
         ops_npc_log_enabled=max(0, as_int("ops.npcLogEnabled", None, None, 1)),
         ops_exchange_log_enabled=max(0, as_int("ops.exchangeLogEnabled", None, None, 1)),
         exchange_max_slots=max(1, as_int("exchange.maxSlots", None, None, 10)),
+        ops_forge_log_enabled=max(0, as_int("ops.forgeLogEnabled", None, None, 1)),
+        forge_enabled=max(0, as_int("forge.enabled", None, None, 1)),
+        forge_max_dura_cap=max(1, as_int("forge.maxDuraCap", None, None, 65000)),
+        forge_rates={tier: min(100, max(0, as_int(
+            "forge.rate." + tier, None, None, default)))
+            for tier, default in (("copper", 20), ("iron", 35), ("silver", 50),
+                                  ("gold", 70), ("blackiron", 100))},
+        forge_gains={tier: max(0, as_int("forge.gain." + tier, None, None, default))
+            for tier, default in (("copper", 3), ("iron", 3), ("silver", 4),
+                                  ("gold", 5), ("blackiron", 5))},
+        forge_seed=max(0, as_int("forge.seed", None, None, 0)),
         upgrade_log_enabled=max(0, as_int("upgrade.logEnabled", None, None, 1)),
         upgrade_log_dir=_resolve(root, val("upgrade.logDir", None, None,
                                            "data/upgrade-logs")),
